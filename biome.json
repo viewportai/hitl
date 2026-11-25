@@ -2,6 +2,12 @@
   "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
   "files": { "includes": ["ts/src/**", "ts/test/**", "examples/ts/**", "scripts/**", "!**/node_modules", "!**/dist"] },
   "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 120 },
-  "linter": { "rules": { "recommended": true, "style": { "noNonNullAssertion": "off" }, "suspicious": { "noExplicitAny": "error" } } },
+  "linter": {
+    "rules": {
+      "preset": "recommended",
+      "style": { "noNonNullAssertion": "off" },
+      "suspicious": { "noExplicitAny": "error" }
+    }
+  },
   "assist": { "actions": { "source": { "organizeImports": "on" } } }
 }

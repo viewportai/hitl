@@ -1,0 +1,409 @@
+"""``hitl.postgres(dsn)``: approvals, limits, grants and receipts in PostgreSQL (DESIGN 8), on psycopg 3 async (the
+``[postgres]`` extra). Compare-and-set is ``UPDATE ... WHERE id = %s AND version = %s``, creation is ``INSERT ... ON
+CONFLICT (idempotency_key) DO NOTHING``, limit reservations and receipt appends serialize on transaction-scoped
+advisory locks, and waiters are woken with ``LISTEN/NOTIFY`` (polling stays as a backstop). Same tables as the
+TypeScript package."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import weakref
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any, LiteralString, TypeVar
+
+from viewportai.core import new_id
+
+from ._conflict import Conflict
+from ._errors import HitlError
+from ._modules import callable_module
+from ._types import Approval, ApprovalStatus, Grant
+from .receipts import ChainHead, Receipt
+from .store import ANY_TENANT, Created, GrantQuery, Page, ReserveResult, decode_cursor, encode_cursor
+
+if TYPE_CHECKING:
+    import builtins
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+
+    from psycopg import AsyncConnection
+
+    from .store._types import TenantFilter
+
+T = TypeVar("T")
+CHANNEL = "viewport_hitl_approvals"
+_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}")
+
+
+def _psycopg() -> Any:  # noqa: ANN401 - the optional module
+    try:
+        import psycopg
+    except ImportError as e:  # pragma: no cover - depends on the environment
+        raise HitlError(
+            "hitl.store_unavailable", "The postgres store needs psycopg 3: pip install 'viewport-hitl[postgres]'"
+        ) from e
+    return psycopg
+
+
+def _sql(text: str) -> LiteralString:
+    """Our SQL with the validated table prefix interpolated (the prefix is checked against ``[A-Za-z_][A-Za-z0-9_]*``;
+    values always travel as parameters)."""
+    return text  # pyright: ignore[reportReturnType]
+
+
+def _doc(v: object) -> Any:  # noqa: ANN401 - JSON
+    return json.loads(v) if isinstance(v, str | bytes) else v
+
+
+class PostgresReceipts:
+    def __init__(self, store: PostgresStore) -> None:
+        self._s = store
+
+    async def append(self, receipt: Receipt, expected_head: str | None) -> Receipt | Conflict:
+        t = self._s.tables["receipts"]
+
+        async def run(c: AsyncConnection[Any]) -> Receipt | Conflict:
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"viewport_hitl_receipts:{t}",))
+            row = await (await c.execute(_sql(f"SELECT entry_digest FROM {t} ORDER BY seq DESC LIMIT 1"))).fetchone()
+            if (row[0] if row else None) != expected_head:
+                return Conflict()
+            await c.execute(
+                _sql(f"INSERT INTO {t} (seq, entry_digest, doc) VALUES (%s, %s, %s::jsonb)"),
+                (receipt["seq"], receipt["entry_digest"], json.dumps(receipt)),
+            )
+            return receipt
+
+        return await self._s._tx(run)  # pyright: ignore[reportPrivateUsage]
+
+    async def head(self) -> ChainHead | None:
+        t = self._s.tables["receipts"]
+        row = await self._s._one(f"SELECT seq, entry_digest FROM {t} ORDER BY seq DESC LIMIT 1", ())  # pyright: ignore[reportPrivateUsage]
+        return ChainHead(int(row[0]), str(row[1])) if row else None
+
+    async def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]:
+        t = self._s.tables["receipts"]
+        nxt = from_seq
+        while True:
+            rows = await self._s._all(f"SELECT doc FROM {t} WHERE seq >= %s ORDER BY seq LIMIT 500", (nxt,))  # pyright: ignore[reportPrivateUsage]
+            for (doc,) in rows:
+                yield dict(_doc(doc))
+            if len(rows) < 500:
+                return
+            nxt = int(_doc(rows[-1][0])["seq"]) + 1
+
+
+class PostgresStore:
+    """PostgreSQL store. Construct with ``hitl.postgres(dsn)``; tables are created on first use. Connections are
+    pooled per event loop (psycopg async connections belong to one loop), up to ``max_connections`` idle each."""
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        prefix: str = "hitl_",
+        max_connections: int = 10,
+        connect: Callable[[], Awaitable[AsyncConnection[Any]]] | None = None,
+    ) -> None:
+        if not _PREFIX.fullmatch(prefix):
+            raise HitlError("hitl.store_invalid", "postgres prefix must be letters, digits and _")
+        self.dsn = dsn
+        self.tables = {k: f"{prefix}{k}" for k in ("approvals", "limits", "grants", "receipts")}
+        self._max = max_connections
+        self._connect_fn = connect
+        self._idle: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[AsyncConnection[Any]]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._migrated = False
+        self._receipts = PostgresReceipts(self)
+
+    @property
+    def name(self) -> str:
+        return "postgres"
+
+    @property
+    def receipts(self) -> PostgresReceipts:
+        return self._receipts
+
+    # ---------------------------------------------------------------- plumbing
+
+    async def _new_conn(self) -> AsyncConnection[Any]:
+        if self._connect_fn is not None:
+            return await self._connect_fn()
+        conn: AsyncConnection[Any] = await _psycopg().AsyncConnection.connect(self.dsn, autocommit=True)
+        return conn
+
+    @asynccontextmanager
+    async def _conn(self) -> AsyncGenerator[AsyncConnection[Any]]:
+        loop = asyncio.get_running_loop()
+        idle = self._idle.setdefault(loop, [])
+        conn = idle.pop() if idle else await self._new_conn()
+        if not self._migrated:
+            await self._migrate(conn)
+        ok = False
+        try:
+            yield conn
+            ok = True
+        finally:
+            if ok and not conn.closed and len(idle) < self._max:
+                idle.append(conn)
+            else:
+                await conn.close()
+
+    async def _migrate(self, conn: AsyncConnection[Any]) -> None:
+        a, li, g, r = (self.tables[k] for k in ("approvals", "limits", "grants", "receipts"))
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('viewport_hitl_migrate'))")
+            for sql in (
+                f"CREATE TABLE IF NOT EXISTS {a} (id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, "
+                "status TEXT NOT NULL, tenant TEXT, tool TEXT NOT NULL, requested_at TEXT NOT NULL, "
+                "expires_at TEXT NOT NULL, version INTEGER NOT NULL, doc JSONB NOT NULL)",
+                f"CREATE INDEX IF NOT EXISTS {a}_status ON {a} (status, expires_at)",
+                f"CREATE INDEX IF NOT EXISTS {a}_requested ON {a} (requested_at DESC, id DESC)",
+                f"CREATE TABLE IF NOT EXISTS {li} (id TEXT PRIMARY KEY, key TEXT NOT NULL, amount DOUBLE PRECISION "
+                "NOT NULL, at DOUBLE PRECISION NOT NULL, state TEXT NOT NULL, expires_at DOUBLE PRECISION NOT NULL)",
+                f"CREATE INDEX IF NOT EXISTS {li}_key ON {li} (key, at)",
+                f"CREATE TABLE IF NOT EXISTS {g} (id TEXT PRIMARY KEY, tenant TEXT, scope_key TEXT NOT NULL, "
+                "tool TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, doc JSONB NOT NULL)",
+                f"CREATE INDEX IF NOT EXISTS {g}_lookup ON {g} (tool, scope_key)",
+                f"CREATE TABLE IF NOT EXISTS {r} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, "
+                "doc JSONB NOT NULL)",
+            ):
+                await conn.execute(_sql(sql))
+        self._migrated = True
+
+    async def _tx(self, fn: Callable[[AsyncConnection[Any]], Awaitable[T]]) -> T:
+        async with self._conn() as c, c.transaction():
+            return await fn(c)
+
+    async def _one(self, sql: str, params: tuple[Any, ...]) -> Any:  # noqa: ANN401 - a row
+        async with self._conn() as c:
+            return await (await c.execute(_sql(sql), params)).fetchone()
+
+    async def _all(self, sql: str, params: tuple[Any, ...]) -> builtins.list[Any]:
+        async with self._conn() as c:
+            return await (await c.execute(_sql(sql), params)).fetchall()
+
+    async def _exec(self, sql: str, params: tuple[Any, ...]) -> int:
+        async with self._conn() as c:
+            return (await c.execute(_sql(sql), params)).rowcount
+
+    async def drop_tables(self) -> None:
+        """Drop this store's tables (tests and teardown)."""
+        await self._exec(f"DROP TABLE IF EXISTS {', '.join(self.tables.values())}", ())
+        self._migrated = False
+
+    async def close(self) -> None:
+        for conns in list(self._idle.values()):
+            while conns:
+                await conns.pop().close()
+
+    # ---------------------------------------------------------------- approvals
+
+    async def create_or_get(self, approval: Approval) -> Created:
+        t = self.tables["approvals"]
+        row = await self._one(
+            f"INSERT INTO {t} (id, idempotency_key, status, tenant, tool, requested_at, expires_at, version, doc) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) ON CONFLICT (idempotency_key) DO NOTHING RETURNING doc",
+            (
+                approval.id,
+                approval.idempotency_key,
+                approval.status,
+                approval.tenant,
+                approval.action.tool,
+                approval.requested_at,
+                approval.expires_at,
+                approval.version,
+                json.dumps(approval.to_json()),
+            ),
+        )
+        if row:
+            return Created(Approval.model_validate(_doc(row[0])), True)
+        existing = await self.find_by_key(approval.idempotency_key)
+        if existing is None:
+            raise HitlError("hitl.store_unavailable", "approval vanished between insert and read")
+        return Created(existing, False)
+
+    async def get(self, approval_id: str) -> Approval | None:
+        row = await self._one(f"SELECT doc FROM {self.tables['approvals']} WHERE id = %s", (approval_id,))
+        return Approval.model_validate(_doc(row[0])) if row else None
+
+    async def find_by_key(self, key: str) -> Approval | None:
+        row = await self._one(f"SELECT doc FROM {self.tables['approvals']} WHERE idempotency_key = %s", (key,))
+        return Approval.model_validate(_doc(row[0])) if row else None
+
+    async def update(self, approval: Approval, expected_version: int) -> Approval | Conflict:
+        t = self.tables["approvals"]
+        if approval.version > expected_version:
+            row = await self._one(
+                f"UPDATE {t} SET status = %s, tenant = %s, expires_at = %s, version = %s, doc = %s::jsonb "
+                "WHERE id = %s AND version = %s RETURNING doc",
+                (
+                    approval.status,
+                    approval.tenant,
+                    approval.expires_at,
+                    approval.version,
+                    json.dumps(approval.to_json()),
+                    approval.id,
+                    expected_version,
+                ),
+            )
+            if row:
+                await self._exec("SELECT pg_notify(%s, %s)", (CHANNEL, approval.id))
+                return Approval.model_validate(_doc(row[0]))
+        return Conflict(await self.get(approval.id))
+
+    async def list(
+        self,
+        *,
+        status: ApprovalStatus | None = None,
+        tenant: str | TenantFilter | None = ANY_TENANT,
+        tool: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> Page:
+        where: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            where.append("status = %s")
+            params.append(status)
+        if tenant is not ANY_TENANT:
+            where.append("tenant IS NOT DISTINCT FROM %s")
+            params.append(tenant)
+        if tool is not None:
+            where.append("tool = %s")
+            params.append(tool)
+        if cursor:
+            at, aid = decode_cursor(cursor)
+            where.append("(requested_at, id) < (%s, %s)")
+            params.extend([at, aid])
+        n = max(1, min(limit, 1000))
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        rows = await self._all(
+            f"SELECT doc FROM {self.tables['approvals']} {clause} ORDER BY requested_at DESC, id DESC LIMIT %s",
+            (*params, n + 1),
+        )
+        items = tuple(Approval.model_validate(_doc(r[0])) for r in rows[:n])
+        nxt = encode_cursor(items[-1].requested_at, items[-1].id) if len(rows) > n and items else None
+        return Page(items, nxt)
+
+    async def due_for_expiry(self, now_iso: str, limit: int) -> builtins.list[Approval]:
+        rows = await self._all(
+            f"SELECT doc FROM {self.tables['approvals']} WHERE status = 'pending' AND expires_at <= %s "
+            "ORDER BY expires_at LIMIT %s",
+            (now_iso, limit),
+        )
+        return [Approval.model_validate(_doc(r[0])) for r in rows]
+
+    async def watch(self, approval_id: str) -> AsyncIterator[Approval]:
+        """Pushes new versions of one approval via ``LISTEN/NOTIFY`` on a dedicated connection."""
+        conn = await self._new_conn()
+        try:
+            await conn.execute(_sql(f"LISTEN {CHANNEL}"))
+            async for note in conn.notifies():
+                if note.payload != approval_id:
+                    continue
+                a = await self.get(approval_id)
+                if a is not None:
+                    yield a
+        finally:
+            await conn.close()
+
+    # ---------------------------------------------------------------- limits
+
+    async def _usage_with(self, c: AsyncConnection[Any], key: str, window_ms: float, now: float) -> float:
+        row = await (
+            await c.execute(
+                f"SELECT COALESCE(SUM(amount), 0) FROM {self.tables['limits']} WHERE key = %s AND at > %s "  # pyright: ignore[reportArgumentType]
+                "AND (state = 'committed' OR expires_at > %s)",
+                (key, now - window_ms, now),
+            )
+        ).fetchone()
+        return float(row[0]) if row else 0.0
+
+    async def reserve(
+        self, *, key: str, amount: float, max: float, window_ms: float, ttl_ms: float, now: float
+    ) -> ReserveResult:
+        t = self.tables["limits"]
+
+        async def run(c: AsyncConnection[Any]) -> ReserveResult:
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"viewport_hitl_limit:{key}",))
+            await c.execute(
+                _sql(f"DELETE FROM {t} WHERE key = %s AND state = 'reserved' AND expires_at <= %s"), (key, now)
+            )
+            used = await self._usage_with(c, key, window_ms, now)
+            if not math.isinf(max) and used + amount > max:
+                return ReserveResult(ok=False, usage=used)
+            rid = new_id("rsv")
+            await c.execute(
+                _sql(
+                    f"INSERT INTO {t} (id, key, amount, at, state, expires_at) VALUES (%s, %s, %s, %s, 'reserved', %s)"
+                ),
+                (rid, key, amount, now, now + ttl_ms),
+            )
+            return ReserveResult(ok=True, id=rid)
+
+        return await self._tx(run)
+
+    async def commit(self, reservation_id: str, now: float) -> None:
+        await self._exec(f"UPDATE {self.tables['limits']} SET state = 'committed' WHERE id = %s", (reservation_id,))
+
+    async def release(self, reservation_id: str) -> None:
+        await self._exec(f"DELETE FROM {self.tables['limits']} WHERE id = %s AND state = 'reserved'", (reservation_id,))
+
+    async def usage(self, key: str, window_ms: float, now: float) -> float:
+        async with self._conn() as c:
+            return await self._usage_with(c, key, window_ms, now)
+
+    # ---------------------------------------------------------------- grants
+
+    async def put_grant(self, grant: Grant) -> None:
+        await self._exec(
+            f"INSERT INTO {self.tables['grants']} (id, tenant, scope_key, tool, expires_at, revoked_at, doc) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb) ON CONFLICT (id) DO UPDATE SET tenant = EXCLUDED.tenant, "
+            "scope_key = EXCLUDED.scope_key, tool = EXCLUDED.tool, expires_at = EXCLUDED.expires_at, "
+            "revoked_at = EXCLUDED.revoked_at, doc = EXCLUDED.doc",
+            (
+                grant.id,
+                grant.tenant,
+                f"{grant.scope}:{grant.scope_key}",
+                grant.tool,
+                grant.expires_at,
+                grant.revoked_at,
+                json.dumps(grant.to_json()),
+            ),
+        )
+
+    async def find_grants(self, query: GrantQuery) -> builtins.list[Grant]:
+        if not query.scope_keys:
+            return []
+        rows = await self._all(
+            f"SELECT doc FROM {self.tables['grants']} WHERE tool = %s AND tenant IS NOT DISTINCT FROM %s "
+            "AND scope_key = ANY(%s) AND revoked_at IS NULL AND expires_at > %s ORDER BY id",
+            (query.tool, query.tenant, list(query.scope_keys), query.now_iso),
+        )
+        return [Grant.model_validate(_doc(r[0])) for r in rows]
+
+    async def revoke_grant(self, grant_id: str, now_iso: str) -> bool:
+        n = await self._exec(
+            f"UPDATE {self.tables['grants']} SET revoked_at = %s, "
+            "doc = jsonb_set(doc, '{revoked_at}', to_jsonb(%s::text)) WHERE id = %s AND revoked_at IS NULL",
+            (now_iso, now_iso, grant_id),
+        )
+        return n == 1
+
+
+def postgres(
+    dsn: str,
+    *,
+    prefix: str = "hitl_",
+    max_connections: int = 10,
+    connect: Callable[[], Awaitable[AsyncConnection[Any]]] | None = None,
+) -> PostgresStore:
+    """``hitl.postgres(os.environ["DATABASE_URL"])``."""
+    return PostgresStore(dsn, prefix=prefix, max_connections=max_connections, connect=connect)
+
+
+callable_module(__name__, postgres)
+
+__all__ = ["CHANNEL", "PostgresReceipts", "PostgresStore", "postgres"]

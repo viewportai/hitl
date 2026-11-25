@@ -73,6 +73,18 @@
       "types": "./dist/crypto/index.d.ts",
       "default": "./dist/crypto/index.js"
     },
+    "./langgraph": {
+      "types": "./dist/langgraph/index.d.ts",
+      "default": "./dist/langgraph/index.js"
+    },
+    "./claude-agent-sdk": {
+      "types": "./dist/claude-agent-sdk/index.d.ts",
+      "default": "./dist/claude-agent-sdk/index.js"
+    },
+    "./openai-agents": {
+      "types": "./dist/openai-agents/index.d.ts",
+      "default": "./dist/openai-agents/index.js"
+    },
     "./schemas/*": "./schemas/*",
     "./package.json": "./package.json"
   },

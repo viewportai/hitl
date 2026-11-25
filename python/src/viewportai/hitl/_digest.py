@@ -1,0 +1,84 @@
+"""Freezing args and the digests approvals bind to (DESIGN 2.1). JCS (RFC 8785) via core, so any implementation in
+any language can recompute them."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from viewportai.core import jcs, jcs_digest, query_path
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from ._types import Action
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenArgs:
+    """Args as frozen at the moment the action was built: JCS text, its digest, and a parsed copy."""
+
+    text: str
+    digest: str
+
+    @property
+    def args(self) -> Any:  # noqa: ANN401 - args are any JSON
+        """A fresh copy every time: nothing a caller does to it can reach the gate's copy."""
+        return json.loads(self.text)
+
+
+def freeze_args(args: object) -> FrozenArgs:
+    """Freeze args: canonical JSON (RFC 8785) and its digest. Raises ``ViewportError`` (``core.jcs_invalid``) for
+    values JSON cannot represent."""
+    text = jcs({} if args is None else args)
+    return FrozenArgs(text=text, digest=jcs_digest(json.loads(text)))
+
+
+def bound_context(action: Action, bound_paths: Sequence[str]) -> dict[str, Any]:
+    """The projection of ``context`` and ``actor`` onto the paths the policy reads."""
+    root: dict[str, Any] = {}
+    if action.context is not None:
+        root["context"] = action.context
+    if action.actor is not None:
+        root["actor"] = action.actor.to_json()
+    out: dict[str, Any] = {}
+    for p in bound_paths:
+        nodes = query_path(root, f"$.{p}")
+        if len(nodes) == 1:
+            out[p] = nodes[0]
+    return out
+
+
+def action_digest(action: Action, args_digest: str, bound_paths: Sequence[str], nonce: str | None = None) -> str:
+    """What approvals bind to: tool, args digest, actor id, resource, tenant, call id (or a nonce), and the context
+    the policy reads. A staging approval never matches a production action."""
+    doc: dict[str, Any] = {
+        "tool": action.tool,
+        "args_digest": args_digest,
+        "bound": bound_context(action, bound_paths),
+    }
+    if action.actor is not None:
+        doc["actor_id"] = action.actor.id
+    if action.resource is not None:
+        doc["resource"] = action.resource
+    if action.tenant is not None:
+        doc["tenant"] = action.tenant
+    if action.call_id is not None:
+        doc["call_id"] = action.call_id
+    elif nonce is not None:
+        doc["nonce"] = nonce
+    return jcs_digest(doc)
+
+
+def match_digest(action: Action, args_digest: str, bound_paths: Sequence[str]) -> str:
+    """The digest an ``exact`` grant binds: like ``action_digest`` without the call id or nonce."""
+    return action_digest(action.model_copy(update={"call_id": None}), args_digest, bound_paths)
+
+
+def short_digest(digest: str) -> str:
+    """The first 12 hex characters, for humans."""
+    return digest.removeprefix("sha256:")[:12]
+
+
+__all__ = ["FrozenArgs", "action_digest", "bound_context", "freeze_args", "match_digest", "short_digest"]

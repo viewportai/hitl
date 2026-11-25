@@ -1,0 +1,380 @@
+"""Pure policy evaluation (DESIGN 3.3, 3.6): every rule is evaluated, the most restrictive applied effect wins, and
+anything undecidable fails closed. No IO: facts (limit usage, grants) are an argument. The twin of
+``ts/src/policy/evaluate.ts``; decisions, traces and reasons are pinned by ``spec/conformance/policy-eval``."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+
+from viewportai.core import MatchResult, format_number, query_path, stable_json
+
+from .._types import Action, Effect, Grant, OnTimeout, Requirement
+from ._normalize import MergedPolicy, Rule, effect_rank
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+RuleStatus: TypeAlias = Literal["match", "no_match", "unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class Facts:
+    """What the gate loads from the store before evaluating. Pure evaluation takes it as an argument."""
+
+    usage: Mapping[str, float] | None = None
+    """Committed plus reserved usage in the current window, by rule id, for rules with a ``limit``."""
+    grants: Sequence[Grant] | None = None
+    """Live grants already filtered to the action's scope and tenant."""
+    action_digest: str | None = None
+    """The action's match digest, so ``exact`` grants can be checked."""
+
+    @staticmethod
+    def of(value: Facts | Mapping[str, Any] | None) -> Facts:
+        """Facts from the wire form used by policy tests and vectors (``usage``, ``grants``, ``action_digest``)."""
+        if value is None:
+            return Facts()
+        if isinstance(value, Facts):
+            return value
+        grants = value.get("grants")
+        digest = value.get("action_digest")
+        return Facts(
+            usage=value.get("usage"),
+            grants=[g if isinstance(g, Grant) else Grant.model_validate(g) for g in grants]
+            if grants is not None
+            else None,
+            action_digest=digest if isinstance(digest, str) else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RuleTrace:
+    """How one rule fared: matched, not matched, or unknown (undecidable), and whether it applied."""
+
+    rule: str
+    effect: Effect
+    status: RuleStatus
+    applied: bool
+    why: str
+    """One line: which part did not match, or what could not be decided."""
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "rule": self.rule,
+            "effect": self.effect,
+            "status": self.status,
+            "applied": self.applied,
+            "why": self.why,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """The pure output of policy evaluation (DESIGN 2.2). A value, never an exception."""
+
+    effect: Effect
+    rules: tuple[str, ...]
+    """Every rule that produced the winning effect."""
+    reason: str
+    risk: int
+    requirements: tuple[Requirement, ...]
+    policy_digest: str
+    limited: tuple[str, ...] = ()
+    """Applied ask rules that carry a limit: grants never bypass them."""
+    edits: bool = False
+    timeout_ms: int | None = None
+    on_timeout: OnTimeout = "deny"
+    trace: tuple[RuleTrace, ...] = field(default=(), repr=False)
+
+    @property
+    def allowed(self) -> bool:
+        return self.effect == "allow"
+
+    @property
+    def denied(self) -> bool:
+        return self.effect == "deny"
+
+    @property
+    def needs_approval(self) -> bool:
+        return self.effect == "ask"
+
+    def explain(self) -> str:
+        """Multi-line trace: the outcome, then each rule with matched / not matched / unknown and why."""
+        head = f"{self.effect.upper()}{' by ' + ', '.join(self.rules) if self.rules else ''}: {self.reason}"
+        lines = [
+            f"  {'*' if t.applied else ' '} {t.rule} ({t.effect}): {t.status.replace('_', ' ', 1)}"
+            f"{'. ' + t.why if t.why else ''}"
+            for t in self.trace
+        ]
+        if self.requirements:
+            needs = ", ".join(f"{r.approver} x{r.quorum} ({r.rule})" for r in self.requirements)
+            lines.append(f"  needs: {needs}")
+        return "\n".join([head, *lines])
+
+    def to_json(self) -> dict[str, Any]:
+        """The decision as wire JSON (what conformance compares)."""
+        return {
+            "effect": self.effect,
+            "rules": list(self.rules),
+            "reason": self.reason,
+            "risk": self.risk,
+            "requirements": [r.to_json() for r in self.requirements],
+            "policy_digest": self.policy_digest,
+            "limited": list(self.limited),
+            "edits": self.edits,
+            "timeout_ms": self.timeout_ms,
+            "on_timeout": self.on_timeout,
+            "trace": [t.to_json() for t in self.trace],
+        }
+
+
+def match_target(action: Action) -> dict[str, Any]:
+    """The document ``when`` and ``unless`` match against. Absent fields stay absent (missing is not null)."""
+    doc: dict[str, Any] = {}
+    if "args" in action.model_fields_set:
+        doc["args"] = action.args
+    if action.actor is not None:
+        doc["actor"] = action.actor.to_json()
+    if action.resource is not None:
+        doc["resource"] = action.resource
+    if action.tenant is not None:
+        doc["tenant"] = action.tenant
+    if action.context is not None:
+        doc["context"] = action.context
+    doc["risk"] = action.risk if action.risk is not None else 0
+    return doc
+
+
+def path_target(action: Action) -> dict[str, Any]:
+    """The document JSONPath in ``limit.sum``, ``limit.by`` and ``to:`` resolves against: the whole action."""
+    doc: dict[str, Any] = {"tool": action.tool, **match_target(action)}
+    if action.call_id is not None:
+        doc["call_id"] = action.call_id
+    return doc
+
+
+def _first_line(r: MatchResult) -> str:
+    if not r.failures:
+        return ""
+    f = r.failures[0]
+    return f"{f.path or 'value'}: {f.message}"
+
+
+def _unknown_line(r: MatchResult) -> str:
+    for f in r.failures:
+        if f.status == "unknown":
+            return f"{f.path or 'value'}: {f.message}"
+    return _first_line(r)
+
+
+def _is_amount(v: object) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
+def limit_amount(rule: Rule, action: Action) -> float | None:
+    """The amount this action adds to a limit: the ``sum`` value, or 1 for counts. ``None`` means undecidable."""
+    if rule.limit is None:
+        return None
+    if rule.limit.sum is None:
+        return 1
+    nodes = query_path(path_target(action), rule.limit.sum)
+    v = nodes[0] if len(nodes) == 1 else None
+    return float(v) if _is_amount(v) else None  # type: ignore[arg-type]
+
+
+def limit_partition(rule: Rule, action: Action) -> str:
+    """The partition key value for ``limit.by``, as a string. Missing values partition together under ``-``."""
+    if rule.limit is None or rule.limit.by is None:
+        return "*"
+    nodes = query_path(path_target(action), rule.limit.by)
+    if len(nodes) != 1:
+        return "-"
+    v = nodes[0]
+    return v if isinstance(v, str) else stable_json(v)
+
+
+def rule_scope_matches(rule: Rule, action: Action) -> bool:
+    """Does the rule's tenant, tool pattern and ``when`` match, ignoring ``unless`` and ``limit``? Limit accounting."""
+    if rule.tenant is not None and action.tenant != rule.tenant:
+        return False
+    if not rule.tool_matcher.match(action.tool).passed:
+        return False
+    if rule.when is None:
+        return True
+    return rule.when.match(match_target(action)).status != "fail"
+
+
+def _num(v: float) -> str:
+    return format_number(int(v) if float(v).is_integer() else v)
+
+
+def _evaluate_rule(rule: Rule, action: Action, target: Mapping[str, Any], facts: Facts) -> RuleTrace:
+    def t(status: RuleStatus, why: str) -> RuleTrace:
+        applied = status == "match" if rule.effect == "allow" else status != "no_match"
+        return RuleTrace(rule=rule.id, effect=rule.effect, status=status, applied=applied, why=why)
+
+    if rule.tenant is not None and action.tenant != rule.tenant:
+        return t("no_match", f"only for tenant {rule.tenant}")
+    if not rule.tool_matcher.match(action.tool).passed:
+        return t("no_match", f'tool "{action.tool}" is not {" or ".join(rule.tools)}')
+    status: RuleStatus = "match"
+    why = ""
+    if rule.when is not None:
+        r = rule.when.match(target)
+        if r.status == "fail":
+            return t("no_match", _first_line(r))
+        if r.status == "unknown":
+            status = "unknown"
+            why = f"indeterminate: {_unknown_line(r)}"
+    # unless: pass means the exception applies; unknown is treated as "the exception does not apply".
+    if rule.unless is not None and rule.unless.match(target).status == "pass":
+        return t("no_match", "unless matched")
+    if rule.limit is not None:
+        amount = limit_amount(rule, action)
+        usage = facts.usage.get(rule.id) if facts.usage is not None else None
+        if amount is None:
+            status = "unknown"
+            why = f"indeterminate: {rule.limit.sum} is not a non-negative number"
+        elif usage is None:
+            status = "unknown"
+            why = "indeterminate: limit usage unavailable"
+        elif usage + amount <= rule.limit.max:
+            return t(
+                "no_match",
+                f"within limit: {_num(usage)} + {_num(amount)} <= {_num(rule.limit.max)} per {rule.limit.per}",
+            )
+        elif status == "match":
+            why = f"over limit: {_num(usage)} + {_num(amount)} > {_num(rule.limit.max)} per {rule.limit.per}"
+    return t(status, why)
+
+
+def evaluate_policy(
+    policy: MergedPolicy, action: Action, facts: Facts | None = None, *, default_timeout_ms: int | None = None
+) -> Decision:
+    """Pure policy evaluation. Every rule is evaluated; the most restrictive applied effect wins (deny > ask > allow);
+    no applied rule means the policy default. Ask rules combine: every applied ask rule's requirements are needed."""
+    facts = facts or Facts()
+    target = match_target(action)
+    trace = tuple(_evaluate_rule(r, action, target, facts) for r in policy.rules)
+    applied = [t for t in trace if t.applied]
+    risk = action.risk if action.risk is not None else 0
+    effect: Effect = policy.default
+    winners: list[RuleTrace] = []
+    if applied:
+        effect = "allow"
+        for t in applied:
+            if effect_rank(t.effect) > effect_rank(effect):
+                effect = t.effect
+        winners = [t for t in applied if t.effect == effect]
+    by_id = {r.id: r for r in policy.rules}
+    winner_rules = [by_id[w.rule] for w in winners]
+
+    def reason_from() -> str:
+        if not winners:
+            return f"No rule matched; the default is {policy.default}"
+        with_reason = next((r for r in winner_rules if r.reason), None)
+        unknown = next((w for w in winners if w.status == "unknown"), None)
+        if with_reason is not None and with_reason.reason and unknown is None:
+            return with_reason.reason
+        if unknown is not None:
+            if with_reason is not None and with_reason.reason:
+                return f"{with_reason.reason} ({unknown.why})"
+            return f"Rule {unknown.rule}: {unknown.why}"
+        return f"Rule {winners[0].rule} says {effect}"
+
+    requirements: list[Requirement] = []
+    limited: list[str] = []
+    edits = False
+    timeout_ms: int | None = None
+    on_timeout: OnTimeout = "deny"
+    if effect == "ask":
+        asks = winner_rules
+        limited = [r.id for r in asks if r.limit is not None]
+        seen: set[tuple[str, str]] = set()
+        timeouts: list[int] = []
+        on_timeouts: list[OnTimeout] = []
+        for r in asks:
+            for name in r.approvers:
+                spec = policy.approvers.get(name)
+                if (r.id, name) in seen:
+                    continue
+                seen.add((r.id, name))
+                quorum = r.quorum or (spec.quorum if spec and spec.quorum else None) or 1
+                requirements.append(Requirement(rule=r.id, approver=name, quorum=quorum, satisfied=False))
+                tm = r.timeout_ms if r.timeout_ms is not None else (spec.timeout_ms if spec else None)
+                tm = tm if tm is not None else default_timeout_ms
+                if tm is not None:
+                    timeouts.append(tm)
+                on_timeouts.append(r.on_timeout or (spec.on_timeout if spec else None) or "deny")
+        if not asks:
+            requirements = [Requirement(rule="default", approver="default", quorum=1, satisfied=False)]
+            spec = policy.approvers.get("default")
+            tm = spec.timeout_ms if spec and spec.timeout_ms is not None else default_timeout_ms
+            if tm is not None:
+                timeouts.append(tm)
+            on_timeouts.append((spec.on_timeout if spec else None) or "deny")
+        edits = bool(asks) and all(r.edits for r in asks)
+        timeout_ms = min(timeouts) if timeouts else None
+        on_timeout = "allow" if on_timeouts and all(o == "allow" for o in on_timeouts) else "deny"
+
+        # Grants turn ask into allow, never deny into anything, and never bypass a limit.
+        if not limited and facts.grants:
+            grant = next(
+                (
+                    g
+                    for g in facts.grants
+                    if g.revoked_at is None
+                    and g.tool == action.tool
+                    and (
+                        g.match == "tool"
+                        or (facts.action_digest is not None and g.action_digest == facts.action_digest)
+                    )
+                ),
+                None,
+            )
+            if grant is not None:
+                return Decision(
+                    effect="allow",
+                    rules=(f"grant:{grant.id}",),
+                    reason=f"Allowed by a remembered approval ({grant.approval_id})",
+                    risk=risk,
+                    requirements=(),
+                    policy_digest=policy.digest,
+                    trace=trace,
+                )
+    return Decision(
+        effect=effect,
+        rules=tuple(w.rule for w in winners),
+        reason=reason_from(),
+        risk=risk,
+        requirements=tuple(requirements),
+        policy_digest=policy.digest,
+        limited=tuple(limited),
+        edits=edits,
+        timeout_ms=timeout_ms,
+        on_timeout=on_timeout,
+        trace=trace,
+    )
+
+
+def refusal(policy_digest: str, reason: str, risk: int = 0, rules: Sequence[str] = ()) -> Decision:
+    """A deny decision for refusals that happen outside the rules (store down, invalid args, no approver)."""
+    return Decision(
+        effect="deny", rules=tuple(rules), reason=reason, risk=risk, requirements=(), policy_digest=policy_digest
+    )
+
+
+__all__ = [
+    "Decision",
+    "Facts",
+    "RuleStatus",
+    "RuleTrace",
+    "evaluate_policy",
+    "limit_amount",
+    "limit_partition",
+    "match_target",
+    "path_target",
+    "refusal",
+    "rule_scope_matches",
+]

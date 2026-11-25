@@ -1,0 +1,298 @@
+"""Wire shapes (DESIGN 2, 4.2). Keys are snake_case because these are Viewport documents: they cross processes,
+languages and files unchanged, so a record written by the TypeScript package reads here and back byte for byte.
+
+Records are immutable pydantic models. Machine records (approvals, reviews, grants) keep unknown fields from newer
+versions (``extra="allow"``) and write them back. Optional fields that are unset are omitted on output, exactly as
+TypeScript omits ``undefined``; fields that are ``null`` on the wire stay ``null``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, ClassVar, Final, Literal, TypeAlias, cast
+
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
+
+Effect: TypeAlias = Literal["allow", "ask", "deny"]
+ApprovalStatus: TypeAlias = Literal["pending", "approved", "denied", "expired", "cancelled"]
+AuthorizationStatus: TypeAlias = Literal["allowed", "approved", "denied", "expired", "cancelled", "pending"]
+Answer: TypeAlias = Literal["approve", "deny", "escalate"]
+DecidedVia: TypeAlias = Literal["channel", "resume_payload", "cli", "code", "api"]
+GrantScope: TypeAlias = Literal["session", "thread", "actor"]
+GrantMatch: TypeAlias = Literal["exact", "tool"]
+OnTimeout: TypeAlias = Literal["deny", "allow"]
+
+TERMINAL: Final[frozenset[str]] = frozenset({"approved", "denied", "expired", "cancelled"})
+"""Every status except ``pending``."""
+
+
+def is_terminal(status: str) -> bool:
+    """True for every status except ``pending``."""
+    return status in TERMINAL
+
+
+class Wire(BaseModel):
+    """Base of every wire record: immutable, open to unknown fields, ``None`` omitted for optional keys."""
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset()
+    """Optional keys that are left out instead of written as ``null`` (TypeScript ``undefined``)."""
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> Any:  # noqa: ANN401 - pydantic's own contract
+        data: object = handler(self)
+        if isinstance(data, dict):
+            fields = cast("dict[str, Any]", data)
+            for key in self._omit_none:
+                if key in fields and fields[key] is None:
+                    del fields[key]
+            return fields
+        return data
+
+    def to_json(self) -> dict[str, Any]:
+        """The record as plain JSON data (wire keys, nested records included)."""
+        out: dict[str, Any] = self.model_dump(mode="json")
+        return out
+
+
+class Actor(Wire):
+    """Who the agent acts for. Extra keys (``team``, ``email``) are kept and can be matched by rules."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"kind", "roles"})
+
+    id: str
+    kind: str | None = None
+    roles: Any = None
+    """Role names (a list of strings). Kept as given: a malformed value makes role conditions undecidable, which
+    fails closed, instead of failing to build the action."""
+
+
+class Action(Wire):
+    """A proposed side effect under review (DESIGN 2.1)::
+
+    hitl.Action(tool="issue_refund", args={"order_id": "A-1002", "amount": 900}, actor={"id": "user:42"})
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"call_id", "actor", "resource", "tenant", "context", "risk"})
+
+    tool: str = Field(min_length=1)
+    args: Any = Field(default_factory=dict)
+    call_id: str | None = None
+    actor: Actor | None = None
+    resource: str | None = None
+    tenant: str | None = None
+    context: dict[str, Any] | None = None
+    risk: int | None = None
+    """Computed by the gate from named scorers; 0..100."""
+
+
+class Requirement(Wire):
+    """One approver that must approve, ``quorum`` distinct people strong, for one rule."""
+
+    rule: str
+    approver: str
+    quorum: int = 1
+    satisfied: bool = False
+
+
+class GrantSpec(Wire):
+    """``remember`` on a review: turn later matching asks in this scope into allows (DESIGN 4.6)."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"ttl", "match"})
+
+    scope: GrantScope
+    ttl: str | None = None
+    """A duration (``8h``). Default ``8h``."""
+    match: GrantMatch | None = None
+    """``exact`` (default): the same action again. ``tool``: any call of the tool."""
+
+
+_REVIEW_OPTIONAL: Final = frozenset(
+    {"at", "reason", "message", "edited_args", "remember", "decided_via", "edit_digest"}
+)
+
+
+class ReviewInput(Wire):
+    """What a caller writes when answering: ``hitl.approve(by="slack:U1")``. The gate fills ``id`` (generated) and
+    ``digest`` (the approval's current digest) when they are absent."""
+
+    _omit_none: ClassVar[frozenset[str]] = _REVIEW_OPTIONAL | {"id", "by", "digest"}
+
+    answer: Answer
+    id: str | None = None
+    by: str | None = None
+    digest: str | None = None
+    at: str | None = None
+    reason: str | None = None
+    message: str | None = None
+    """Returned to the model on deny."""
+    edited_args: Any = None
+    remember: GrantSpec | None = None
+    decided_via: DecidedVia | None = None
+    edit_digest: str | None = None
+
+
+class Review(Wire):
+    """One answer to an approval, from a person through a channel or from a code approver (``hitl/review/v1``)."""
+
+    _omit_none: ClassVar[frozenset[str]] = _REVIEW_OPTIONAL
+
+    id: str
+    """Idempotency key: the Slack action id, the webhook id, a link token id, or generated."""
+    answer: Answer
+    by: str
+    """Who answered: ``slack:U01ABC``, ``cli:dana@host``, ``auto:kyc``."""
+    digest: str
+    """The action digest the reviewer saw. A mismatch is rejected."""
+    at: str | None = None
+    reason: str | None = None
+    message: str | None = None
+    edited_args: Any = None
+    remember: GrantSpec | None = None
+    decided_via: DecidedVia | None = None
+    edit_digest: str | None = None
+    """Set by the gate on an approve with edits: the digest of the edited action this review produced."""
+
+
+class Delivered(Wire):
+    """What a channel reports after delivering; the gate adds the approver and the time."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"ref"})
+
+    channel: str
+    ref: str | None = None
+
+
+class Delivery(Wire):
+    """A delivery recorded on an approval, so a resumed run never notifies twice."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"ref"})
+
+    channel: str
+    approver: str
+    at: str
+    ref: str | None = None
+
+
+class DecisionRecord(Wire):
+    """The policy decision an approval was created for."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"reason"})
+
+    effect: Effect
+    rules: tuple[str, ...]
+    reason: str | None = None
+    risk: int = 0
+    policy_digest: str
+
+
+class Approval(Wire):
+    """Durable record of a human decision, bound to an action digest (``hitl/approval/v1``). A machine record:
+    unknown fields from newer versions survive a round trip."""
+
+    id: str
+    idempotency_key: str
+    status: ApprovalStatus
+    version: int
+    tenant: str | None = None
+    action: Action
+    args_digest: str
+    action_digest: str
+    decision: DecisionRecord
+    requirements: tuple[Requirement, ...] = ()
+    reviews: tuple[Review, ...] = ()
+    granted_args: Any = None
+    granted_digest: str | None = None
+    requested_at: str
+    expires_at: str
+    on_timeout: OnTimeout = "deny"
+    decided_at: str | None = None
+    decided_by: str | None = None
+    use_by: str | None = None
+    consumed_at: str | None = None
+    message: str | None = None
+    edits: bool = False
+    deliveries: tuple[Delivery, ...] = ()
+    resume: dict[str, Any] | None = None
+    trace: dict[str, Any] | None = None
+    bound_paths: tuple[str, ...] = ()
+    """Context and actor paths bound into ``action_digest`` when it was computed (2.1)."""
+    nonce: str | None = None
+    """Discriminator used instead of ``call_id`` (caller key in suspend mode, random nonce in wait mode)."""
+    superseded_by: str | None = None
+    """Set when ``use_by`` passed unused and the action was asked again: the id of the newer approval."""
+
+    @property
+    def target_digest(self) -> str:
+        """The digest a reviewer must echo back: the edited action's digest after an edit, else the action's."""
+        return self.granted_digest or self.action_digest
+
+    def extra(self, key: str) -> Any:  # noqa: ANN401 - unknown fields are any JSON
+        """An unknown (newer, or gate-internal) field, or ``None``."""
+        return (self.model_extra or {}).get(key)
+
+    def evolve(self, **changes: Any) -> Approval:  # noqa: ANN401 - any record field
+        """A copy with fields replaced (nested values validated)."""
+        data = self.model_dump(mode="json")
+        data.update({k: _plain(v) for k, v in changes.items()})
+        return Approval.model_validate(data)
+
+
+class Grant(Wire):
+    """A remembered approval ("always allow" in a scope), revocable, partitioned by tenant."""
+
+    id: str
+    tenant: str | None = None
+    scope: GrantScope
+    scope_key: str
+    tool: str
+    match: GrantMatch
+    action_digest: str | None = None
+    approval_id: str
+    created_at: str
+    expires_at: str
+    revoked_at: str | None = None
+
+
+def _plain(v: object) -> object:
+    if isinstance(v, BaseModel):
+        return v.model_dump(mode="json")
+    if isinstance(v, tuple | list):
+        return [_plain(x) for x in v]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    if isinstance(v, Mapping):
+        return {k: _plain(x) for k, x in v.items()}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    return v
+
+
+def as_action(value: Action | Mapping[str, Any]) -> Action:
+    """Accept an Action or its wire mapping."""
+    return value if isinstance(value, Action) else Action.model_validate(value)
+
+
+__all__ = [
+    "TERMINAL",
+    "Action",
+    "Actor",
+    "Answer",
+    "Approval",
+    "ApprovalStatus",
+    "AuthorizationStatus",
+    "DecidedVia",
+    "DecisionRecord",
+    "Delivered",
+    "Delivery",
+    "Effect",
+    "Grant",
+    "GrantMatch",
+    "GrantScope",
+    "GrantSpec",
+    "OnTimeout",
+    "Requirement",
+    "Review",
+    "ReviewInput",
+    "Wire",
+    "as_action",
+    "is_terminal",
+]

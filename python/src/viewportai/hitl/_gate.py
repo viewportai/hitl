@@ -1,0 +1,1807 @@
+"""The Gate (DESIGN 2.3): policy + approvers + channels + store + receipts + clock. Stateless itself: everything that
+must survive a restart lives in the store, so any process holding an equivalent gate can answer, resume or sweep.
+
+Every path fails closed. Errors, timeouts, unknown results, store failures and missing approvers all deny.
+The twin of ``ts/src/gate.ts``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import functools
+import inspect
+import logging
+import math
+import os
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, ParamSpec, TypeAlias, TypeVar, cast, overload
+
+from viewportai.core import (
+    SYSTEM_CLOCK,
+    Clock,
+    CompiledMatcher,
+    IdGenerator,
+    SinkLike,
+    SpecError,
+    Tool,
+    ToolCall,
+    ToolNext,
+    UlidIds,
+    ViewportError,
+    compile_matcher,
+    iso_timestamp,
+    parse_duration,
+    tool_middleware,
+    wrap_tool,
+)
+from viewportai.core import tool as core_tool
+
+from ._authorization import Authorization
+from ._conflict import Conflict
+from ._digest import FrozenArgs, action_digest, freeze_args, match_digest
+from ._errors import HitlError
+from ._events import emit_approval
+from ._otel import NOOP, SpanLike, span
+from ._scope import FakeRecord, FakeScope, current_fake
+from ._sync import run_sync
+from ._time import parse_iso
+from ._types import (
+    Action,
+    Actor,
+    Approval,
+    AuthorizationStatus,
+    DecidedVia,
+    DecisionRecord,
+    Delivery,
+    Effect,
+    Grant,
+    Requirement,
+    Review,
+    ReviewInput,
+    as_action,
+    is_terminal,
+)
+from .approval import (
+    ApprovalRequest,
+    EditCheck,
+    ReviewContext,
+    apply_review,
+    approval_request,
+    expire_if_due,
+    grant_from,
+    scope_keys,
+)
+from .approval import cancel as cancel_transition
+from .approvers import Approver, ApproverContext, Deferred, approvers_by_name, human
+from .channel import (
+    Channel,
+    Delivers,
+    InboundRequest,
+    InboundResponse,
+    InboundReview,
+    Links,
+    Prompts,
+    Receives,
+    Rejected,
+    Replies,
+    RespondResult,
+    Updates,
+)
+from .policy import ApproverSpec, Decision, Facts, Policy, PolicyInput, Rule, refusal
+from .policy._evaluate import limit_amount, limit_partition, rule_scope_matches
+from .receipts import ReceiptLog
+from .store import ANY_TENANT, GrantQuery, HitlStore, MemoryStore, ReceiptStore, WatchableStore
+
+if TYPE_CHECKING:
+    import builtins
+
+    from ._webhooks import WebhookApp
+    from .store._types import TenantFilter
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+Scorer: TypeAlias = Callable[[Action], "int | float | Awaitable[int | float]"]
+"""A named risk scorer: ``(action) -> 0..100``, sync or async. Errors and timeouts score 100."""
+
+IdentityResolver: TypeAlias = "Callable[[str], str | Awaitable[str | None] | None] | Mapping[str, str]"
+"""Maps a principal (``slack:U01ABC``, ``user:42``) to a canonical person id, for the self-approval check."""
+
+GateMode: TypeAlias = Literal["wait", "suspend"]
+
+DEFAULT_TIMEOUT: Final = "1h"
+DEFAULT_RESERVATION_TTL: Final = "15m"
+MAX_CAS_RETRIES: Final = 16
+
+_log = logging.getLogger("viewportai.hitl")
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyInfo:
+    digest: str
+    files: tuple[str, ...]
+    rules: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Env:
+    store: HitlStore
+    clock: Clock
+    receipts: ReceiptLog | None
+    fake: FakeScope | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Frozen:
+    action: Action
+    args: FrozenArgs
+    digest: str
+    nonce: str | None
+    bound_paths: tuple[str, ...]
+
+
+class _StoreFailure(Exception):
+    pass
+
+
+class _ReceiptFailure(Exception):
+    pass
+
+
+def _error_type(e: BaseException) -> str:
+    return e.code if isinstance(e, ViewportError) else type(e).__name__
+
+
+async def _maybe(v: object) -> object:
+    return await v if inspect.isawaitable(v) else v
+
+
+@dataclass(frozen=True, slots=True)
+class _GatedMark:
+    gate: Gate
+    tool: Tool[Any]
+
+
+_MARK: Final = "__viewport_hitl_gated__"
+
+
+def gated_by(obj: object) -> _GatedMark | None:
+    """If ``obj`` is gated, the gate and the original (ungated) tool. Adapters unwrap so a call is never gated twice."""
+    mark = getattr(obj, _MARK, None)
+    return mark if isinstance(mark, _GatedMark) else None
+
+
+class Grants:
+    """Remembered approvals: ``await gate.grants.revoke(grant_id)``."""
+
+    def __init__(self, gate: Gate) -> None:
+        self._gate = gate
+
+    async def revoke(self, grant_id: str) -> bool:
+        env = self._gate._env()  # pyright: ignore[reportPrivateUsage]
+        return await env.store.revoke_grant(grant_id, iso_timestamp(env.clock.now()))
+
+    async def list(self, action: Action | Mapping[str, Any]) -> builtins.list[Grant]:
+        env = self._gate._env()  # pyright: ignore[reportPrivateUsage]
+        a = as_action(action)
+        return await env.store.find_grants(
+            GrantQuery(
+                tenant=a.tenant if a.tenant is not None else self._gate._tenant,  # pyright: ignore[reportPrivateUsage]
+                scope_keys=scope_keys(a),
+                tool=a.tool,
+                now_iso=iso_timestamp(env.clock.now()),
+            )
+        )
+
+
+class Gate:
+    """Puts a policy and, when needed, a human between an agent and its side effects::
+
+        gate = hitl.Gate("policies/refunds.yaml")
+
+        @gate
+        def issue_refund(order_id: str, amount: float) -> str: ...
+
+    ``hitl.Gate()`` loads ``policies/``; an inline mapping is a policy too (``hitl.Gate({"lookup_*": "allow"})``).
+    """
+
+    def __init__(
+        self,
+        policy: PolicyInput | None = None,
+        /,
+        *,
+        default: Effect | None = None,
+        store: HitlStore | None = None,
+        channels: Sequence[Channel] = (),
+        approvers: Mapping[str, Approver] | Sequence[Approver] = (),
+        default_channel: str | None = None,
+        receipts: str | os.PathLike[str] | ReceiptStore | bool | None = None,
+        receipts_required: bool = True,
+        mode: GateMode = "wait",
+        identities: IdentityResolver | None = None,
+        scorers: Mapping[str, Scorer] | None = None,
+        scorer_timeout_ms: float = 1000,
+        redact: Callable[[Any, Action], Any] | None = None,
+        deny_message: Callable[[Authorization], str] | None = None,
+        on_decided: Callable[[Approval], object] | None = None,
+        on_error: Callable[[HitlError], object] | None = None,
+        logger: logging.Logger | None = None,
+        sink: SinkLike | None = None,
+        clock: Clock | None = None,
+        ids: IdGenerator | None = None,
+        context: Mapping[str, Any] | None = None,
+        tenant: str | None = None,
+        default_timeout: str = DEFAULT_TIMEOUT,
+        reservation_ttl: str = DEFAULT_RESERVATION_TTL,
+        poll_ms: tuple[float, float] = (50, 2000),
+        _fake: FakeScope | None = None,
+    ) -> None:
+        self._policy_input = policy
+        self._default: Effect | None = default
+        self._store: HitlStore = store if store is not None else MemoryStore()
+        self._clock: Clock = clock or SYSTEM_CLOCK
+        self._ids: IdGenerator = ids or UlidIds(clock=self._clock)
+        self._channels: dict[str, Channel] = {c.name: c for c in channels}
+        self._approvers: dict[str, Approver] = approvers_by_name(approvers)
+        self._scorers: dict[str, Scorer] = dict(scorers or {})
+        self._scorers_strict = scorers is not None
+        self._default_channel = default_channel
+        self._receipts_required = receipts_required
+        self._mode: GateMode = mode
+        self._identities = identities
+        self._scorer_timeout_s = scorer_timeout_ms / 1000
+        self._redact = redact
+        self._deny_message = deny_message
+        self._on_error = on_error
+        self._logger = logger or _log
+        self._sink = sink
+        self._context = dict(context or {})
+        self._tenant = tenant
+        self._default_timeout_ms = parse_duration(default_timeout)
+        self._reservation_ttl_ms = parse_duration(reservation_ttl)
+        self._poll_ms = poll_ms
+        self._fake = _fake
+        self._decided_hooks: list[Callable[[Approval], object]] = [on_decided] if on_decided else []
+        self._warned: set[str] = set()
+        self._terminal: Channel | bool | None = False
+        self._receipt_log = self._make_receipts(receipts)
+        self._policy = self._load_policy()
+        self.grants = Grants(self)
+        """Remembered approvals: ``await gate.grants.revoke(grant_id)``, ``await gate.grants.list(action)``."""
+        self.sync = SyncGate(self)
+        """Blocking forms for sync code: ``gate.sync.respond(approval_id, hitl.approve(by=...))``."""
+
+    def _make_receipts(self, r: str | os.PathLike[str] | ReceiptStore | bool | None) -> ReceiptLog | None:
+        if r is None or r is False:
+            return None
+        if r is True:
+            store = self._store.receipts
+            if store is None:
+                raise HitlError(
+                    "hitl.receipts_unavailable",
+                    f'store "{self._store.name}" has no receipts; pass a path or a ReceiptStore',
+                )
+        elif isinstance(r, str | os.PathLike):
+            from .receipts import FileReceipts
+
+            store = FileReceipts(r)
+        else:
+            store = r
+        return ReceiptLog(store, lambda: self._ids.next("rcp"), lambda: iso_timestamp(self._clock.now()))
+
+    def _load_policy(self) -> Policy:
+        if isinstance(self._policy_input, Policy):
+            return self._policy_input
+        return Policy.resolve(
+            self._policy_input,
+            default=self._default,
+            known_approvers=self._approvers.keys(),
+            known_scorers=self._scorers.keys() if self._scorers_strict else None,
+        )
+
+    # ---------------------------------------------------------------- reading and registration
+
+    @property
+    def policy(self) -> Policy:
+        """The loaded policy."""
+        return self._policy
+
+    @property
+    def channels(self) -> Mapping[str, Channel]:
+        """Channels by name."""
+        return self._channels
+
+    @property
+    def store(self) -> HitlStore:
+        return self._store
+
+    @overload
+    def scorer(self, name: str, fn: Scorer, /) -> Gate: ...
+    @overload
+    def scorer(self, name: str, /) -> Callable[[Scorer], Scorer]: ...
+    def scorer(self, name: str, fn: Scorer | None = None, /) -> Gate | Callable[[Scorer], Scorer]:
+        """Register a named risk scorer referenced from YAML ``risk: [...]``; works as ``@gate.scorer("pii")``."""
+        if fn is not None:
+            self._scorers[name] = fn
+            return self
+
+        def register(f: Scorer) -> Scorer:
+            self._scorers[name] = f
+            return f
+
+        return register
+
+    def on_decided(self, fn: Callable[[Approval], object]) -> Callable[[], None]:
+        """Run ``fn`` (sync or async) after every terminal transition, wherever ``respond`` ran. Returns an
+        unsubscribe function. Hooks never change outcomes."""
+        self._decided_hooks.append(fn)
+        return lambda: self._decided_hooks.remove(fn) if fn in self._decided_hooks else None
+
+    def reload(self) -> PolicyInfo:
+        """Reload policies. A failed reload raises ``PolicyError`` and keeps the old policy."""
+        nxt = self._load_policy()
+        self._policy = nxt
+        return PolicyInfo(digest=nxt.digest, files=nxt.files, rules=len(nxt.rules))
+
+    def request(self, approval: Approval, approver: str) -> ApprovalRequest:
+        """The request a channel renders for one approver of an approval (custom channels, re-delivery)."""
+        return approval_request(approval, approver, self._policy.approvers.get(approver))
+
+    # ---------------------------------------------------------------- environment
+
+    def _env(self) -> _Env:
+        fake = self._fake or current_fake()
+        if fake is not None:
+            return _Env(fake.store, fake.clock, None, fake)
+        return _Env(self._store, self._clock, self._receipt_log, None)
+
+    def _report(self, error: HitlError) -> None:
+        self._logger.error(error.message, extra={"code": error.code})
+        if self._on_error is not None:
+            try:
+                self._on_error(error)
+            except Exception:
+                self._logger.warning("on_error hook raised", exc_info=True)
+
+    async def _io(self, coro: Awaitable[R]) -> R:
+        try:
+            return await coro
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except Exception as e:
+            raise _StoreFailure(e) from e
+
+    async def _receipt(self, env: _Env, entry: Mapping[str, Any], *, required: bool) -> None:
+        if env.receipts is None:
+            return
+        try:
+            await env.receipts.append(entry)
+        except Exception as e:
+            err = HitlError("hitl.receipt_failed", f"Could not write a {entry.get('kind')} receipt")
+            err.__cause__ = e
+            self._report(err)
+            if required and self._receipts_required:
+                raise _ReceiptFailure(e) from e
+
+    # ---------------------------------------------------------------- actions
+
+    def _normalize(self, value: Action | Mapping[str, Any]) -> Action:
+        try:
+            a = as_action(value)
+        except Exception as e:
+            raise HitlError("hitl.action_invalid", f"an action needs a non-empty `tool` name: {e}") from e
+        context = {**self._context, **(a.context or {})}
+        tenant = a.tenant if a.tenant is not None else self._tenant
+        # No JSON round trip here: values JSON cannot represent must reach freeze_args and be refused, not nulled.
+        return a.model_copy(
+            update={
+                "args": a.args if a.args is not None else {},
+                "tenant": tenant,
+                "context": context or None,
+            }
+        )
+
+    async def _score(self, action: Action) -> int:
+        total: float = action.risk if action.risk is not None else 0
+        for name in self._policy.risk:
+            fn = self._scorers.get(name)
+            if fn is None:
+                if name not in self._warned:
+                    self._warned.add(name)
+                    self._logger.error('risk scorer "%s" is not registered; it scores 100', name)
+                total += 100
+                continue
+            try:
+                if inspect.iscoroutinefunction(fn):
+                    v = await asyncio.wait_for(cast("Awaitable[object]", fn(action)), self._scorer_timeout_s)
+                else:
+                    v = await asyncio.wait_for(asyncio.to_thread(fn, action), self._scorer_timeout_s)
+                    v = await _maybe(v)
+                ok = isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+                total += cast("float", v) if ok else 100
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                raise
+            except BaseException as e:
+                self._logger.warning('risk scorer "%s" failed; it scores 100 (%s)', name, _error_type(e))
+                total += 100
+        return max(0, min(100, round(total)))
+
+    def _freeze(self, action: Action, discriminator: str | None) -> _Frozen:
+        f = freeze_args(action.args)
+        frozen = action.model_copy(update={"args": f.args})
+        bound = self._policy.bound_paths
+        return _Frozen(frozen, f, action_digest(frozen, f.digest, bound, discriminator), discriminator, bound)
+
+    def _digest_for(self, action: Action, approval: Approval) -> str:
+        f = freeze_args(action.args)
+        return action_digest(action.model_copy(update={"args": f.args}), f.digest, approval.bound_paths, approval.nonce)
+
+    @staticmethod
+    def _limit_key(rule: Rule, action: Action) -> str:
+        return f"{action.tenant if action.tenant is not None else '-'}|{rule.id}|{limit_partition(rule, action)}"
+
+    async def _facts(self, env: _Env, action: Action, frozen: _Frozen) -> Facts:
+        now = env.clock.now()
+        usage: dict[str, float] = {}
+        for rule in self._policy.rules:
+            if rule.limit is None or not rule_scope_matches(rule, action):
+                continue
+            usage[rule.id] = await self._io(env.store.usage(self._limit_key(rule, action), rule.limit.per_ms, now))
+        keys = scope_keys(action)
+        grants: list[Grant] = []
+        if keys:
+            grants = await self._io(
+                env.store.find_grants(
+                    GrantQuery(tenant=action.tenant, scope_keys=keys, tool=action.tool, now_iso=iso_timestamp(now))
+                )
+            )
+        return Facts(
+            usage=usage, grants=grants, action_digest=match_digest(action, frozen.args.digest, frozen.bound_paths)
+        )
+
+    def _evaluate_with(self, action: Action, facts: Facts) -> Decision:
+        return self._policy.evaluate(action, facts, default_timeout_ms=self._default_timeout_ms)
+
+    async def evaluate(self, action: Action | Mapping[str, Any]) -> Decision:
+        """Policy only: loads facts (limit usage, grants), then runs the pure engine. Store failures deny."""
+        env = self._env()
+        a = self._normalize(action)
+        a = a.model_copy(update={"risk": await self._score(a)})
+        try:
+            frozen = self._freeze(a, None)
+        except ViewportError as e:
+            return refusal(self._policy.digest, f"Invalid args: {e.message}", a.risk or 0)
+        try:
+            return self._evaluate_with(frozen.action, await self._facts(env, frozen.action, frozen))
+        except _StoreFailure:
+            return refusal(self._policy.digest, "The approval store is unavailable", a.risk or 0)
+
+    # ---------------------------------------------------------------- authorize
+
+    async def authorize(
+        self,
+        action: Action | Mapping[str, Any],
+        *,
+        wait: bool | None = None,
+        key: str | None = None,
+        adapter: str | None = None,
+        scope: str | None = None,
+        consume: bool = True,
+        resume: Mapping[str, Any] | None = None,
+        trace: Mapping[str, Any] | None = None,
+        input_schema: Mapping[str, Any] | None = None,
+        sink: SinkLike | None = None,
+    ) -> Authorization:
+        """The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never
+        raises for denied, expired or pending outcomes. Raises ``HitlError("hitl.key_required")`` in suspend mode
+        without a ``call_id`` or ``key``. Cancelling the task stops waiting; it does not cancel the approval."""
+        env = self._env()
+        a0 = self._normalize(action)
+        waiting = wait if wait is not None else self._mode == "wait"
+        if not waiting and a0.call_id is None and key is None:
+            raise HitlError(
+                "hitl.key_required",
+                "Suspend mode needs a call_id on the action or a caller key; the gate refuses to guess",
+            )
+        opts = _Opts(
+            wait=waiting,
+            key=key,
+            adapter=adapter,
+            scope=scope,
+            consume=consume,
+            resume=dict(resume) if resume is not None else None,
+            trace=dict(trace) if trace is not None else None,
+            input_schema=input_schema,
+        )
+        attrs: dict[str, Any] = {"gen_ai.tool.name": a0.tool, "viewport.hitl.policy_digest": self._policy.digest}
+        if a0.call_id is not None:
+            attrs["gen_ai.tool.call.id"] = a0.call_id
+        with span("viewport.hitl.gate", attrs) as sp:
+            opts.span = sp
+            try:
+                auth = await self._authorize(env, a0, opts)
+            except BaseException as e:
+                sp.record_error(_error_type(e))
+                raise
+            sp.set_attribute("viewport.hitl.effect", auth.decision.effect)
+            sp.set_attribute("viewport.hitl.status", auth.status)
+            sp.set_attribute("viewport.hitl.rules", list(auth.decision.rules))
+            sp.set_attribute("viewport.hitl.risk", auth.decision.risk)
+            if auth.approval is not None:
+                sp.set_attribute("viewport.hitl.approval_id", auth.approval.id)
+            if auth.status == "pending":
+                sp.add_event(
+                    "viewport.hitl.approval.requested",
+                    {"viewport.hitl.approval_id": auth.approval.id if auth.approval else ""},
+                )
+            if auth.code:
+                sp.record_error(auth.code)
+        self._observe(env, auth, consume=consume, sink=sink)
+        return auth
+
+    def _observe(self, env: _Env, auth: Authorization, *, consume: bool, sink: SinkLike | None) -> None:
+        """One event per gated action at its outcome; the execution point owns it when a hook only checked."""
+        if auth.status == "pending" or (not consume and auth.granted):
+            return
+        approval = auth.approval
+        wait_ms = (
+            max(0.0, parse_iso(approval.decided_at) - parse_iso(approval.requested_at))
+            if approval is not None and approval.decided_at
+            else None
+        )
+        try:
+            emit_approval(
+                tool=auth.action.tool,
+                call_id=auth.action.call_id,
+                status=auth.status,
+                decision=auth.decision,
+                approval=approval,
+                wait_ms=wait_ms,
+                sink=sink or self._sink,
+            )
+        except Exception:
+            self._logger.warning("an event sink raised", exc_info=True)
+        if env.fake is not None:
+            env.fake.record(
+                FakeRecord(
+                    tool=auth.action.tool,
+                    args=auth.action.args,
+                    effect=auth.decision.effect,
+                    status=auth.status,
+                    rules=auth.decision.rules,
+                    reason=auth.decision.reason,
+                    risk=auth.decision.risk,
+                    approval=approval,
+                    asked=approval is not None,
+                )
+            )
+
+    def _refuse(
+        self,
+        action: Action,
+        decision: Decision,
+        code: str | None,
+        message: str,
+        approval: Approval | None = None,
+        status: AuthorizationStatus = "denied",
+    ) -> Authorization:
+        base = Authorization(
+            status=status,
+            action=action,
+            args=action.args,
+            decision=decision,
+            approval=approval,
+            message=message,
+            code=code,
+        )
+        if self._deny_message is None:
+            return base
+        text = message
+        try:
+            text = self._deny_message(base)
+        except Exception:
+            self._logger.warning("deny_message raised; using the default message", exc_info=True)
+        base.message = text
+        return base
+
+    @staticmethod
+    def _refusal_message(approval: Approval | None, decision: Decision, status: AuthorizationStatus) -> str:
+        if approval is not None and approval.message:
+            return approval.message
+        if decision.reason:
+            return decision.reason if status in ("denied", "allowed") else f"Not approved: {status}. {decision.reason}"
+        return f"Not approved: {status}"
+
+    async def _authorize(self, env: _Env, a0: Action, opts: _Opts) -> Authorization:
+        digest0 = self._policy.digest
+        # 1. Args that fail the tool's input schema are denied before any rule runs.
+        if opts.input_schema:
+            problem = _validate_args(opts.input_schema, a0.args)
+            if problem is not None:
+                d = refusal(digest0, f"Invalid args: {problem}")
+                await self._receipt(
+                    env, self._decision_entry(a0, None, d, "authorize", "hitl.invalid_args"), required=False
+                )
+                return self._refuse(a0, d, "hitl.invalid_args", d.reason)
+        a0 = a0.model_copy(update={"risk": await self._score(a0)})
+        discriminator = (
+            None if a0.call_id is not None else f"key:{opts.key}" if opts.key is not None else self._ids.next("nonce")
+        )
+        try:
+            frozen = self._freeze(a0, discriminator)
+        except ViewportError as e:
+            d = refusal(digest0, f"Invalid args: {e.message}", a0.risk or 0)
+            return self._refuse(a0, d, "hitl.invalid_args", d.reason)
+        action = frozen.action
+        try:
+            # 2. Evaluate with fresh facts.
+            decision = self._evaluate_with(action, await self._facts(env, action, frozen))
+            await self._receipt(env, self._decision_entry(action, frozen, decision, "authorize"), required=True)
+            if decision.effect == "deny":
+                return self._refuse(action, decision, None, self._refusal_message(None, decision, "denied"))
+            if decision.effect == "allow":
+                if not opts.consume:
+                    return Authorization(status="allowed", action=action, args=frozen.args.args, decision=decision)
+                reserved = await self._reserve(env, action, decision)
+                if reserved is None:
+                    return await self._retry_over_limit(env, a0, opts)
+                return self._granted(env, "allowed", action, frozen.args.args, decision, None, reserved)
+            # 3. Ask: find or create the approval for this exact action.
+            base_key = (
+                opts.key
+                if opts.key is not None
+                else (
+                    f"{opts.adapter or 'gate'}:{opts.scope or '-'}:"
+                    f"{action.call_id if action.call_id is not None else discriminator}"
+                )
+            )
+            key = f"{base_key}:{frozen.digest}"
+            approval = await self._find_current(env, key)
+            if approval is None:
+                created = await self._io(
+                    env.store.create_or_get(self._new_approval(env, action, frozen, decision, key, opts))
+                )
+                approval = created.approval
+                if created.created:
+                    await self._receipt(env, self._approval_entry("approval_requested", approval), required=True)
+                    approval = await self._solicit(env, approval, wait=opts.wait)
+            return await self._settle(env, approval, action, frozen, opts, 0)
+        except _StoreFailure as e:
+            err = HitlError("hitl.store_unavailable", "The approval store is unavailable")
+            err.__cause__ = e.__cause__
+            self._report(err)
+            d = refusal(digest0, "The approval store is unavailable", action.risk or 0)
+            return self._refuse(action, d, "hitl.store_unavailable", d.reason)
+        except _ReceiptFailure:
+            d = refusal(digest0, "The audit receipt could not be written", action.risk or 0)
+            return self._refuse(action, d, "hitl.receipt_failed", d.reason)
+
+    async def _retry_over_limit(self, env: _Env, a0: Action, opts: _Opts) -> Authorization:
+        opts.limit_tries += 1
+        if opts.limit_tries > 3:
+            d = refusal(self._policy.digest, "Limit usage changed while authorizing; try again", a0.risk or 0)
+            return self._refuse(a0, d, "hitl.limit_contention", d.reason)
+        return await self._authorize(env, a0, opts)
+
+    async def _find_current(self, env: _Env, key: str) -> Approval | None:
+        """Follow ``superseded_by`` from the approval stored under ``key``."""
+        a = await self._io(env.store.find_by_key(key))
+        i = 0
+        while a is not None and a.superseded_by and i < 32:
+            a = await self._io(env.store.get(a.superseded_by))
+            i += 1
+        return await self._load(env, a.id) if a is not None else None
+
+    def _new_approval(
+        self, env: _Env, action: Action, frozen: _Frozen, decision: Decision, key: str, opts: _Opts
+    ) -> Approval:
+        now = env.clock.now()
+        tp = opts.span.traceparent()
+        return Approval(
+            id=self._ids.next("apr"),
+            idempotency_key=key,
+            status="pending",
+            version=1,
+            tenant=action.tenant,
+            action=action.model_copy(update={"args": self._redact_args(action)}),
+            args_digest=frozen.args.digest,
+            action_digest=frozen.digest,
+            decision=DecisionRecord(
+                effect=decision.effect,
+                rules=decision.rules,
+                reason=decision.reason,
+                risk=decision.risk,
+                policy_digest=decision.policy_digest,
+            ),
+            requirements=tuple(r.model_copy(update={"satisfied": False}) for r in decision.requirements),
+            requested_at=iso_timestamp(now),
+            expires_at=iso_timestamp(
+                now + (decision.timeout_ms if decision.timeout_ms is not None else self._default_timeout_ms)
+            ),
+            on_timeout=decision.on_timeout,
+            edits=decision.edits,
+            resume=opts.resume,
+            trace=opts.trace if opts.trace is not None else ({"traceparent": tp} if tp else None),
+            bound_paths=frozen.bound_paths,
+            nonce=frozen.nonce,
+        )
+
+    def _redact_args(self, action: Action) -> Any:  # noqa: ANN401 - args are any JSON
+        if self._redact is None:
+            return action.args
+        try:
+            return self._redact(freeze_args(action.args).args, action)
+        except Exception:
+            self._logger.warning("redact raised; args are withheld", exc_info=True)
+            return "[redacted]"
+
+    @staticmethod
+    def _use_by_ms(a: Approval) -> float:
+        """The approval's lifetime, the default ``use_by`` window (DESIGN 4.1)."""
+        return max(1.0, parse_iso(a.expires_at) - parse_iso(a.requested_at))
+
+    async def _load(self, env: _Env, approval_id: str) -> Approval | None:
+        """Read an approval and apply lazy expiry."""
+        for _ in range(MAX_CAS_RETRIES):
+            a = await self._io(env.store.get(approval_id))
+            if a is None:
+                return None
+            nxt = expire_if_due(a, env.clock.now(), self._use_by_ms(a))
+            if nxt is None:
+                return a
+            out = await self._io(env.store.update(nxt, a.version))
+            if isinstance(out, Conflict):
+                continue
+            await self._finalize(env, out)
+            return out
+        raise _StoreFailure(HitlError("hitl.contention", "too much contention on approval"))
+
+    # ---------------------------------------------------------------- approvers and delivery
+
+    def _terminal_channel(self) -> Channel | None:
+        if self._terminal is False:
+            self._terminal = None
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                from .cli import cli
+
+                self._terminal = cli()
+        return self._terminal if isinstance(self._terminal, Channel) else None  # pyright: ignore[reportUnnecessaryIsInstance]
+
+    def _default_channel_obj(self) -> Channel | None:
+        if self._default_channel is not None:
+            ch = self._channels.get(self._default_channel)
+            if ch is None and self._default_channel == "cli":
+                return self._terminal_channel()
+            return ch
+        cli_ch = self._channels.get("cli") or self._terminal_channel()
+        if cli_ch is not None:
+            return cli_ch
+        usable = [c for c in self._channels.values() if isinstance(c, Delivers | Prompts)]
+        return usable[0] if len(usable) == 1 else None
+
+    def _resolve_approver(self, env: _Env, name: str) -> tuple[Approver, ApproverSpec | None] | None:
+        spec = self._policy.approvers.get(name)
+        if env.fake is not None:
+            return _FakeApprover(name, env.fake), spec
+        coded = self._approvers.get(name)
+        if coded is not None:
+            return coded, spec
+        if spec is not None:
+            ch = self._channels.get(spec.channel) or (self._terminal_channel() if spec.channel == "cli" else None)
+            return (human(ch, name=name), spec) if ch is not None else None
+        if name == "default":
+            ch = self._default_channel_obj()
+            return (human(ch, name=name), spec) if ch is not None else None
+        return None
+
+    async def _solicit(self, env: _Env, approval: Approval, *, wait: bool) -> Approval:
+        """Ask every unsatisfied requirement's approver. Code approvers answer now; humans are delivered to (once,
+        recorded) or prompted in place in wait mode. A requirement nobody can answer denies (``hitl.no_approver``)."""
+        current = approval
+        names = list(dict.fromkeys(r.approver for r in current.requirements if not r.satisfied))
+        for name in names:
+            if current.status != "pending":
+                break
+            resolved = self._resolve_approver(env, name)
+            if resolved is None:
+                return await self._deny_system(
+                    env, current, "hitl.no_approver", f'No approver or channel is available for "{name}"'
+                )
+            approver, spec = resolved
+            request = approval_request(current, name, spec)
+            if env.fake is None and approver.kind == "human":
+                request = await self._with_links(request)
+            try:
+                result = await approver.review(request, ApproverContext(current, wait, self._channels))
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                raise
+            except Exception as e:
+                err = HitlError("hitl.channel_failed", f'Approver "{name}" failed: {e}')
+                err.__cause__ = e
+                self._report(err)
+                return await self._deny_system(
+                    env, current, "hitl.no_approver", f'The approval request could not be delivered to "{name}"'
+                )
+            if isinstance(result, Deferred):
+                if result.deliveries:
+                    current = await self._record_deliveries(env, current, name, result)
+                continue
+            review = (
+                result.model_copy(update={"by": f"auto:{name}"})
+                if approver.kind == "code" and env.fake is None
+                else result
+                if result.by is not None
+                else result.model_copy(update={"by": f"auto:{name}"})
+            )
+            out = await self._respond_in(
+                env,
+                current.id,
+                review,
+                trusted=env.fake is not None,
+                via="code" if approver.kind == "code" else "channel",
+            )
+            if out.status == "not_found" or out.approval is None:
+                break
+            current = out.approval
+            if out.status == "rejected":
+                self._logger.warning("review from %s was rejected (%s)", review.by, out.code)
+        return (await self._load(env, current.id)) or current
+
+    async def _with_links(self, request: ApprovalRequest) -> ApprovalRequest:
+        links: dict[str, str] = {}
+        for ch in self._channels.values():
+            if not isinstance(ch, Links):
+                continue
+            try:
+                links.update(await ch.links(request))
+            except Exception as e:
+                err = HitlError("hitl.channel_failed", f"Could not sign {ch.name} links")
+                err.__cause__ = e
+                self._report(err)
+        return request.model_copy(update={"links": links}) if links else request
+
+    async def _record_deliveries(self, env: _Env, approval: Approval, approver: str, deferred: Deferred) -> Approval:
+        a = approval
+        for _ in range(MAX_CAS_RETRIES):
+            at = iso_timestamp(env.clock.now())
+            added = tuple(Delivery(channel=d.channel, approver=approver, at=at, ref=d.ref) for d in deferred.deliveries)
+            out = await self._io(
+                env.store.update(
+                    a.model_copy(update={"version": a.version + 1, "deliveries": (*a.deliveries, *added)}), a.version
+                )
+            )
+            if not isinstance(out, Conflict):
+                return out
+            if out.current is None:
+                return a
+            a = out.current
+        return a
+
+    async def _deny_system(self, env: _Env, approval: Approval, code: str, message: str) -> Approval:
+        a: Approval | None = approval
+        for _ in range(MAX_CAS_RETRIES):
+            if a is None:
+                break
+            if a.status != "pending":
+                return a
+            nxt = a.model_copy(
+                update={
+                    "status": "denied",
+                    "version": a.version + 1,
+                    "decided_at": iso_timestamp(env.clock.now()),
+                    "decided_by": "system",
+                    "message": message,
+                    "denied_code": code,
+                }
+            )
+            out = await self._io(env.store.update(nxt, a.version))
+            if not isinstance(out, Conflict):
+                await self._finalize(env, out)
+                return out
+            a = out.current
+        return a or approval
+
+    # ---------------------------------------------------------------- waiting and settling
+
+    async def _wait_for_decision(self, env: _Env, approval_id: str) -> Approval:
+        lo, hi = (1.0, 5.0) if env.fake is not None else self._poll_ms
+        delay = lo
+        watcher: AsyncIterator[Approval] | None = (
+            env.store.watch(approval_id) if isinstance(env.store, WatchableStore) else None
+        )
+        pending_next: asyncio.Future[Approval] | None = None
+        with span("viewport.hitl.approval.wait", {"viewport.hitl.approval_id": approval_id}):
+            try:
+                while True:
+                    a = await self._load(env, approval_id)
+                    if a is None:
+                        raise _StoreFailure(HitlError("hitl.not_found", f"approval {approval_id} disappeared"))
+                    if is_terminal(a.status):
+                        return a
+                    until_expiry = parse_iso(a.expires_at) - env.clock.now()
+                    ms = max(1.0, min(delay, until_expiry + 1 if until_expiry > 0 else 1))
+                    if watcher is not None and pending_next is None:
+                        pending_next = asyncio.ensure_future(anext(watcher))
+                    waits: set[asyncio.Future[Any]] = {asyncio.ensure_future(asyncio.sleep(ms / 1000))}
+                    if pending_next is not None:
+                        waits.add(pending_next)
+                    done, rest = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    for f in rest:
+                        if f is not pending_next:
+                            f.cancel()
+                    if pending_next is not None and pending_next in done:
+                        pending_next = None
+                    delay = min(delay * 2, hi)
+            finally:
+                if pending_next is not None:
+                    pending_next.cancel()
+                    with contextlib.suppress(BaseException):
+                        await pending_next
+                if watcher is not None and hasattr(watcher, "aclose"):
+                    with contextlib.suppress(BaseException):
+                        await cast("Any", watcher).aclose()
+
+    async def _settle(
+        self, env: _Env, approval0: Approval, action: Action, frozen: _Frozen, opts: _Opts, depth: int
+    ) -> Authorization:
+        approval = approval0
+        if approval.status == "pending" and opts.wait:
+            approval = await self._wait_for_decision(env, approval.id)
+        if approval.status == "pending":
+            return Authorization(
+                status="pending",
+                action=action,
+                args=frozen.args.args,
+                decision=self._decision_from_record(approval),
+                approval=approval,
+                message=f"Waiting for approval {approval.id}",
+            )
+        if approval.status != "approved":
+            status = cast("AuthorizationStatus", approval.status)
+            d = self._decision_from_record(approval)
+            code = approval.extra("denied_code")
+            return self._refuse(
+                action,
+                d,
+                code if isinstance(code, str) else None,
+                self._refusal_message(approval, d, status),
+                approval,
+                status,
+            )
+        if not opts.consume:
+            args = approval.granted_args if approval.granted_args is not None else frozen.args.args
+            return Authorization(
+                status="approved",
+                action=action,
+                args=args,
+                decision=self._decision_from_record(approval),
+                approval=approval,
+            )
+        return await self._consume(env, approval, action, frozen, opts, depth)
+
+    def _decision_from_record(self, a: Approval) -> Decision:
+        return Decision(
+            effect=a.decision.effect,
+            rules=a.decision.rules,
+            reason=a.decision.reason or "",
+            risk=a.decision.risk,
+            requirements=a.requirements,
+            policy_digest=a.decision.policy_digest,
+            edits=a.edits,
+            timeout_ms=max(0, round(parse_iso(a.expires_at) - parse_iso(a.requested_at))),
+            on_timeout=a.on_timeout,
+        )
+
+    async def _consume(
+        self, env: _Env, approval: Approval, action: Action, frozen: _Frozen, opts: _Opts, depth: int
+    ) -> Authorization:
+        """Consume (DESIGN 5.2), the last check before the side effect: (1) the args about to run digest to the
+        approved action, (2) the current policy re-evaluated with fresh facts still grants it, (3) limits are
+        reserved, (4) ``consumed_at`` is set with compare-and-set. A stale approval past ``use_by`` is asked again."""
+        now = env.clock.now()
+        recorded = self._decision_from_record(approval)
+        if approval.consumed_at is not None:
+            return self._refuse(action, recorded, "hitl.already_used", "This approval was already used", approval)
+        if approval.use_by is not None and now > parse_iso(approval.use_by):
+            if depth > 2:
+                return self._refuse(
+                    action, recorded, "hitl.approval_stale", "The approval was not used in time", approval, "expired"
+                )
+            fresh_approval = self._new_approval(
+                env,
+                action,
+                frozen,
+                self._evaluate_with(action, await self._facts(env, action, frozen)),
+                f"{approval.idempotency_key}~{approval.id}",
+                opts,
+            )
+            created = await self._io(env.store.create_or_get(fresh_approval))
+            sup = await self._io(
+                env.store.update(
+                    approval.model_copy(update={"version": approval.version + 1, "superseded_by": created.approval.id}),
+                    approval.version,
+                )
+            )
+            if isinstance(sup, Conflict):
+                self._logger.debug("superseding raced; continuing with the new approval")
+            nxt = created.approval
+            if created.created:
+                await self._receipt(env, self._approval_entry("approval_requested", nxt), required=True)
+                nxt = await self._solicit(env, nxt, wait=opts.wait)
+            return await self._settle(env, nxt, action, frozen, opts, depth + 1)
+        # 1. The action presented now must be the approved one.
+        try:
+            presented = self._digest_for(action, approval)
+        except ViewportError:
+            presented = ""
+        if presented not in (approval.action_digest, approval.granted_digest):
+            return self._refuse(
+                action, recorded, "hitl.digest_mismatch", "The action differs from what was approved", approval
+            )
+        run_args = approval.granted_args if approval.granted_args is not None else frozen.args.args
+        run_action = action.model_copy(update={"args": run_args})
+        # 2. Re-evaluate the current policy on what will run.
+        fresh = self._evaluate_with(
+            run_action, await self._facts(env, run_action, self._freeze(run_action, approval.nonce))
+        )
+        await self._receipt(
+            env, {**self._decision_entry(run_action, None, fresh, "consume"), "approval_id": approval.id}, required=True
+        )
+        if fresh.effect == "deny":
+            return self._refuse(
+                run_action, fresh, "hitl.policy_changed", self._refusal_message(None, fresh, "denied"), approval
+            )
+        if fresh.effect == "ask":
+            have = {(r.rule, r.approver) for r in approval.requirements}
+            added = [r for r in fresh.requirements if (r.rule, r.approver) not in have]
+            if added:
+                if depth > 2:
+                    return self._refuse(
+                        run_action, fresh, "hitl.policy_changed", "The policy keeps changing; not approved", approval
+                    )
+                reopened = await self._reopen(env, approval, added)
+                solicited = await self._solicit(env, reopened, wait=opts.wait)
+                return await self._settle(env, solicited, action, frozen, opts, depth + 1)
+        # 3. Reserve limits. Limits that triggered this ask were approved by a human: record without checking.
+        limited = {*fresh.limited, *approval.decision.rules}
+        reserved = await self._reserve(env, run_action, fresh, limited)
+        if reserved is None:
+            if depth > 2:
+                return self._refuse(
+                    run_action, fresh, "hitl.limit_contention", "Limit usage changed while authorizing", approval
+                )
+            latest = (await self._load(env, approval.id)) or approval
+            return await self._consume(env, latest, action, frozen, opts, depth + 1)
+        # 4. Single use.
+        current = approval
+        for _ in range(MAX_CAS_RETRIES):
+            nxt = current.model_copy(
+                update={"version": current.version + 1, "consumed_at": iso_timestamp(env.clock.now())}
+            )
+            out = await self._io(env.store.update(nxt, current.version))
+            if not isinstance(out, Conflict):
+                return self._granted(
+                    env, "approved", run_action, run_args, self._decision_from_record(out), out, reserved
+                )
+            cur = out.current
+            if cur is None or cur.status != "approved" or cur.consumed_at is not None:
+                await self._release_all(env, reserved)
+                return self._refuse(
+                    action, recorded, "hitl.already_used", "This approval was already used", cur or approval
+                )
+            current = cur
+        await self._release_all(env, reserved)
+        raise _StoreFailure(HitlError("hitl.contention", "too much contention consuming the approval"))
+
+    async def _reopen(self, env: _Env, approval: Approval, added: Sequence[Requirement]) -> Approval:
+        """New requirements appeared at consume: back to pending until they are met."""
+        a = approval
+        for _ in range(MAX_CAS_RETRIES):
+            nxt = a.model_copy(
+                update={
+                    "status": "pending",
+                    "version": a.version + 1,
+                    "requirements": (*a.requirements, *(r.model_copy(update={"satisfied": False}) for r in added)),
+                    "decided_at": None,
+                    "decided_by": None,
+                    "use_by": None,
+                    "expires_at": iso_timestamp(env.clock.now() + self._use_by_ms(a)),
+                }
+            )
+            out = await self._io(env.store.update(nxt, a.version))
+            if not isinstance(out, Conflict):
+                return out
+            if out.current is None:
+                raise _StoreFailure(HitlError("hitl.not_found", "approval disappeared"))
+            a = out.current
+        raise _StoreFailure(HitlError("hitl.contention", "too much contention reopening the approval"))
+
+    async def _reserve(
+        self, env: _Env, action: Action, decision: Decision, approved_limits: frozenset[str] | set[str] = frozenset()
+    ) -> builtins.list[str] | None:
+        """Reserve every limit whose rule matches. Reservation ids, or ``None`` (exceeded) after releasing them."""
+        ids: list[str] = []
+        now = env.clock.now()
+        for rule in self._policy.rules:
+            if rule.limit is None or not rule_scope_matches(rule, action):
+                continue
+            amount = limit_amount(rule, action) or 0
+            unchecked = rule.effect == "allow" or rule.id in decision.limited or rule.id in approved_limits
+            try:
+                r = await env.store.reserve(
+                    key=self._limit_key(rule, action),
+                    amount=amount,
+                    max=math.inf if unchecked else rule.limit.max,
+                    window_ms=rule.limit.per_ms,
+                    ttl_ms=self._reservation_ttl_ms,
+                    now=now,
+                )
+            except Exception as e:
+                await self._release_all(env, ids)
+                raise _StoreFailure(e) from e
+            if not r.ok or r.id is None:
+                await self._release_all(env, ids)
+                return None
+            ids.append(r.id)
+        return ids
+
+    async def _release_all(self, env: _Env, ids: Sequence[str]) -> None:
+        for rid in ids:
+            try:
+                await env.store.release(rid)
+            except Exception:
+                self._logger.warning("could not release a limit reservation; it expires on its own", exc_info=True)
+
+    def _granted(
+        self,
+        env: _Env,
+        status: Literal["allowed", "approved"],
+        action: Action,
+        args: Any,  # noqa: ANN401 - args are any JSON
+        decision: Decision,
+        approval: Approval | None,
+        reservations: Sequence[str],
+    ) -> Authorization:
+        async def settle(ok: bool, error: BaseException | None) -> None:
+            for rid in reservations:
+                try:
+                    if ok:
+                        await env.store.commit(rid, env.clock.now())
+                    else:
+                        await env.store.release(rid)
+                except Exception:
+                    self._logger.warning("limit reservation could not be settled; it expires on its own", exc_info=True)
+            await self._executed_receipt(env, action, approval, ok, error)
+
+        return Authorization(
+            status=status, action=action, args=args, decision=decision, approval=approval, consumed=True, settle=settle
+        )
+
+    async def _executed_receipt(
+        self, env: _Env, action: Action, approval: Approval | None, ok: bool, error: BaseException | None
+    ) -> None:
+        """The ``executed`` entry cannot fail the call (the side effect happened): retried, then reported as
+        ``hitl.receipt_lost``."""
+        if env.receipts is None:
+            return
+        entry: dict[str, Any] = {"kind": "executed", **self._action_fields(action, None)}
+        if approval is not None:
+            entry["approval_id"] = approval.id
+        entry["ok"] = ok
+        if not ok and error is not None:
+            entry["error_type"] = _error_type(error)
+        for attempt in range(4):
+            try:
+                await env.receipts.append(entry)
+                return
+            except Exception as e:
+                if attempt == 3:
+                    err = HitlError("hitl.receipt_lost", "The executed receipt could not be written")
+                    err.__cause__ = e
+                    self._report(err)
+                    return
+                await asyncio.sleep(0.025 * 4**attempt)
+
+    # ---------------------------------------------------------------- receipts
+
+    @staticmethod
+    def _action_fields(action: Action, frozen: _Frozen | None) -> dict[str, Any]:
+        try:
+            args_digest = frozen.args.digest if frozen is not None else freeze_args(action.args).digest
+        except ViewportError:
+            args_digest = "sha256:unavailable"
+        a: dict[str, Any] = {"tool": action.tool, "args_digest": args_digest}
+        if frozen is not None:
+            a["action_digest"] = frozen.digest
+        if action.call_id is not None:
+            a["call_id"] = action.call_id
+        if action.actor is not None:
+            a["actor_id"] = action.actor.id
+        out: dict[str, Any] = {"action": a}
+        if action.tenant is not None:
+            out["tenant"] = action.tenant
+        return out
+
+    def _decision_entry(
+        self,
+        action: Action,
+        frozen: _Frozen | None,
+        d: Decision,
+        phase: Literal["authorize", "consume"],
+        code: str | None = None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "kind": "decision",
+            "phase": phase,
+            **self._action_fields(action, frozen),
+            "policy_digest": d.policy_digest,
+            "rules": list(d.rules),
+            "effect": d.effect,
+            "risk": d.risk,
+        }
+        if code:
+            entry["code"] = code
+        return entry
+
+    @staticmethod
+    def _approval_entry(kind: Literal["approval_requested", "approval_decided"], a: Approval) -> dict[str, Any]:
+        act: dict[str, Any] = {"tool": a.action.tool, "args_digest": a.args_digest, "action_digest": a.action_digest}
+        if a.action.call_id is not None:
+            act["call_id"] = a.action.call_id
+        if a.action.actor is not None:
+            act["actor_id"] = a.action.actor.id
+        entry: dict[str, Any] = {"kind": kind, "approval_id": a.id, "action": act}
+        if a.tenant is not None:
+            entry["tenant"] = a.tenant
+        entry.update(
+            policy_digest=a.decision.policy_digest,
+            rules=list(a.decision.rules),
+            effect=a.decision.effect,
+            risk=a.decision.risk,
+            status=a.status,
+        )
+        if a.decided_by:
+            entry["decided_by"] = a.decided_by
+        if a.granted_digest:
+            entry["granted_digest"] = a.granted_digest
+        return entry
+
+    async def _finalize(self, env: _Env, a: Approval) -> None:
+        """After every terminal transition: receipt, grants, hooks, channel updates. Hooks never change outcomes."""
+        if not is_terminal(a.status):
+            return
+        await self._receipt(env, self._approval_entry("approval_decided", a), required=False)
+        if a.status == "approved":
+            await self._remember_grants(env, a)
+        for hook in list(self._decided_hooks):
+            try:
+                await _maybe(hook(a))
+            except Exception:
+                self._logger.warning("an on_decided hook raised (approval %s)", a.id, exc_info=True)
+        if env.fake is not None:
+            return
+        by_channel: dict[str, list[Delivery]] = {}
+        for d in a.deliveries:
+            by_channel.setdefault(d.channel, []).append(d)
+        for name, deliveries in by_channel.items():
+            ch = self._channels.get(name)
+            if not isinstance(ch, Updates):
+                continue
+            try:
+                await ch.update(a, deliveries)
+            except Exception as e:
+                err = HitlError("hitl.channel_failed", f"Could not update the {name} message")
+                err.__cause__ = e
+                self._report(err)
+
+    async def _remember_grants(self, env: _Env, a: Approval) -> None:
+        for r in a.reviews:
+            if r.answer != "approve" or r.remember is None:
+                continue
+            try:
+                grant = grant_from(a, r.remember, self._ids.next("grt"), env.clock.now())
+                if grant is not None:
+                    await env.store.put_grant(grant)
+                else:
+                    self._logger.warning(
+                        "cannot remember for scope %s: the action has no key for it (approval %s)",
+                        r.remember.scope,
+                        a.id,
+                    )
+            except Exception:
+                self._logger.warning("could not store a grant", exc_info=True)
+
+    # ---------------------------------------------------------------- respond, cancel, read
+
+    async def respond(
+        self,
+        approval_id: str,
+        review: ReviewInput | Review | Mapping[str, Any],
+        *,
+        trusted: bool = False,
+        via: DecidedVia | None = None,
+    ) -> RespondResult:
+        """Record one answer. Compare-and-set, idempotent by ``review.id``. Returns ``accepted``, ``duplicate``,
+        ``conflict`` (someone already decided), ``rejected`` (not a member, self approval, wrong digest, expired) or
+        ``not_found``. ``trusted`` counts the review for every requirement (trusted resume payloads)."""
+        return await self._respond_in(self._env(), approval_id, review, trusted=trusted, via=via)
+
+    async def _respond_in(
+        self,
+        env: _Env,
+        approval_id: str,
+        raw: ReviewInput | Review | Mapping[str, Any],
+        *,
+        trusted: bool,
+        via: DecidedVia | None,
+    ) -> RespondResult:
+        try:
+            given = ReviewInput.model_validate(raw.model_dump() if isinstance(raw, Review | ReviewInput) else raw)
+        except Exception as e:
+            raise HitlError("hitl.review_invalid", "a review needs answer: approve, deny or escalate") from e
+        if not given.by:
+            raise HitlError(
+                "hitl.review_invalid", 'a review needs `by`, the identity of who answered (e.g. "slack:U01ABC")'
+            )
+        review_id = given.id or self._ids.next("rev")
+        for _ in range(MAX_CAS_RETRIES):
+            a = await self._load(env, approval_id)
+            if a is None:
+                return RespondResult("not_found")
+            fields = given.model_dump()
+            fields.update(id=review_id, by=given.by, digest=given.digest or a.target_digest)
+            if via is not None:
+                fields["decided_via"] = via
+            elif trusted:
+                fields["decided_via"] = "resume_payload"
+            review = Review.model_validate(fields)
+            edit: EditCheck | None = None
+            if review.answer == "approve" and review.edited_args is not None and a.edits:
+                try:
+                    f = freeze_args(review.edited_args)
+                    edited = a.action.model_copy(update={"args": f.args})
+                    digest = action_digest(edited, f.digest, a.bound_paths, a.nonce)
+                    d = self._evaluate_with(
+                        edited, await self._facts(env, edited, _Frozen(edited, f, digest, a.nonce, a.bound_paths))
+                    )
+                    edit = EditCheck(
+                        args=f.args, digest=digest, effect=d.effect, requirements=d.requirements, reason=d.reason
+                    )
+                except ViewportError as e:
+                    return RespondResult(
+                        "rejected", a, code="hitl.invalid_args", message=f"Edited args are not valid JSON: {e.message}"
+                    )
+            actor_id = a.action.actor.id if a.action.actor is not None else None
+            outcome = apply_review(
+                a,
+                review,
+                ReviewContext(
+                    now=env.clock.now(),
+                    use_by_ms=self._use_by_ms(a),
+                    approvers=self._policy.approvers,
+                    default_channel=(ch.name if (ch := self._default_channel_obj()) is not None else None),
+                    code_approvers=frozenset(self._approvers),
+                    reviewer_identity=await self._identity(review.by),
+                    actor_identity=await self._identity(actor_id) if actor_id is not None else None,
+                    trusted=trusted,
+                    edit=edit,
+                ),
+            )
+            if outcome.kind == "duplicate":
+                return RespondResult("duplicate", outcome.approval)
+            if outcome.kind == "conflict":
+                return RespondResult("conflict", outcome.approval, code=outcome.code, message=outcome.message)
+            if outcome.kind == "rejected":
+                await self._receipt(env, self._response_entry(a, review, outcome.code), required=False)
+                return RespondResult("rejected", outcome.approval, code=outcome.code, message=outcome.message)
+            out = await self._io(env.store.update(outcome.approval, a.version))
+            if isinstance(out, Conflict):
+                continue
+            await self._receipt(env, self._response_entry(out, review), required=False)
+            if outcome.decided:
+                await self._finalize(env, out)
+            return RespondResult("accepted", out, decided=outcome.decided)
+        latest = await self._load(env, approval_id)
+        if latest is None:
+            return RespondResult("not_found")
+        return RespondResult(
+            "conflict", latest, code="hitl.contention", message="Too many concurrent answers; try again"
+        )
+
+    @staticmethod
+    def _response_entry(a: Approval, r: Review, code: str | None = None) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "kind": "approval_response",
+            "approval_id": a.id,
+            "review_id": r.id,
+            "answer": r.answer,
+            "by": r.by,
+        }
+        if r.decided_via:
+            entry["decided_via"] = r.decided_via
+        entry["digest"] = r.digest
+        if r.edited_args is not None:
+            entry["edited"] = True
+        if code:
+            entry["code"] = code
+        else:
+            entry["status"] = a.status
+        return entry
+
+    async def _identity(self, principal: str) -> str | None:
+        r = self._identities
+        if r is None:
+            return principal
+        try:
+            v: object
+            if isinstance(r, Mapping):
+                table = cast("Mapping[str, str]", r)  # type: ignore[redundant-cast]
+                v = table.get(principal)
+            else:
+                v = await _maybe(r(principal))
+        except Exception:
+            self._logger.warning("the identities resolver raised; comparing raw ids", exc_info=True)
+            return principal
+        return v if isinstance(v, str) and v else principal
+
+    async def cancel(self, approval_id: str, reason: str, *, by: str = "system") -> Approval:
+        """Cancel a pending approval. Terminal approvals are returned unchanged."""
+        env = self._env()
+        for _ in range(MAX_CAS_RETRIES):
+            a = await self._load_or_raise(env, approval_id)
+            nxt = cancel_transition(a, reason, env.clock.now(), by)
+            if nxt is None:
+                return a
+            out = await self._public_io(env.store.update(nxt, a.version))
+            if isinstance(out, Conflict):
+                continue
+            await self._finalize(env, out)
+            return out
+        raise HitlError("hitl.contention", "Could not cancel under contention; try again")
+
+    async def _public_io(self, coro: Awaitable[R]) -> R:
+        try:
+            return await coro
+        except Exception as e:
+            raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e
+
+    async def _load_or_raise(self, env: _Env, approval_id: str) -> Approval:
+        try:
+            a = await self._load(env, approval_id)
+        except _StoreFailure as e:
+            raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e.__cause__
+        if a is None:
+            raise HitlError("hitl.not_found", f"No approval {approval_id}")
+        return a
+
+    async def get(self, approval_id: str) -> Approval | None:
+        """Read one approval (lazy expiry applied)."""
+        try:
+            return await self._load(self._env(), approval_id)
+        except _StoreFailure as e:
+            raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e.__cause__
+
+    async def pending(
+        self, *, tenant: str | TenantFilter | None = ANY_TENANT, tool: str | None = None, limit: int = 50
+    ) -> AsyncIterator[Approval]:
+        """Pending approvals, newest first, across pages."""
+        env = self._env()
+        cursor: str | None = None
+        while True:
+            page = await env.store.list(status="pending", tenant=tenant, tool=tool, limit=limit, cursor=cursor)
+            for a in page.items:
+                fresh = await self.get(a.id)
+                if fresh is not None and fresh.status == "pending":
+                    yield fresh
+            cursor = page.next
+            if cursor is None:
+                return
+
+    async def sweep(self, limit: int = 500) -> int:
+        """Expire overdue approvals now (lazy expiry makes this optional). Returns how many changed."""
+        env = self._env()
+        due = await env.store.due_for_expiry(iso_timestamp(env.clock.now()), limit)
+        n = 0
+        for a in due:
+            after = await self.get(a.id)
+            if after is not None and after.status != "pending":
+                n += 1
+        return n
+
+    # ---------------------------------------------------------------- tools
+
+    def wrap(
+        self,
+        tool: Tool[R],
+        *,
+        resource: Callable[[Any], str | None] | None = None,
+        context: Mapping[str, Any] | None = None,
+    ) -> Tool[R]:
+        """ToolMiddleware: authorize, then execute with the frozen (or edited) args, and settle limits and receipts.
+        Raises ``ActionDenied`` or ``ApprovalPending`` when not granted. Already gated tools are returned as is.
+        Per-call options travel in ``ToolContext.attributes["hitl"]`` (actor, tenant, context, resource, wait,
+        key, adapter, scope, consume, resume, trace)."""
+        mark = gated_by(tool)
+        if mark is not None and mark.gate is self:
+            return tool
+        inner = cast("Tool[R]", mark.tool if mark is not None else tool)
+        schema = dict(inner.input_schema) if inner.input_schema else None
+        defaults_context = dict(context or {})
+
+        async def gatekeeper(call: ToolCall, next_: ToolNext) -> object:
+            per: dict[str, Any] = dict(call.context.attributes.get("hitl") or {})
+            res = per.pop("resource", None)
+            if res is None and resource is not None:
+                with contextlib.suppress(Exception):
+                    res = resource(call.args)
+            ctx: dict[str, Any] = {**defaults_context, **(per.pop("context", None) or {})}
+            actor = per.pop("actor", None)
+            tenant = per.pop("tenant", None)
+            action: dict[str, Any] = {"tool": inner.name, "args": call.args}
+            if call.context.call_id is not None:
+                action["call_id"] = call.context.call_id
+            if actor is not None:
+                action["actor"] = actor.to_json() if isinstance(actor, Actor) else actor
+            if tenant is not None:
+                action["tenant"] = tenant
+            if res is not None:
+                action["resource"] = res
+            if ctx:
+                action["context"] = ctx
+            known = {"wait", "key", "adapter", "scope", "consume", "resume", "trace", "sink"}
+            auth = await self.authorize(action, input_schema=schema, **{k: v for k, v in per.items() if k in known})
+            auth.raise_for_status()
+            try:
+                result = await next_(auth.args, call.context)
+            except BaseException as e:
+                await auth.failed(e)
+                raise
+            await auth.succeeded()
+            return result
+
+        wrapped = wrap_tool(inner, tool_middleware(gatekeeper))
+        object.__setattr__(wrapped, _MARK, _GatedMark(self, inner))
+        return wrapped
+
+    @overload
+    def __call__(self, fn: Callable[P, Coroutine[Any, Any, R]], /) -> AsyncGatedFunction[P, R]: ...  # type: ignore[overload-overlap]  # pyright: ignore[reportOverlappingOverload]
+    @overload
+    def __call__(self, fn: Callable[P, R], /) -> GatedFunction[P, R]: ...
+    @overload
+    def __call__(
+        self,
+        fn: None = None,
+        /,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        resource: Callable[[Any], str | None] | None = None,
+        context: Mapping[str, Any] | None = None,
+    ) -> _Decorator: ...
+    def __call__(
+        self,
+        fn: Callable[..., Any] | None = None,
+        /,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        resource: Callable[[Any], str | None] | None = None,
+        context: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Gate a function: ``@gate`` or ``@gate(name=..., resource=lambda args: f"order:{args['order_id']}")``.
+        Sync functions stay sync, async stay async; both keep their signature. ``.tool`` is the gated core Tool."""
+
+        def decorate(f: Callable[..., Any]) -> Any:  # noqa: ANN401
+            base: Tool[Any] = core_tool(name=name, description=description)(f)
+            gated = self.wrap(base, resource=resource, context=context)
+            cls: type[Any] = AsyncGatedFunction if inspect.iscoroutinefunction(f) else GatedFunction
+            out: Any = cls(f, gated, self)
+            return out
+
+        return decorate(fn) if fn is not None else decorate
+
+    # ---------------------------------------------------------------- webhooks
+
+    def webhooks(self, *, base_path: str = "", max_body_bytes: int = 1_000_000) -> WebhookApp:
+        """One inbound handler for every channel with a receiver: an ASGI app (mount it under ``/hitl``), plus
+        ``await app.handle(method, path, headers, body)`` for anything else. Routes by the channel name in the path.
+        Reads the raw body before anything parses it."""
+        from ._webhooks import WebhookApp
+
+        return WebhookApp(self, base_path=base_path, max_body_bytes=max_body_bytes)
+
+    async def _dispatch(self, channel: Channel, request: InboundRequest) -> InboundResponse:
+        """Verify, parse, respond, reply. Used by ``WebhookApp``."""
+        if not isinstance(channel, Receives):
+            return _json(404, {"error": "not_found"})
+        receiver = channel.receiver()
+        try:
+            env = self._env()
+            verified = await receiver.verify(request, env.clock.now())
+            if isinstance(verified, Rejected):
+                self._logger.warning("rejected a %s callback: %s (%s)", channel.name, verified.code, verified.reason)
+                return _json(verified.status, {"error": verified.code})
+            parsed = await receiver.parse(verified)
+            if isinstance(parsed, InboundResponse):
+                return parsed
+            assert isinstance(parsed, InboundReview)  # noqa: S101 - receiver contract
+            result = await self._respond_in(env, parsed.approval_id, parsed.review, trusted=False, via="channel")
+            if isinstance(receiver, Replies):
+                return await receiver.reply(result, verified)
+            body: dict[str, Any] = {"status": result.status}
+            if result.approval is not None:
+                body["approval_status"] = result.approval.status
+            if result.code is not None:
+                body["code"] = result.code
+            return _json(404 if result.status == "not_found" else 200, body)
+        except HitlError as e:
+            if e.code == "hitl.review_invalid":
+                return _json(400, {"error": e.code})
+            self._report(e)
+            return _json(500, {"error": "internal"})
+        except Exception as e:
+            err = HitlError("hitl.webhook_failed", "A channel callback failed")
+            err.__cause__ = e
+            self._report(err)
+            return _json(500, {"error": "internal"})
+
+    def __repr__(self) -> str:
+        return f"Gate(policy={self._policy!r}, store={self._store.name!r}, channels={list(self._channels)!r})"
+
+
+@dataclass(slots=True)
+class _Opts:
+    wait: bool
+    key: str | None
+    adapter: str | None
+    scope: str | None
+    consume: bool
+    resume: dict[str, Any] | None
+    trace: dict[str, Any] | None
+    input_schema: Mapping[str, Any] | None
+    span: SpanLike = NOOP
+    limit_tries: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _FakeApprover:
+    name: str
+    fake: FakeScope
+    kind: Literal["human", "code"] = "code"
+
+    async def review(self, request: ApprovalRequest, ctx: ApproverContext) -> ReviewInput | Deferred:
+        return await self.fake.answer_request(request, ctx)
+
+
+def _json(status: int, body: object) -> InboundResponse:
+    import json
+
+    return InboundResponse(status, json.dumps(body), {"content-type": "application/json"})
+
+
+_schema_cache: dict[str, CompiledMatcher | None] = {}
+
+
+def _validate_args(schema: Mapping[str, Any], args: object) -> str | None:
+    """Validate args against a tool's JSON Schema with core's ``json_schema`` matcher; the problem, or ``None``."""
+    import json
+
+    key = json.dumps(schema, sort_keys=True, default=str)
+    if key not in _schema_cache:
+        try:
+            _schema_cache[key] = compile_matcher({"json_schema": dict(schema)})
+        except SpecError:
+            _schema_cache[key] = None
+    m = _schema_cache[key]
+    if m is None:
+        return None
+    r = m.match(args)
+    return None if r.status == "pass" else r.message
+
+
+# ---------------------------------------------------------------- gated functions
+
+
+class _GatedBase(Generic[P, R]):
+    __wrapped__: Callable[..., Any]
+
+    def __init__(self, fn: Callable[..., Any], gated: Tool[Any], gate: Gate) -> None:
+        self.tool: Tool[Any] = gated
+        """The gated core Tool: pass it to any adapter."""
+        functools.update_wrapper(cast("Any", self), fn)
+        object.__setattr__(self, _MARK, gated_by(gated))
+        self._gate = gate
+
+    @property
+    def name(self) -> str:
+        return self.tool.name
+
+    def __repr__(self) -> str:
+        return f"<gated {self.tool.name}>"
+
+
+class GatedFunction(_GatedBase[P, R]):
+    """A sync function behind a gate. Calling it authorizes (raising ``ActionDenied`` / ``ApprovalPending``), then runs
+    it with the frozen or edited args."""
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        call = cast("Callable[..., Coroutine[Any, Any, R]]", self.tool)
+        return run_sync(call(*args, **kwargs))
+
+
+class AsyncGatedFunction(_GatedBase[P, R]):
+    """An async function behind a gate."""
+
+    async def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        call = cast("Callable[..., Coroutine[Any, Any, R]]", self.tool)
+        return await call(*args, **kwargs)
+
+
+class _Decorator:
+    """What ``@gate(...)`` with options returns."""
+
+    @overload
+    def __call__(self, fn: Callable[P, Coroutine[Any, Any, R]], /) -> AsyncGatedFunction[P, R]: ...  # type: ignore[overload-overlap]  # pyright: ignore[reportOverlappingOverload]
+    @overload
+    def __call__(self, fn: Callable[P, R], /) -> GatedFunction[P, R]: ...
+    def __call__(self, fn: Callable[..., Any], /) -> Any: ...
+
+
+# ---------------------------------------------------------------- sync forms
+
+
+class SyncGate:
+    """Blocking forms of the gate's IO methods, for sync code (Flask handlers, scripts)."""
+
+    def __init__(self, gate: Gate) -> None:
+        self._gate = gate
+
+    def evaluate(self, action: Action | Mapping[str, Any]) -> Decision:
+        return run_sync(self._gate.evaluate(action))
+
+    def authorize(self, action: Action | Mapping[str, Any], **options: Any) -> Authorization:  # noqa: ANN401
+        return run_sync(self._gate.authorize(action, **options))
+
+    def respond(
+        self,
+        approval_id: str,
+        review: ReviewInput | Review | Mapping[str, Any],
+        *,
+        trusted: bool = False,
+        via: DecidedVia | None = None,
+    ) -> RespondResult:
+        return run_sync(self._gate.respond(approval_id, review, trusted=trusted, via=via))
+
+    def cancel(self, approval_id: str, reason: str, *, by: str = "system") -> Approval:
+        return run_sync(self._gate.cancel(approval_id, reason, by=by))
+
+    def get(self, approval_id: str) -> Approval | None:
+        return run_sync(self._gate.get(approval_id))
+
+    def pending(
+        self, *, tenant: str | TenantFilter | None = ANY_TENANT, tool: str | None = None
+    ) -> builtins.list[Approval]:
+        async def collect() -> builtins.list[Approval]:
+            return [a async for a in self._gate.pending(tenant=tenant, tool=tool)]
+
+        return run_sync(collect())
+
+    def sweep(self, limit: int = 500) -> int:
+        return run_sync(self._gate.sweep(limit))
+
+
+__all__ = [
+    "AsyncGatedFunction",
+    "Gate",
+    "GateMode",
+    "GatedFunction",
+    "Grants",
+    "IdentityResolver",
+    "PolicyInfo",
+    "Scorer",
+    "SyncGate",
+    "gated_by",
+]

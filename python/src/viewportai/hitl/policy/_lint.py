@@ -1,0 +1,176 @@
+"""``viewport-hitl check`` lint (DESIGN 3.7). Schema errors never get here: they are ``PolicyError`` at load."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from viewportai.core import match
+
+if TYPE_CHECKING:
+    from ._normalize import Rule
+    from ._policy import Policy
+
+_GLOB = re.compile(r"[*?\[]")
+_NOT_FIELDS = ("equals", "fields", "jsonpath", "any_of", "all_of", "not", "exists", "is")
+
+
+@dataclass(frozen=True, slots=True)
+class LintFinding:
+    level: Literal["error", "warning"]
+    code: str
+    path: str
+    """Issue path in the policy, e.g. ``rules.large-refunds.on_timeout``."""
+    message: str
+    file: str | None = None
+    line: int | None = None
+    column: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """A tool the agent has, for coverage and dead-path checks."""
+
+    name: str
+    input_schema: Mapping[str, Any] | None = None
+
+
+def _unconditional(r: Rule) -> bool:
+    return r.when is None and r.unless is None and r.limit is None and r.tenant is None
+
+
+def _covers(d: Rule, pattern: str) -> bool:
+    if not _GLOB.search(pattern):
+        return d.tool_matcher.match(pattern).passed
+    return any(t in ("*", pattern) for t in d.tools)
+
+
+def _arg_paths(spec: object) -> list[str]:
+    if not isinstance(spec, Mapping):
+        return []
+    args = cast("Mapping[str, object]", spec).get("args")
+    if not isinstance(args, Mapping):
+        return []
+    return [k for k in cast("Mapping[str, object]", args) if k not in _NOT_FIELDS]
+
+
+def _at(r: Rule, suffix: str = "") -> dict[str, Any]:
+    s = r.source
+    return {
+        "path": f"rules.{r.id}{suffix}",
+        "file": s.file if s else None,
+        "line": s.line if s else None,
+        "column": s.column if s else None,
+    }
+
+
+def lint_policy(
+    policy: Policy,
+    *,
+    channels: Sequence[str] | None = None,
+    code_approvers: Sequence[str] = (),
+    tools: Sequence[ToolSpec] | None = None,
+) -> list[LintFinding]:
+    """Fail-open timeouts, allows a deny fully covers, unreachable approvers, ``default: allow``, uncovered tools and
+    conditions on args no tool has."""
+    out: list[LintFinding] = []
+    if policy.default == "allow":
+        out.append(
+            LintFinding(
+                "warning", "default_allow", "default", "default: allow lets every unmentioned tool run; prefer deny"
+            )
+        )
+    denies = [r for r in policy.rules if r.effect == "deny" and _unconditional(r)]
+    for r in policy.rules:
+        on_timeout = r.on_timeout or next(
+            (
+                a.on_timeout
+                for a in (policy.approvers.get(n) for n in r.approvers)
+                if a is not None and a.on_timeout == "allow"
+            ),
+            None,
+        )
+        if r.effect == "ask" and on_timeout == "allow":
+            out.append(
+                LintFinding(
+                    level="warning",
+                    code="fail_open_timeout",
+                    message="on_timeout: allow runs the action when nobody answers (fail open)",
+                    **_at(r, ".on_timeout"),
+                )
+            )
+        if r.effect == "allow":
+            dead = [p for p in r.tools if any(_covers(d, p) for d in denies)]
+            if len(dead) == len(r.tools):
+                out.append(
+                    LintFinding(
+                        level="warning",
+                        code="allow_shadowed",
+                        message=f"an unconditional deny covers every tool this rule allows ({', '.join(dead)})",
+                        **_at(r),
+                    )
+                )
+        if r.effect == "ask" and channels is not None:
+            for name in r.approvers:
+                spec = policy.approvers.get(name)
+                reachable = name in code_approvers or (
+                    spec.channel in channels if spec else name == "default" and len(channels) > 0
+                )
+                if not reachable:
+                    out.append(
+                        LintFinding(
+                            level="error",
+                            code="approver_unreachable",
+                            message=f'approver "{name}" has no configured channel; asks will be denied '
+                            "(hitl.no_approver)",
+                            **_at(r, ".approver"),
+                        )
+                    )
+    for a in policy.approvers.values():
+        if a.on_timeout == "allow":
+            s = a.source
+            out.append(
+                LintFinding(
+                    "warning",
+                    "fail_open_timeout",
+                    f"approvers.{a.name}.on_timeout",
+                    "on_timeout: allow runs the action when nobody answers (fail open)",
+                    s.file if s else None,
+                    s.line if s else None,
+                    s.column if s else None,
+                )
+            )
+    if tools is not None:
+        for t in tools:
+            if not any(r.tool_matcher.match(t.name).passed for r in policy.rules):
+                verdict = "denied" if policy.default == "deny" else policy.default
+                out.append(
+                    LintFinding(
+                        "warning", "tool_uncovered", "rules", f'no rule mentions tool "{t.name}"; it is {verdict}'
+                    )
+                )
+        for r in policy.rules:
+            if r.effect == "allow" or r.when is None:
+                continue
+            for p in _arg_paths(r.when.spec):
+                named = [t for t in tools if r.tool_matcher.match(t.name).passed]
+                known = [t for t in named if t.input_schema and isinstance(t.input_schema.get("properties"), Mapping)]
+                if known and all(
+                    not match({"fields": {p: {"exists": True}}}, (t.input_schema or {}).get("properties")).passed
+                    for t in known
+                ):
+                    out.append(
+                        LintFinding(
+                            level="warning",
+                            code="dead_path",
+                            message=f"args.{p} is in no input schema of the tools this rule names; "
+                            "the rule never applies",
+                            **_at(r, ".when"),
+                        )
+                    )
+    return out
+
+
+__all__ = ["LintFinding", "ToolSpec", "lint_policy"]

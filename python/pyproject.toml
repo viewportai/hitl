@@ -1,0 +1,134 @@
+[project]
+name = "viewport-hitl"
+version = "0.1.0"
+description = "Human approval and policy gates before agent side effects: declarative policies, durable approvals, signed channels, hash-chained receipts."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [{ name = "Viewport" }]
+keywords = ["ai", "agents", "human-in-the-loop", "approval", "policy", "langgraph", "claude-agent-sdk", "openai-agents"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: Pytest",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+dependencies = ["viewport-core>=0.1.0", "pydantic>=2.7"]
+
+[project.optional-dependencies]
+slack = ["httpx>=0.27"]
+postgres = ["psycopg[binary]>=3.2"]
+otel = ["opentelemetry-api>=1.27"]
+# Adapter extras: the adapter modules pin and verify these (DESIGN 7.1).
+langgraph = ["langchain>=1.5", "langgraph>=1.2"]
+claude-agent-sdk = ["claude-agent-sdk>=0.2.189"]
+openai-agents = ["openai-agents>=0.26"]
+pydantic-ai = ["pydantic-ai-slim>=2.74"]
+
+[project.scripts]
+viewport-hitl = "viewportai.hitl._cli:main"
+
+[project.entry-points.pytest11]
+viewport_hitl = "viewportai.hitl.pytest_plugin"
+
+[project.urls]
+Homepage = "https://getviewport.com"
+Documentation = "https://docs.getviewport.com/hitl"
+Repository = "https://github.com/viewportai/hitl"
+Issues = "https://github.com/viewportai/hitl/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/viewportai"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "README.md", "LICENSE"]
+
+[tool.uv.sources]
+viewport-core = { path = "../../core/python", editable = true }
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "pytest-cov>=6",
+  "ruff>=0.8",
+  "pyright>=1.1.390",
+  "mypy>=1.13",
+  "httpx>=0.27",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# The plugin is registered explicitly by tests/conftest.py so coverage sees its import.
+addopts = "-p no:viewport_hitl"
+
+[tool.coverage.run]
+branch = true
+source = ["viewportai.hitl"]
+omit = [
+  "*/viewportai/hitl/langgraph.py",
+  "*/viewportai/hitl/claude_agent_sdk.py",
+  "*/viewportai/hitl/openai_agents.py",
+  "*/viewportai/hitl/pydantic_ai.py",
+]
+
+[tool.coverage.report]
+exclude_also = ["if TYPE_CHECKING:", "@overload", "raise NotImplementedError", "\\.\\.\\.$"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.format]
+exclude = ["*.md"]  # README snippets keep their aligned comments, as in DESIGN.md
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ANN", "PT", "ASYNC", "S", "TC", "PL"]
+ignore = [
+  "PLR0911",  # policy normalization and transition functions return from many branches by design (mirrors TS)
+  "PLR0912",  # same: one branch per authored key keeps the twin of the TS engine readable
+  "PLR0913",  # option-rich public functions take keyword-only arguments
+  "PLR0915",  # the gate's lifecycle steps read top to bottom
+  "PLR2004",  # magic values (status codes, widths) are clearer inline
+  "PLR0917",  # internal helpers keep the TS twin's positional signatures; every public API is keyword-only
+  "PLC0415",  # lazy imports on purpose: optional extras (httpx, psycopg, otel) and import cost
+  "S610",     # false positive: Approval.extra() reads unknown record fields, there is no Django here
+]
+
+[tool.ruff.lint.flake8-type-checking]
+# Pydantic resolves annotations at runtime: keep their imports real.
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "viewportai.hitl._types.Wire"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN", "PLR", "S", "PLC0415", "PT011", "PT018", "ASYNC110"]  # composite asserts state one property; tests poll other tasks
+"src/viewportai/hitl/testing.py" = ["S101", "PT018"]
+"src/viewportai/hitl/{sqlite,postgres}.py" = ["S608"]  # only validated table names are interpolated; values are parameters  # store_contract is an assertion suite for users' tests
+
+[tool.pyright]
+include = ["src", "tests"]
+exclude = ["**/__pycache__", ".venv"]
+typeCheckingMode = "strict"
+pythonVersion = "3.11"
+venvPath = "."
+venv = ".venv"
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["src/viewportai/hitl"]
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = "src"

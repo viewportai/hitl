@@ -1,0 +1,544 @@
+"""``viewportai.hitl.testing``: fakes that keep the real policy engine and lifecycle and replace only the humans, the
+store and the clock (DESIGN 11). A test that passes means the policy really decides that way::
+
+    def test_large_refund_needs_finance(approvals):      # the pytest fixture
+        approvals.answer("approve")
+        issue_refund("A-1002", 900)                       # the real, production-decorated function
+        assert approvals.asked("issue_refund", args={"amount": {"gt": 50}})
+
+Outside pytest: ``with hitl.testing.fake_approvals(answer="deny") as approvals:`` (or ``async with``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import math
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from itertools import count
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias, cast
+from urllib.parse import urlencode
+
+from viewportai.core import MatchResult, iso_timestamp, match, parse_duration
+from viewportai.core.testing import FakeClock, SequentialIds
+
+from ._conflict import Conflict
+from ._gate import Gate
+from ._scope import CURRENT_FAKE, FakeRecord
+from ._types import Action, Approval, Grant, ReviewInput
+from .approvers import ApproverContext, Deferred
+from .channel import InboundRequest
+from .crypto import sign_slack, standard_webhook_headers
+from .policy import Decision, Facts, Policy, PolicyInput
+from .receipts import seal
+from .store import GrantQuery, HitlStore, MemoryStore
+
+if TYPE_CHECKING:
+    from contextvars import Token
+    from datetime import datetime
+
+    from .approval import ApprovalRequest
+
+Word: TypeAlias = Literal["approve", "deny", "timeout"]
+ScriptedAnswer: TypeAlias = (
+    "Word | ReviewInput | Callable[[ApprovalRequest], Word | ReviewInput | Awaitable[Word | ReviewInput]]"
+)
+"""One scripted answer: a word, a review, or a function of the request."""
+AnswerScript: TypeAlias = (
+    "ScriptedAnswer | Sequence[ScriptedAnswer] | Mapping[str, ScriptedAnswer | Sequence[ScriptedAnswer]]"
+)
+"""A single answer, a sequence consumed in order, or answers by tool name."""
+
+_GLOB = frozenset("*?[")
+
+
+class FakeApprovals:
+    """Records gated actions inside a fake scope and answers asks from a script. A sync and async context manager."""
+
+    def __init__(
+        self, *, answer: AnswerScript = "approve", strict: bool = False, now: float | str | datetime | None = None
+    ) -> None:
+        self.clock = FakeClock(now) if now is not None else FakeClock()
+        self.store: HitlStore = MemoryStore()
+        self.requests: list[ApprovalRequest] = []
+        """Every request an approver was asked to answer."""
+        self.decisions: list[FakeRecord] = []
+        """Every gated action's outcome, in order."""
+        self.unexpected: list[str] = []
+        """Asks the script did not expect (strict mode)."""
+        self._strict = strict
+        self._script: AnswerScript = answer
+        self._queues: dict[str, list[ScriptedAnswer]] = {}
+        self._token: Token[Any] | None = None
+
+    # ---------------------------------------------------------------- scripting
+
+    def answer(self, script: AnswerScript) -> Self:
+        """Replace the script: ``approvals.answer("deny")``, a list, a mapping by tool, or a function."""
+        self._script = script
+        self._queues.clear()
+        return self
+
+    def _next(self, tool: str) -> ScriptedAnswer | None:
+        s = self._script
+        if isinstance(s, str | ReviewInput) or callable(s):
+            return cast("ScriptedAnswer", s)  # type: ignore[redundant-cast]
+        if isinstance(s, Mapping):
+            entry = cast("Mapping[str, Any]", s).get(tool)
+            key = tool
+        else:
+            entry = s
+            key = "*"
+        if entry is None:
+            return None
+        if isinstance(entry, str | ReviewInput) or callable(entry):
+            return cast("ScriptedAnswer", entry)
+        queue = self._queues.setdefault(key, list(cast("Sequence[ScriptedAnswer]", entry)))
+        return queue.pop(0) if queue else None
+
+    async def answer_request(self, request: ApprovalRequest, ctx: ApproverContext) -> ReviewInput | Deferred:
+        """The fake scope's approver: answer one requirement from the script."""
+        self.requests.append(request)
+        a = self._next(request.tool)
+        if a is None:
+            if self._strict:
+                self.unexpected.append(f"unexpected ask for {request.tool} ({request.approval_id})")
+            a = "deny" if self._strict else "approve"
+        resolved: object = a
+        if callable(a) and not isinstance(a, ReviewInput):
+            resolved = a(request)
+            if inspect.isawaitable(resolved):
+                resolved = await resolved
+        if resolved == "timeout":
+            from ._time import parse_iso
+
+            self.clock.set(parse_iso(ctx.approval.expires_at) + 1)
+            return Deferred()
+        review = (
+            ReviewInput(answer=cast("Literal['approve', 'deny']", resolved)) if isinstance(resolved, str) else resolved
+        )
+        if not isinstance(review, ReviewInput):
+            raise TypeError(f"a scripted answer must be approve, deny, timeout or a review, got {resolved!r}")
+        return review.model_copy(
+            update={"by": review.by or "fake:approvals", "digest": review.digest or request.digest}
+        )
+
+    def record(self, record: FakeRecord) -> None:
+        self.decisions.append(record)
+
+    # ---------------------------------------------------------------- reading
+
+    @property
+    def last(self) -> FakeRecord | None:
+        """The most recent gated action."""
+        return self.decisions[-1] if self.decisions else None
+
+    @property
+    def items(self) -> list[FakeRecord]:
+        """Records that needed an approval."""
+        return [d for d in self.decisions if d.asked]
+
+    def _find(self, rows: Sequence[FakeRecord], tool: str | None, args: object, rules: object) -> MatchResult:
+        data = [{"tool": r.tool, "args": r.args, "status": r.status, "rules": list(r.rules)} for r in rows]
+        want: dict[str, object] = {}
+        if tool is not None:
+            want["tool"] = {"glob": tool} if _GLOB & set(tool) else tool
+        if args is not None:
+            want["args"] = args
+        if rules is not None:
+            want["rules"] = rules
+        return match({"contains": want or {"exists": True}}, data)
+
+    def asked(self, tool: str | None = None, *, args: object = None, rules: object = None) -> MatchResult:
+        """Was an approval asked (for this tool, with args matching)? A core MatchResult: truthy when it passes, with
+        a readable repr listing what was recorded when it fails."""
+        return self._find([d for d in self.decisions if d.asked], tool, args, rules)
+
+    def allowed(self, tool: str | None = None, *, args: object = None, rules: object = None) -> MatchResult:
+        """Was it allowed by policy without asking?"""
+        return self._find([d for d in self.decisions if d.status == "allowed"], tool, args, rules)
+
+    def denied(self, tool: str | None = None, *, args: object = None, rules: object = None) -> MatchResult:
+        """Was it refused (denied, expired or cancelled)?"""
+        return self._find(
+            [d for d in self.decisions if d.status in ("denied", "expired", "cancelled")], tool, args, rules
+        )
+
+    def advance(self, duration: str | float) -> Self:
+        """Advance the fake clock: ``approvals.advance("4h")``."""
+        self.clock.advance(parse_duration(duration) if isinstance(duration, str) else duration)
+        return self
+
+    def check(self) -> None:
+        """Raise ``AssertionError`` when strict mode saw asks the script did not expect."""
+        if self.unexpected:
+            raise AssertionError(f"fake_approvals (strict): {'; '.join(self.unexpected)}")
+
+    # ---------------------------------------------------------------- scope
+
+    def __enter__(self) -> Self:
+        self._token = CURRENT_FAKE.set(self)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._token is not None:
+            CURRENT_FAKE.reset(self._token)
+            self._token = None
+        if exc[0] is None:
+            self.check()
+
+    async def __aenter__(self) -> Self:
+        return self.__enter__()
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.__exit__(*exc)
+
+    def __repr__(self) -> str:
+        return f"FakeApprovals(decisions={len(self.decisions)}, asked={len(self.items)}, now={self.clock!r})"
+
+
+def fake_approvals(
+    *, answer: AnswerScript = "approve", strict: bool = False, now: float | str | datetime | None = None
+) -> FakeApprovals:
+    """A context-local fake scope: every Gate keeps its own policy but answers through the script, a memory store and
+    a FakeClock. ``with fake_approvals(answer="deny") as approvals: ...`` (or ``async with``)."""
+    return FakeApprovals(answer=answer, strict=strict, now=now)
+
+
+class FakeGate(Gate):
+    """A gate pinned to its own fake scope, for code that builds gates per test. ``gate.approvals`` records."""
+
+    approvals: FakeApprovals
+
+
+def fake_gate(
+    policy: PolicyInput | None = None,
+    /,
+    *,
+    answer: AnswerScript = "approve",
+    strict: bool = False,
+    now: float | str | datetime | None = None,
+    **options: Any,  # noqa: ANN401 - Gate options
+) -> FakeGate:
+    """``fake_gate({"issue_refund": "ask"}, answer="deny")``."""
+    approvals = FakeApprovals(answer=answer, strict=strict, now=now)
+    gate = FakeGate(policy, store=approvals.store, clock=approvals.clock, _fake=approvals, **options)
+    gate.approvals = approvals
+    return gate
+
+
+def decide(
+    policy: PolicyInput, action: Action | Mapping[str, Any], facts: Facts | Mapping[str, Any] | None = None
+) -> Decision:
+    """Policy only: the pure decision for an action, with optional facts."""
+    return Policy.resolve(policy).evaluate(action, facts)
+
+
+# ---------------------------------------------------------------- request builders
+
+
+def slack_request(
+    *,
+    signing_secret: str,
+    approval_id: str,
+    digest: str,
+    answer: Literal["approve", "deny"] = "approve",
+    user_id: str = "U0TEST",
+    now: float | None = None,
+    path: str = "/hitl/slack",
+    action_ts: str | None = None,
+    response_url: str | None = None,
+) -> InboundRequest:
+    """A correctly signed Slack ``block_actions`` request for testing a mounted ``gate.webhooks()``::
+
+    await gate.webhooks().dispatch(slack_request(signing_secret=..., approval_id=a.id, digest=a.action_digest))
+    """
+    at = now if now is not None else time.time() * 1000
+    payload: dict[str, Any] = {
+        "type": "block_actions",
+        "user": {"id": user_id},
+        "actions": [
+            {
+                "action_id": "viewport_hitl_approve" if answer == "approve" else "viewport_hitl_deny",
+                "value": json.dumps({"a": approval_id, "d": digest, "x": answer}, separators=(",", ":")),
+                "action_ts": action_ts or str(at / 1000),
+            }
+        ],
+    }
+    if response_url:
+        payload["response_url"] = response_url
+    body = urlencode({"payload": json.dumps(payload, separators=(",", ":"))})
+    ts = math.floor(at / 1000)
+    return InboundRequest(
+        method="POST",
+        path=path,
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "x-slack-request-timestamp": str(ts),
+            "x-slack-signature": sign_slack(signing_secret, ts, body),
+        },
+        body=body,
+    )
+
+
+_msg = count(1)
+
+
+def webhook_request(
+    *,
+    secret: str,
+    body: object,
+    id: str | None = None,
+    now: float | None = None,
+    path: str = "/hitl/webhook",
+) -> InboundRequest:
+    """A Standard Webhooks signed request (review replies to ``gate.webhooks()``)."""
+    text = body if isinstance(body, str) else json.dumps(body, separators=(",", ":"))
+    at = now if now is not None else time.time() * 1000
+    headers = standard_webhook_headers(secret, id or f"msg_test_{next(_msg)}", math.floor(at / 1000), text)
+    return InboundRequest(method="POST", path=path, headers={"content-type": "application/json", **headers}, body=text)
+
+
+# ---------------------------------------------------------------- store contract
+
+T0 = 1795600800000.0  # 2026-11-25T10:00:00.000Z, written out so the suite is deterministic
+_seq = count(1)
+
+
+def sample_approval(**over: Any) -> Approval:  # noqa: ANN401 - any record field
+    """A minimal valid approval record for store tests."""
+    n = next(_seq)
+    aid = over.pop("id", f"apr_contract_{time.time_ns():x}_{n}")
+    data: dict[str, Any] = {
+        "id": aid,
+        "idempotency_key": f"key:{aid}",
+        "status": "pending",
+        "version": 1,
+        "tenant": None,
+        "action": {"tool": "issue_refund", "args": {"amount": 900}},
+        "args_digest": "sha256:" + "a" * 64,
+        "action_digest": "sha256:" + "b" * 64,
+        "decision": {
+            "effect": "ask",
+            "rules": ["large"],
+            "reason": "big",
+            "risk": 0,
+            "policy_digest": "sha256:" + "c" * 64,
+        },
+        "requirements": [{"rule": "large", "approver": "default", "quorum": 1, "satisfied": False}],
+        "requested_at": iso_timestamp(T0 + n),
+        "expires_at": iso_timestamp(T0 + 3_600_000),
+        **over,
+    }
+    return Approval.model_validate(data)
+
+
+async def store_contract(
+    make_store: Callable[[], HitlStore | Awaitable[HitlStore]],
+    *,
+    writers: int = 25,
+    cleanup: Callable[[HitlStore], object] | None = None,
+) -> None:
+    """The public conformance suite for stores (DESIGN 8): idempotent creation, CAS races with many concurrent
+    writers, listing and expiry queries, limit reservations under contention, grants, receipt head conflicts and
+    (when supported) ``watch``. Raises ``AssertionError`` naming the failed check::
+
+        async def test_my_store():
+            await hitl.testing.store_contract(lambda: MyStore(...))
+    """
+
+    async def make() -> HitlStore:
+        s = make_store()
+        return await s if inspect.isawaitable(s) else s
+
+    for name, check in _CHECKS:
+        store = await make()
+        try:
+            await check(store, writers)
+        except AssertionError as e:
+            raise AssertionError(f"store contract: {name}: {e}") from e
+        finally:
+            if cleanup is not None:
+                out = cleanup(store)
+                if inspect.isawaitable(out):
+                    await out
+            await store.close()
+
+
+async def _creates_idempotently(store: HitlStore, writers: int) -> None:
+    a = sample_approval(extra_field={"kept": True})
+    first = await store.create_or_get(a)
+    assert first.created, "first create_or_get must create"
+    second = await store.create_or_get(sample_approval(idempotency_key=a.idempotency_key))
+    assert not second.created and second.approval.id == a.id, "same key must return the first approval"
+    got = await store.get(a.id)
+    assert got is not None and got.extra("extra_field") == {"kept": True}, "unknown fields must survive"
+    found = await store.find_by_key(a.idempotency_key)
+    assert found is not None and found.id == a.id
+    assert await store.get("apr_missing") is None
+    assert await store.find_by_key("missing") is None
+
+
+async def _one_create_under_race(store: HitlStore, writers: int) -> None:
+    key = f"race:{time.time_ns()}"
+    results = await asyncio.gather(*(store.create_or_get(sample_approval(idempotency_key=key)) for _ in range(writers)))
+    assert sum(r.created for r in results) == 1, "exactly one concurrent create_or_get creates"
+    assert len({r.approval.id for r in results}) == 1
+
+
+async def _cas(store: HitlStore, writers: int) -> None:
+    a = (await store.create_or_get(sample_approval())).approval
+    ok = await store.update(a.model_copy(update={"version": 2, "status": "approved"}), 1)
+    assert not isinstance(ok, Conflict), "a fresh CAS must win"
+    stale = await store.update(a.model_copy(update={"version": 2, "status": "denied"}), 1)
+    assert isinstance(stale, Conflict) and stale.current is not None and stale.current.status == "approved"
+    assert isinstance(await store.update(a.model_copy(update={"version": 2}), 2), Conflict), "version must grow"
+    missing = await store.update(a.model_copy(update={"id": "apr_none", "version": 2}), 1)
+    assert isinstance(missing, Conflict) and missing.current is None
+
+
+async def _one_cas_winner(store: HitlStore, writers: int) -> None:
+    a = (await store.create_or_get(sample_approval())).approval
+    results = await asyncio.gather(
+        *(
+            store.update(
+                a.model_copy(update={"version": 2, "status": "approved" if i % 2 else "denied", "decided_by": f"w{i}"}),
+                1,
+            )
+            for i in range(writers)
+        )
+    )
+    winners = [r for r in results if not isinstance(r, Conflict)]
+    assert len(winners) == 1, f"exactly one of {writers} concurrent writers wins, got {len(winners)}"
+    got = await store.get(a.id)
+    assert got is not None and got.decided_by == winners[0].decided_by
+
+
+async def _lists_and_expiry(store: HitlStore, writers: int) -> None:
+    tool = f"tool_{time.time_ns()}"
+    made = [(await store.create_or_get(sample_approval(action={"tool": tool, "args": {}}))).approval for _ in range(5)]
+    p1 = await store.list(tool=tool, limit=2)
+    assert [x.id for x in p1.items] == [made[4].id, made[3].id] and p1.next is not None, "newest first"
+    p2 = await store.list(tool=tool, limit=2, cursor=p1.next)
+    assert [x.id for x in p2.items] == [made[2].id, made[1].id]
+    p3 = await store.list(tool=tool, limit=2, cursor=p2.next)
+    assert [x.id for x in p3.items] == [made[0].id] and p3.next is None
+    await store.update(made[0].model_copy(update={"version": 2, "status": "approved"}), 1)
+    assert len((await store.list(tool=tool, status="pending")).items) == 4
+    assert len((await store.list(tool=tool, tenant="acme")).items) == 0
+    due = await store.due_for_expiry(iso_timestamp(T0 + 3_600_000), 1000)
+    assert any(d.id == made[1].id for d in due) and all(d.id != made[0].id for d in due)
+    assert await store.due_for_expiry(iso_timestamp(T0), 1000) == []
+
+
+async def _limits(store: HitlStore, writers: int) -> None:
+    key = f"limit:{time.time_ns()}"
+    hour = 3_600_000
+    results = await asyncio.gather(
+        *(store.reserve(key=key, amount=1, max=10, window_ms=hour, ttl_ms=60_000, now=T0) for _ in range(writers))
+    )
+    ok = [r for r in results if r.ok]
+    assert len(ok) == min(10, writers), f"reservations must not overspend: {len(ok)}"
+    assert await store.usage(key, hour, T0) == min(10, writers)
+    first, second = ok[0], ok[1]
+    await store.release(cast("str", second.id))
+    assert await store.usage(key, hour, T0) == min(10, writers) - 1
+    await store.commit(cast("str", first.id), T0)
+    assert await store.usage(key, hour, T0 + 120_000) == 1, "reservations lapse; commits stay"
+    assert await store.usage(key, hour, T0 + hour + 1) == 0, "usage leaves the window"
+    big = await store.reserve(key=key, amount=5, max=5, window_ms=hour, ttl_ms=60_000, now=T0 + 120_000)
+    assert not big.ok
+    unchecked = await store.reserve(key=key, amount=50, max=math.inf, window_ms=hour, ttl_ms=60_000, now=T0)
+    assert unchecked.ok
+
+
+async def _grants(store: HitlStore, writers: int) -> None:
+    tool = f"g_{time.time_ns()}"
+    g = Grant(
+        id=f"grt_{tool}",
+        tenant="acme",
+        scope="session",
+        scope_key="s1",
+        tool=tool,
+        match="tool",
+        approval_id="apr_1",
+        created_at=iso_timestamp(T0),
+        expires_at=iso_timestamp(T0 + 1000),
+    )
+    await store.put_grant(g)
+    q = GrantQuery(tenant="acme", scope_keys=["session:s1"], tool=tool, now_iso=iso_timestamp(T0))
+    assert [x.id for x in await store.find_grants(q)] == [g.id]
+    assert await store.find_grants(GrantQuery(None, q.scope_keys, tool, q.now_iso)) == []
+    assert await store.find_grants(GrantQuery("acme", ["session:s2"], tool, q.now_iso)) == []
+    assert await store.find_grants(GrantQuery("acme", q.scope_keys, tool, iso_timestamp(T0 + 1000))) == []
+    assert await store.revoke_grant(g.id, iso_timestamp(T0))
+    assert not await store.revoke_grant(g.id, iso_timestamp(T0))
+    assert await store.find_grants(q) == []
+
+
+async def _receipts(store: HitlStore, writers: int) -> None:
+    receipts = store.receipts
+    if receipts is None:
+        return
+    head0 = await receipts.head()
+    r1 = seal({"kind": "decision", "effect": "allow"}, head0, f"rcp_{time.time_ns()}", iso_timestamp(T0))
+    results = await asyncio.gather(
+        *(receipts.append(r1, head0.digest if head0 else None) for _ in range(min(writers, 10)))
+    )
+    assert sum(not isinstance(r, Conflict) for r in results) == 1, "exactly one append wins the head"
+    stale = await receipts.append(
+        seal({"kind": "decision"}, head0, "rcp_x", iso_timestamp(T0)), head0.digest if head0 else None
+    )
+    assert isinstance(stale, Conflict)
+    head1 = await receipts.head()
+    assert head1 is not None and (head1.seq, head1.digest) == (r1["seq"], r1["entry_digest"])
+    assert [r async for r in receipts.read(r1["seq"])] == [r1]
+
+
+async def _watch(store: HitlStore, writers: int) -> None:
+    watch = getattr(store, "watch", None)
+    if watch is None:
+        return
+    a = (await store.create_or_get(sample_approval())).approval
+    it: Any = watch(a.id)
+    nxt = asyncio.ensure_future(anext(it))
+    await asyncio.sleep(0.05)
+    await store.update(a.model_copy(update={"version": 2, "status": "approved"}), 1)
+    got = await asyncio.wait_for(nxt, 3)
+    assert got.status == "approved", "watchers see new versions"
+    await it.aclose()
+
+
+_CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
+    ("creates idempotently by key and reads back unknown fields", _creates_idempotently),
+    ("creates exactly one approval under concurrent create_or_get", _one_create_under_race),
+    ("compare-and-set: stale versions conflict with the current record", _cas),
+    ("exactly one of many concurrent writers wins a CAS race", _one_cas_winner),
+    ("lists newest first with filters and pages, and finds overdue approvals", _lists_and_expiry),
+    ("reserves limits atomically under contention", _limits),
+    ("stores, finds and revokes grants by scope, tool and tenant", _grants),
+    ("appends receipts with compare-and-set on the chain head", _receipts),
+    ("pushes new versions to watchers when it supports watch", _watch),
+)
+STORE_CONTRACT_CHECKS: tuple[str, ...] = tuple(n for n, _ in _CHECKS)
+
+
+__all__ = [
+    "STORE_CONTRACT_CHECKS",
+    "AnswerScript",
+    "FakeApprovals",
+    "FakeClock",
+    "FakeGate",
+    "FakeRecord",
+    "ScriptedAnswer",
+    "SequentialIds",
+    "decide",
+    "fake_approvals",
+    "fake_gate",
+    "sample_approval",
+    "slack_request",
+    "store_contract",
+    "webhook_request",
+]

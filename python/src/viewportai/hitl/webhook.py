@@ -1,0 +1,154 @@
+"""``hitl.webhook(...)``: POSTs approval requests as JSON signed per Standard Webhooks, and accepts reviews POSTed back
+to ``gate.webhooks()`` signed the same way (DESIGN 6). ``webhook-id`` is the review id, so a replayed request is a
+duplicate and never a second transition; the timestamp must be inside a 5 minute window.
+
+Inbound body: ``{"approval_id", "answer": "approve" | "deny", "by", "digest", "reason"?, "message"?, "edited_args"?}``
+(optionally wrapped in ``{"data": ...}``)."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from typing import TYPE_CHECKING, Any, cast
+
+from viewportai.core import iso_timestamp, new_id
+
+from ._errors import HitlError
+from ._http import Transport, default_transport, env, required
+from ._modules import callable_module
+from ._types import Approval, Delivery, ReviewInput
+from .channel import InboundRequest, InboundResponse, InboundReview, Rejected, Verified
+from .crypto import DEFAULT_TOLERANCE_S, standard_webhook_headers, verify_standard_webhook
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from .approval import ApprovalRequest
+
+
+class WebhookReceiver:
+    def __init__(self, channel: WebhookChannel) -> None:
+        self._c = channel
+
+    async def verify(self, request: InboundRequest, now: float) -> Verified | Rejected:
+        if request.method != "POST":
+            return Rejected(405, "hitl.method_not_allowed", "POST only")
+        check = verify_standard_webhook(self._c.secret(), request.headers, request.body, now, self._c.tolerance_s)
+        if not check.ok:
+            return Rejected(401, check.code or "hitl.signature_invalid", check.reason or "")
+        return Verified(request)
+
+    async def parse(self, verified: Verified) -> InboundReview | InboundResponse:
+        try:
+            body: object = json.loads(verified.request.body)
+        except ValueError:
+            return InboundResponse(400, "body is not JSON")
+        b: object = body
+        if isinstance(body, dict) and isinstance(cast("dict[str, Any]", body).get("data"), dict):
+            b = cast("dict[str, Any]", body)["data"]
+        if not isinstance(b, dict):
+            return InboundResponse(400, "expected { approval_id, answer, by, digest }")
+        d = cast("dict[str, Any]", b)
+        if not isinstance(d.get("approval_id"), str) or d.get("answer") not in ("approve", "deny"):
+            return InboundResponse(400, "expected { approval_id, answer, by, digest }")
+        if not isinstance(d.get("by"), str) or not isinstance(d.get("digest"), str):
+            return InboundResponse(400, "by and digest are required")
+        return InboundReview(
+            approval_id=d["approval_id"],
+            review=ReviewInput(
+                id=f"{self._c.name}:{verified.request.header('webhook-id')}",
+                answer=d["answer"],
+                by=d["by"],
+                digest=d["digest"],
+                decided_via="channel",
+                reason=d["reason"] if isinstance(d.get("reason"), str) else None,
+                message=d["message"] if isinstance(d.get("message"), str) else None,
+                edited_args=d.get("edited_args") if d["answer"] == "approve" else None,
+            ),
+        )
+
+
+class WebhookChannel:
+    """A receive-only webhook channel: reviews POSTed to ``gate.webhooks()``. ``webhook(url=...)`` returns a
+    ``WebhookSender`` that also delivers requests."""
+
+    def __init__(
+        self,
+        *,
+        url: str | None = None,
+        secret: str | None = None,
+        name: str = "webhook",
+        transport: Transport | None = None,
+        now: Callable[[], float] | None = None,
+        tolerance_s: float = DEFAULT_TOLERANCE_S,
+    ) -> None:
+        self.url = url
+        self._secret = secret
+        self._name = name
+        self.transport: Transport = transport or default_transport
+        self._now = now or (lambda: time.time() * 1000)
+        self.tolerance_s = tolerance_s
+        self._receiver = WebhookReceiver(self)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def secret(self) -> str:
+        return required(
+            self._secret or env("VIEWPORT_HITL_WEBHOOK_SECRET"), "Webhook secret", "VIEWPORT_HITL_WEBHOOK_SECRET"
+        )
+
+    async def _post(self, kind: str, data: object) -> str:
+        if not self.url:
+            raise HitlError("hitl.channel_failed", f'webhook channel "{self._name}" has no url to deliver to')
+        msg_id = new_id("msg")
+        now = self._now()
+        body = json.dumps({"type": kind, "timestamp": iso_timestamp(now), "data": data}, separators=(",", ":"))
+        headers = standard_webhook_headers(self.secret(), msg_id, math.floor(now / 1000), body)
+        res = await self.transport("POST", self.url, {"content-type": "application/json", **headers}, body)
+        if not res.ok:
+            raise HitlError("hitl.channel_failed", f"webhook {self.url} answered {res.status}")
+        return msg_id
+
+    def receiver(self) -> WebhookReceiver:
+        return self._receiver
+
+
+class WebhookSender(WebhookChannel):
+    """A webhook channel that POSTs requests (and decisions) to ``url``."""
+
+    async def deliver(self, request: ApprovalRequest) -> str | None:
+        return await self._post("approval.requested", request.to_json())
+
+    async def update(self, approval: Approval, deliveries: Sequence[Delivery]) -> None:
+        await self._post(
+            "approval.decided",
+            {
+                "approval_id": approval.id,
+                "status": approval.status,
+                "decided_by": approval.decided_by,
+                "decided_at": approval.decided_at,
+                "message": approval.message,
+            },
+        )
+
+
+def webhook(
+    *,
+    url: str | None = None,
+    secret: str | None = None,
+    name: str = "webhook",
+    transport: Transport | None = None,
+    now: Callable[[], float] | None = None,
+    tolerance_s: float = DEFAULT_TOLERANCE_S,
+) -> WebhookChannel | WebhookSender:
+    """``hitl.webhook(url=..., secret=...)``. The secret defaults to ``VIEWPORT_HITL_WEBHOOK_SECRET``."""
+    cls = WebhookSender if url else WebhookChannel
+    return cls(url=url, secret=secret, name=name, transport=transport, now=now, tolerance_s=tolerance_s)
+
+
+callable_module(__name__, webhook)
+
+__all__ = ["WebhookChannel", "WebhookReceiver", "WebhookSender", "webhook"]

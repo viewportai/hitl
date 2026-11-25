@@ -1,0 +1,283 @@
+"""The approval state machine (DESIGN 4.1), pure: every function returns the next record (``version + 1``) or why
+not. The gate does the IO and the compare-and-set. Pinned by ``spec/conformance/lifecycle``."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
+
+from viewportai.core import iso_timestamp
+
+from .._time import parse_iso
+from .._types import Approval, Effect, Requirement, Review
+from ..policy import ApproverSpec
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence, Set
+
+
+@dataclass(frozen=True, slots=True)
+class EditCheck:
+    """The gate's re-evaluation of an approve with ``edited_args``."""
+
+    args: Any
+    digest: str
+    effect: Effect
+    requirements: Sequence[Requirement]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewContext:
+    """Everything the pure transitions need, resolved by the gate beforehand."""
+
+    now: float
+    use_by_ms: float
+    """How long an approved approval stays redeemable."""
+    approvers: Mapping[str, ApproverSpec] = field(default_factory=dict[str, ApproverSpec])
+    default_channel: str | None = None
+    """The channel behind the implicit ``default`` approver, when one is configured."""
+    code_approvers: Set[str] = frozenset()
+    """Approvers registered in code; their reviews come ``by: "auto:<name>"``."""
+    reviewer_identity: str | None = None
+    actor_identity: str | None = None
+    trusted: bool = False
+    """Reviews from a trusted resume payload count for every requirement."""
+    edit: EditCheck | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewOutcome:
+    """``accepted`` (with ``decided``), ``duplicate``, ``conflict`` (someone already decided) or ``rejected``."""
+
+    kind: Literal["accepted", "duplicate", "conflict", "rejected"]
+    approval: Approval
+    decided: bool = False
+    code: str | None = None
+    message: str | None = None
+
+
+def eligible(
+    by: str,
+    approver_name: str,
+    *,
+    approvers: Mapping[str, ApproverSpec],
+    default_channel: str | None = None,
+    code_approvers: Set[str] = frozenset(),
+) -> bool:
+    """Does a reviewer identity count for an approver? Members when listed, else the approver's channel namespace."""
+    if approver_name in code_approvers:
+        return by == f"auto:{approver_name}"
+    spec = approvers.get(approver_name)
+    namespace = by[: by.index(":")] if ":" in by else ""
+    if spec is not None:
+        if spec.members:
+            return by in spec.members
+        return namespace == spec.channel
+    if approver_name == "default" and default_channel is not None:
+        return namespace == default_channel
+    return False
+
+
+def satisfy(approval: Approval, ctx: ReviewContext, trusted_ids: Set[str] = frozenset()) -> tuple[Requirement, ...]:
+    """Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target."""
+    target = approval.target_digest
+    # A review counts for the action it saw, or for the edited action it produced.
+    approvals = [r for r in approval.reviews if r.answer == "approve" and target in (r.digest, r.edit_digest)]
+    out: list[Requirement] = []
+    for req in approval.requirements:
+        who = {
+            r.by
+            for r in approvals
+            if r.id in trusted_ids
+            or r.decided_via == "resume_payload"
+            or eligible(
+                r.by,
+                req.approver,
+                approvers=ctx.approvers,
+                default_channel=ctx.default_channel,
+                code_approvers=ctx.code_approvers,
+            )
+        }
+        out.append(req.model_copy(update={"satisfied": len(who) >= req.quorum}))
+    return tuple(out)
+
+
+def _self_approval_allowed(names: Sequence[str], approvers: Mapping[str, ApproverSpec]) -> bool:
+    return bool(names) and all((s := approvers.get(n)) is not None and s.self_approval is True for n in names)
+
+
+def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> ReviewOutcome:
+    """Apply one review to a pending approval."""
+    # Idempotency first: a replayed answer is a duplicate even after the approval was decided.
+    if any(r.id == review.id for r in approval.reviews):
+        return ReviewOutcome("duplicate", approval)
+    if approval.status != "pending":
+        by = f" by {approval.decided_by}" if approval.decided_by else ""
+        return ReviewOutcome(
+            "conflict", approval, code="hitl.already_decided", message=f"Approval is already {approval.status}{by}"
+        )
+    if ctx.now >= parse_iso(approval.expires_at):
+        return ReviewOutcome("rejected", approval, code="hitl.expired", message="Approval has expired")
+    if review.digest != approval.target_digest:
+        return ReviewOutcome(
+            "rejected",
+            approval,
+            code="hitl.digest_mismatch",
+            message="The review is for a different version of this action",
+        )
+    names = list(dict.fromkeys(r.approver for r in approval.requirements))
+    eligible_names = (
+        names
+        if ctx.trusted
+        else [
+            n
+            for n in names
+            if eligible(
+                review.by,
+                n,
+                approvers=ctx.approvers,
+                default_channel=ctx.default_channel,
+                code_approvers=ctx.code_approvers,
+            )
+        ]
+    )
+    if not eligible_names:
+        return ReviewOutcome(
+            "rejected", approval, code="hitl.not_a_member", message=f"{review.by} may not answer this approval"
+        )
+    if (
+        not ctx.trusted
+        and ctx.reviewer_identity
+        and ctx.actor_identity
+        and ctx.reviewer_identity == ctx.actor_identity
+        and not _self_approval_allowed(eligible_names, ctx.approvers)
+    ):
+        return ReviewOutcome(
+            "rejected", approval, code="hitl.self_approval", message="The requester cannot approve their own action"
+        )
+    at = iso_timestamp(ctx.now)
+    recorded = review.model_copy(
+        update={
+            "at": review.at if review.at is not None else at,
+            **({"edit_digest": ctx.edit.digest} if review.edited_args is not None and ctx.edit is not None else {}),
+        }
+    )
+    base = approval.model_copy(update={"reviews": (*approval.reviews, recorded), "version": approval.version + 1})
+
+    if review.answer == "escalate":
+        return ReviewOutcome("accepted", base, decided=False)
+    if review.answer == "deny":
+        return ReviewOutcome(
+            "accepted",
+            base.model_copy(
+                update={
+                    "status": "denied",
+                    "decided_at": at,
+                    "decided_by": review.by,
+                    "message": review.message if review.message is not None else review.reason,
+                }
+            ),
+            decided=True,
+        )
+    nxt = base
+    if review.edited_args is not None:
+        if not approval.edits:
+            return ReviewOutcome(
+                "rejected", approval, code="hitl.edits_not_allowed", message="This approval does not allow edits"
+            )
+        edit = ctx.edit
+        if edit is None:
+            raise ValueError("apply_review: edited_args needs ctx.edit (the gate re-evaluates the edited action)")
+        if edit.effect == "deny":
+            return ReviewOutcome(
+                "accepted",
+                base.model_copy(
+                    update={
+                        "status": "denied",
+                        "decided_at": at,
+                        "decided_by": review.by,
+                        "message": f"The edited action is denied by policy: {edit.reason}",
+                    }
+                ),
+                decided=True,
+            )
+        have = {(r.rule, r.approver) for r in approval.requirements}
+        added = tuple(
+            Requirement(rule=r.rule, approver=r.approver, quorum=r.quorum, satisfied=False)
+            for r in edit.requirements
+            if (r.rule, r.approver) not in have
+        )
+        nxt = base.model_copy(
+            update={
+                "granted_args": edit.args,
+                "granted_digest": edit.digest,
+                "requirements": (*approval.requirements, *added),
+            }
+        )
+    requirements = satisfy(nxt, ctx, frozenset({review.id}) if ctx.trusted else frozenset())
+    nxt = nxt.model_copy(update={"requirements": requirements})
+    if all(r.satisfied for r in requirements):
+        nxt = nxt.model_copy(
+            update={
+                "status": "approved",
+                "decided_at": at,
+                "decided_by": review.by,
+                "use_by": iso_timestamp(ctx.now + ctx.use_by_ms),
+            }
+        )
+        return ReviewOutcome("accepted", nxt, decided=True)
+    return ReviewOutcome("accepted", nxt, decided=False)
+
+
+def expire_if_due(approval: Approval, now: float, use_by_ms: float) -> Approval | None:
+    """Lazy expiry: a pending approval past its deadline becomes expired (or approved, for ``on_timeout: allow``)."""
+    if approval.status != "pending" or now < parse_iso(approval.expires_at):
+        return None
+    at = iso_timestamp(now)
+    if approval.on_timeout == "allow":
+        return approval.model_copy(
+            update={
+                "status": "approved",
+                "version": approval.version + 1,
+                "decided_at": at,
+                "decided_by": "timeout",
+                "use_by": iso_timestamp(now + use_by_ms),
+            }
+        )
+    return approval.model_copy(
+        update={
+            "status": "expired",
+            "version": approval.version + 1,
+            "decided_at": at,
+            "decided_by": "timeout",
+            "message": approval.message if approval.message is not None else "The approval request expired",
+        }
+    )
+
+
+def cancel(approval: Approval, reason: str, now: float, by: str = "system") -> Approval | None:
+    """Cancel a pending approval; terminal approvals are left alone (``None``)."""
+    if approval.status != "pending":
+        return None
+    return approval.model_copy(
+        update={
+            "status": "cancelled",
+            "version": approval.version + 1,
+            "decided_at": iso_timestamp(now),
+            "decided_by": by,
+            "message": reason,
+        }
+    )
+
+
+__all__ = [
+    "EditCheck",
+    "ReviewContext",
+    "ReviewOutcome",
+    "apply_review",
+    "cancel",
+    "eligible",
+    "expire_if_due",
+    "satisfy",
+]

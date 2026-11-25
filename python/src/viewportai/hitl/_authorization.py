@@ -1,0 +1,119 @@
+"""``Authorization``: what a caller acts on (DESIGN 2.3). A value: denied, expired and pending are outcomes."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+from ._errors import ActionDenied, ApprovalPending
+
+if TYPE_CHECKING:
+    from ._types import Action, Approval, AuthorizationStatus
+    from .policy import Decision
+
+Settle = Callable[[bool, BaseException | None], Awaitable[None]]
+
+
+class Authorization:
+    """The outcome of ``gate.authorize``. After executing a granted action call ``succeeded()`` or ``failed(err)``
+    so limit reservations commit or release and the ``executed`` receipt is written; ``@gate`` and ``gate.wrap``
+    do it for you."""
+
+    __slots__ = (
+        "_args",
+        "_settle",
+        "_settled",
+        "action",
+        "approval",
+        "code",
+        "consumed",
+        "decision",
+        "message",
+        "status",
+    )
+
+    def __init__(
+        self,
+        *,
+        status: AuthorizationStatus,
+        action: Action,
+        decision: Decision,
+        args: Any = None,  # noqa: ANN401 - args are any JSON
+        approval: Approval | None = None,
+        message: str = "",
+        code: str | None = None,
+        consumed: bool = False,
+        settle: Settle | None = None,
+    ) -> None:
+        self.status: AuthorizationStatus = status
+        self.action = action
+        self.decision = decision
+        self.approval = approval
+        self.message = message
+        """What to tell the model on refusal."""
+        self.code = code
+        """Machine reason for refusals, e.g. ``hitl.no_approver``, ``hitl.invalid_args``, ``hitl.already_used``."""
+        self.consumed = consumed
+        """True when this authorization consumed its approval (or reserved limits for an allow)."""
+        # Refusals may carry args JSON cannot represent (that is why they were refused): keep a readable copy.
+        self._args = json.dumps(args, default=repr) if args is not None else None
+        self._settle = settle
+        self._settled = False
+
+    @property
+    def args(self) -> Any:  # noqa: ANN401 - args are any JSON
+        """The args to execute with: the approver's edited args when there were edits. A fresh copy each time."""
+        return json.loads(self._args) if self._args is not None else None
+
+    @property
+    def granted(self) -> bool:
+        """True only for allow, or an ask that ended approved."""
+        return self.status in ("allowed", "approved")
+
+    @property
+    def pending(self) -> bool:
+        return self.status == "pending"
+
+    def raise_for_status(self) -> Authorization:
+        """Raise ``ActionDenied`` or ``ApprovalPending`` when not granted. Returns ``self`` for chaining."""
+        if self.granted:
+            return self
+        if self.status == "pending" and self.approval is not None:
+            raise ApprovalPending(self, self.approval)
+        raise ActionDenied(self)
+
+    async def succeeded(self) -> None:
+        """After execution: commit limit reservations and write the ``executed`` receipt. Idempotent."""
+        if self._settled:
+            return
+        self._settled = True
+        if self._settle is not None:
+            await self._settle(True, None)
+
+    async def failed(self, error: BaseException | None = None) -> None:
+        """After a failed execution: release limit reservations and record the error type. Idempotent."""
+        if self._settled:
+            return
+        self._settled = True
+        if self._settle is not None:
+            await self._settle(False, error)
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"status": self.status, "granted": self.granted, "message": self.message}
+        if self.code:
+            out["code"] = self.code
+        out["decision"] = self.decision.to_json()
+        out["approval_id"] = self.approval.id if self.approval is not None else None
+        return out
+
+    def __bool__(self) -> bool:
+        return self.granted
+
+    def __repr__(self) -> str:
+        extra = f", code={self.code!r}" if self.code else ""
+        aid = f", approval={self.approval.id!r}" if self.approval is not None else ""
+        return f"Authorization(status={self.status!r}, tool={self.action.tool!r}{aid}{extra})"
+
+
+__all__ = ["Authorization"]

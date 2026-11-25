@@ -12,12 +12,12 @@ setup-py:
 	cd python && $(UV) sync --all-extras
 
 fix:
-	$(PNPM) exec biome check --write .
+	cd ts && $(PNPM) exec biome check --write ..
 	cd python && $(UV) run ruff format . && $(UV) run ruff check --fix .
 
 lint: lint-ts lint-py
 lint-ts:
-	$(PNPM) exec biome check .
+	cd ts && $(PNPM) exec biome check ..
 lint-py:
 	cd python && $(UV) run ruff check . && $(UV) run ruff format --check .
 

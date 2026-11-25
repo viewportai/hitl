@@ -1,0 +1,249 @@
+"""The in-process store (DESIGN 8): approvals, limits, grants and receipts. The default; ideal for tests and single
+processes. Thread safe and loop agnostic, so sync gated functions (which run on a helper loop) share it safely.
+Records are kept as JSON and parsed on read, like a database: nothing a caller mutates reaches the store."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import threading
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from viewportai.core import new_id
+
+from .._types import Approval, ApprovalStatus, Grant
+from ..receipts import ChainHead, Receipt
+from ._types import ANY_TENANT, Conflict, Created, GrantQuery, Page, ReserveResult, TenantFilter
+
+if TYPE_CHECKING:
+    import builtins
+    from collections.abc import AsyncIterator
+
+
+def _dump(a: Approval | Grant) -> str:
+    return json.dumps(a.to_json(), separators=(",", ":"))
+
+
+@dataclass(slots=True)
+class _Usage:
+    id: str
+    key: str
+    amount: float
+    at: float
+    state: str
+    expires_at: float
+
+
+class MemoryReceipts:
+    """Receipts in memory."""
+
+    def __init__(self) -> None:
+        self._items: list[str] = []
+        self._lock = threading.Lock()
+
+    async def append(self, receipt: Receipt, expected_head: str | None) -> Receipt | Conflict:
+        with self._lock:
+            head = json.loads(self._items[-1])["entry_digest"] if self._items else None
+            if head != expected_head:
+                return Conflict()
+            self._items.append(json.dumps(receipt, separators=(",", ":")))
+            return receipt
+
+    async def head(self) -> ChainHead | None:
+        with self._lock:
+            if not self._items:
+                return None
+            last = json.loads(self._items[-1])
+            return ChainHead(int(last["seq"]), str(last["entry_digest"]))
+
+    async def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]:
+        with self._lock:
+            items = list(self._items)
+        for line in items:
+            r: dict[str, Any] = json.loads(line)
+            if int(r["seq"]) >= from_seq:
+                yield r
+
+
+class MemoryStore:
+    """``hitl.memory()``: the default store."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._approvals: dict[str, str] = {}
+        self._by_key: dict[str, str] = {}
+        self._usage: list[_Usage] = []
+        self._grants: dict[str, str] = {}
+        self._listeners: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[Approval]]]] = {}
+        self._receipts = MemoryReceipts()
+
+    @property
+    def name(self) -> str:
+        return "memory"
+
+    @property
+    def receipts(self) -> MemoryReceipts:
+        return self._receipts
+
+    async def close(self) -> None:
+        return None
+
+    # ---------------------------------------------------------------- approvals
+
+    async def create_or_get(self, approval: Approval) -> Created:
+        with self._lock:
+            existing = self._by_key.get(approval.idempotency_key)
+            if existing is not None:
+                return Created(Approval.model_validate_json(self._approvals[existing]), False)
+            self._approvals[approval.id] = _dump(approval)
+            self._by_key[approval.idempotency_key] = approval.id
+            return Created(Approval.model_validate_json(self._approvals[approval.id]), True)
+
+    async def get(self, approval_id: str) -> Approval | None:
+        with self._lock:
+            raw = self._approvals.get(approval_id)
+        return Approval.model_validate_json(raw) if raw is not None else None
+
+    async def find_by_key(self, key: str) -> Approval | None:
+        with self._lock:
+            aid = self._by_key.get(key)
+            raw = self._approvals.get(aid) if aid is not None else None
+        return Approval.model_validate_json(raw) if raw is not None else None
+
+    async def update(self, approval: Approval, expected_version: int) -> Approval | Conflict:
+        with self._lock:
+            raw = self._approvals.get(approval.id)
+            current = Approval.model_validate_json(raw) if raw is not None else None
+            if current is None or current.version != expected_version or approval.version <= expected_version:
+                return Conflict(current)
+            self._approvals[approval.id] = _dump(approval)
+            stored = self._approvals[approval.id]
+            listeners = list(self._listeners.get(approval.id, ()))
+        for loop, queue in listeners:
+            loop.call_soon_threadsafe(queue.put_nowait, Approval.model_validate_json(stored))
+        return Approval.model_validate_json(stored)
+
+    async def list(
+        self,
+        *,
+        status: ApprovalStatus | None = None,
+        tenant: str | TenantFilter | None = ANY_TENANT,
+        tool: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> Page:
+        with self._lock:
+            records = [Approval.model_validate_json(r) for r in self._approvals.values()]
+        rows = [
+            a
+            for a in records
+            if (status is None or a.status == status)
+            and (tenant is ANY_TENANT or a.tenant == tenant)
+            and (tool is None or a.action.tool == tool)
+        ]
+        rows.sort(key=lambda a: (a.requested_at, a.id), reverse=True)
+        start = int(cursor) if cursor else 0
+        items = tuple(rows[start : start + limit])
+        return Page(items, str(start + limit) if start + limit < len(rows) else None)
+
+    async def due_for_expiry(self, now_iso: str, limit: int) -> builtins.list[Approval]:
+        with self._lock:
+            records = [Approval.model_validate_json(r) for r in self._approvals.values()]
+        return [a for a in records if a.status == "pending" and a.expires_at <= now_iso][:limit]
+
+    async def watch(self, approval_id: str) -> AsyncIterator[Approval]:
+        """New versions of one approval, pushed in process."""
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Approval] = asyncio.Queue()
+        entry = (loop, queue)
+        with self._lock:
+            self._listeners.setdefault(approval_id, []).append(entry)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            with self._lock:
+                subs = self._listeners.get(approval_id, [])
+                if entry in subs:
+                    subs.remove(entry)
+                if not subs:
+                    self._listeners.pop(approval_id, None)
+
+    # ---------------------------------------------------------------- limits
+
+    def _live(self, key: str, window_ms: float, now: float) -> float:
+        total = 0.0
+        for u in self._usage:
+            if u.key != key or u.at <= now - window_ms:
+                continue
+            if u.state == "committed" or u.expires_at > now:
+                total += u.amount
+        return total
+
+    async def reserve(
+        self, *, key: str, amount: float, max: float, window_ms: float, ttl_ms: float, now: float
+    ) -> ReserveResult:
+        with self._lock:
+            used = self._live(key, window_ms, now)
+            if not math.isinf(max) and used + amount > max:
+                return ReserveResult(ok=False, usage=used)
+            rid = new_id("rsv")
+            self._usage.append(_Usage(rid, key, amount, now, "reserved", now + ttl_ms))
+            return ReserveResult(ok=True, id=rid)
+
+    async def commit(self, reservation_id: str, now: float) -> None:
+        with self._lock:
+            for u in self._usage:
+                if u.id == reservation_id:
+                    u.state = "committed"
+
+    async def release(self, reservation_id: str) -> None:
+        with self._lock:
+            self._usage = [u for u in self._usage if not (u.id == reservation_id and u.state == "reserved")]
+
+    async def usage(self, key: str, window_ms: float, now: float) -> float:
+        with self._lock:
+            return self._live(key, window_ms, now)
+
+    # ---------------------------------------------------------------- grants
+
+    async def put_grant(self, grant: Grant) -> None:
+        with self._lock:
+            self._grants[grant.id] = _dump(grant)
+
+    async def find_grants(self, query: GrantQuery) -> builtins.list[Grant]:
+        with self._lock:
+            grants = [Grant.model_validate_json(g) for g in self._grants.values()]
+        return sorted(
+            (
+                g
+                for g in grants
+                if g.tenant == query.tenant
+                and g.tool == query.tool
+                and f"{g.scope}:{g.scope_key}" in query.scope_keys
+                and g.revoked_at is None
+                and g.expires_at > query.now_iso
+            ),
+            key=lambda g: g.id,
+        )
+
+    async def revoke_grant(self, grant_id: str, now_iso: str) -> bool:
+        with self._lock:
+            raw = self._grants.get(grant_id)
+            if raw is None:
+                return False
+            g = Grant.model_validate_json(raw)
+            if g.revoked_at is not None:
+                return False
+            self._grants[grant_id] = _dump(g.model_copy(update={"revoked_at": now_iso}))
+            return True
+
+
+def memory() -> MemoryStore:
+    """``hitl.memory()``: the default in-process store."""
+    return MemoryStore()
+
+
+__all__ = ["MemoryReceipts", "MemoryStore", "memory"]
