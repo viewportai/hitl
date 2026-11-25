@@ -1,0 +1,168 @@
+name: approval transitions
+# Pure state machine: applyReview / apply_review, expireIfDue / expire_if_due, cancel. Each case shallow-merges
+# `approval` over `base.approval` and `context` over `base.context`, applies `op`, and checks `expect`.
+base:
+  approval:
+    id: apr_1
+    idempotency_key: "gate:-:toolu_1:sha256:aaaa"
+    status: pending
+    version: 1
+    tenant: null
+    action: { tool: issue_refund, args: { amount: 900 }, call_id: toolu_1, actor: { id: "user:42" } }
+    args_digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    action_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    decision: { effect: ask, rules: [large-refunds], reason: Big refund, risk: 0, policy_digest: "sha256:7777777777777777777777777777777777777777777777777777777777777777" }
+    requirements: [{ rule: large-refunds, approver: finance, quorum: 1, satisfied: false }]
+    reviews: []
+    granted_args: null
+    granted_digest: null
+    requested_at: "2026-11-25T10:00:00.000Z"
+    expires_at: "2026-11-25T14:00:00.000Z"
+    on_timeout: deny
+    decided_at: null
+    decided_by: null
+    use_by: null
+    consumed_at: null
+    message: null
+    edits: false
+    deliveries: []
+    resume: null
+    trace: null
+    bound_paths: []
+    nonce: null
+    superseded_by: null
+  context:
+    now: "2026-11-25T10:05:00.000Z"
+    use_by_ms: 14400000
+    approvers:
+      finance: { channel: slack, members: ["slack:UDANA", "slack:UBOB"] }
+      security: { channel: slack, members: ["slack:USEC"] }
+      ops: { channel: slack, quorum: 2, self_approval: true }
+cases:
+  - name: member approves and the approval is decided
+    op: review
+    review: { id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved, version: 2, decided_by: "slack:UDANA", use_by: "2026-11-25T14:05:00.000Z" }
+  - name: deny is a veto
+    op: review
+    review: { id: r1, answer: deny, by: "slack:UBOB", message: amount looks wrong, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: denied, message: amount looks wrong }
+  - name: non-member is rejected
+    op: review
+    review: { id: r1, answer: approve, by: "slack:UMALLORY", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.not_a_member, status: pending, version: 1 }
+  - name: wrong channel namespace is rejected
+    op: review
+    approval: { requirements: [{ rule: r, approver: security, quorum: 1, satisfied: false }] }
+    review: { id: r1, answer: approve, by: "cli:dana@host", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.not_a_member }
+  - name: digest mismatch is rejected
+    op: review
+    review: { id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+    expect: { kind: rejected, code: hitl.digest_mismatch, status: pending }
+  - name: duplicate review id is a duplicate even after a decision
+    op: review
+    approval: { status: approved, version: 2, reviews: [{ id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] }
+    review: { id: r1, answer: deny, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: duplicate, status: approved, version: 2 }
+  - name: a second answer after a decision conflicts
+    op: review
+    approval: { status: approved, version: 2, decided_by: "slack:UDANA" }
+    review: { id: r2, answer: deny, by: "slack:UBOB", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: conflict, code: hitl.already_decided, status: approved }
+  - name: answers after expiry are rejected
+    op: review
+    context: { now: "2026-11-25T14:00:00.000Z" }
+    review: { id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.expired }
+  - name: self approval is refused through resolved identities
+    op: review
+    context: { reviewer_identity: "person:dana", actor_identity: "person:dana" }
+    review: { id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.self_approval }
+  - name: quorum counts distinct people
+    op: review
+    approval:
+      requirements: [{ rule: deploy, approver: ops, quorum: 2, satisfied: false }]
+      version: 2
+      reviews: [{ id: r1, answer: approve, by: "slack:UA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+    review: { id: r2, answer: approve, by: "slack:UA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: false, status: pending, version: 3, requirements: [{ rule: deploy, approver: ops, quorum: 2, satisfied: false }] }
+  - name: quorum met by a second person
+    op: review
+    approval:
+      requirements: [{ rule: deploy, approver: ops, quorum: 2, satisfied: false }]
+      version: 2
+      reviews: [{ id: r1, answer: approve, by: "slack:UA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+    review: { id: r2, answer: approve, by: "slack:UB", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved, version: 3 }
+  - name: every requirement must be met
+    op: review
+    approval:
+      requirements: [{ rule: a, approver: finance, quorum: 1, satisfied: false }, { rule: b, approver: security, quorum: 1, satisfied: false }]
+    review: { id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: false, status: pending, requirements: [{ rule: a, approver: finance, quorum: 1, satisfied: true }, { rule: b, approver: security, quorum: 1, satisfied: false }] }
+  - name: escalate abstains
+    op: review
+    review: { id: r1, answer: escalate, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: false, status: pending, version: 2 }
+  - name: edits are refused unless the rule allows them
+    op: review
+    context: { edit: { args: { amount: 50 }, digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", effect: allow, requirements: [], reason: ok } }
+    review: { id: r1, answer: approve, by: "slack:UDANA", edited_args: { amount: 50 }, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.edits_not_allowed }
+  - name: an edit policy denies is denied
+    op: review
+    approval: { edits: true }
+    context: { edit: { args: { amount: 99999 }, digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", effect: deny, requirements: [], reason: Too big } }
+    review: { id: r1, answer: approve, by: "slack:UDANA", edited_args: { amount: 99999 }, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: denied, message: "The edited action is denied by policy: Too big" }
+  - name: an edit with new requirements stays pending
+    op: review
+    approval: { edits: true }
+    context:
+      edit:
+        args: { amount: 5000 }
+        digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        effect: ask
+        requirements: [{ rule: large-refunds, approver: finance, quorum: 1 }, { rule: huge, approver: security, quorum: 1 }]
+        reason: Huge
+    review: { id: r1, answer: approve, by: "slack:UDANA", edited_args: { amount: 5000 }, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect:
+      kind: accepted
+      decided: false
+      status: pending
+      granted_digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      requirements: [{ rule: large-refunds, approver: finance, quorum: 1, satisfied: true }, { rule: huge, approver: security, quorum: 1, satisfied: false }]
+  - name: an edit within the same requirements is granted
+    op: review
+    approval: { edits: true }
+    context: { edit: { args: { amount: 60 }, digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", effect: ask, requirements: [{ rule: large-refunds, approver: finance, quorum: 1 }], reason: Big } }
+    review: { id: r1, answer: approve, by: "slack:UDANA", edited_args: { amount: 60 }, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved, granted_digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
+  - name: trusted resume payloads count for every requirement
+    op: review
+    context: { trusted: true }
+    review: { id: r1, answer: approve, by: "langgraph:resume", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", decided_via: resume_payload }
+    expect: { kind: accepted, decided: true, status: approved }
+  - name: expiry is lazy and denies by default
+    op: expire
+    context: { now: "2026-11-25T14:00:00.000Z" }
+    expect: { changed: true, status: expired, version: 2, decided_by: timeout }
+  - name: not yet due
+    op: expire
+    expect: { changed: false }
+  - name: veto-style on_timeout allow approves at expiry
+    op: expire
+    approval: { on_timeout: allow }
+    context: { now: "2026-11-25T14:00:00.000Z" }
+    expect: { changed: true, status: approved, decided_by: timeout, use_by: "2026-11-25T18:00:00.000Z" }
+  - name: cancel a pending approval
+    op: cancel
+    reason: user went away
+    expect: { changed: true, status: cancelled, message: user went away, version: 2 }
+  - name: cancel is a no-op on terminal approvals
+    op: cancel
+    approval: { status: denied }
+    reason: late
+    expect: { changed: false }

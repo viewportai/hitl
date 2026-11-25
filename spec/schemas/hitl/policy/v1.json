@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://getviewport.com/schemas/hitl/policy/v1.json",
+  "title": "Viewport HITL policy v1",
+  "description": "Named rules that allow, ask or deny tool calls. The most restrictive matching rule wins (deny > ask > allow).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "default": { "$ref": "#/$defs/effect", "description": "Effect when no rule matches. Defaults to deny." },
+    "approvers": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": { "$ref": "#/$defs/approver" }
+    },
+    "risk": { "type": "array", "items": { "$ref": "#/$defs/name" }, "uniqueItems": true, "description": "Named risk scorers registered in code." },
+    "rules": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": {
+        "if": { "type": "string" },
+        "then": { "$ref": "#/$defs/effect" },
+        "else": { "$ref": "#/$defs/rule" }
+      }
+    },
+    "tests": { "type": "array", "items": { "$ref": "#/$defs/test" } }
+  },
+  "$defs": {
+    "name": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:*?-]*$", "maxLength": 128 },
+    "effect": { "enum": ["allow", "ask", "deny"] },
+    "duration": { "type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$" },
+    "toolPattern": {
+      "if": { "type": "array" },
+      "then": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+      "else": { "type": "string", "minLength": 1 }
+    },
+    "approverRef": {
+      "if": { "type": "array" },
+      "then": { "type": "array", "items": { "$ref": "#/$defs/name" }, "minItems": 1, "uniqueItems": true },
+      "else": { "$ref": "#/$defs/name" }
+    },
+    "approver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel"],
+      "properties": {
+        "channel": { "type": "string", "minLength": 1 },
+        "to": { "type": "string", "description": "Destination. A value starting with $ is a JSONPath over the action." },
+        "members": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "quorum": { "type": "integer", "minimum": 1 },
+        "timeout": { "$ref": "#/$defs/duration" },
+        "on_timeout": { "enum": ["deny", "allow"] },
+        "self_approval": { "type": "boolean" },
+        "escalate": { "$ref": "#/$defs/name" }
+      }
+    },
+    "limit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max", "per"],
+      "properties": {
+        "max": { "type": "number", "minimum": 0 },
+        "per": { "$ref": "#/$defs/duration" },
+        "sum": { "type": "string", "pattern": "^\\$" },
+        "by": { "type": "string", "pattern": "^\\$" },
+        "unit": { "enum": ["usd", "count", "units"] }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": { "$ref": "#/$defs/toolPattern" },
+        "ask": { "$ref": "#/$defs/toolPattern" },
+        "deny": { "$ref": "#/$defs/toolPattern" },
+        "when": { "description": "Core matcher over {args, actor, resource, tenant, context, risk}." },
+        "unless": { "description": "Core matcher over the same document." },
+        "limit": { "$ref": "#/$defs/limit" },
+        "reason": { "type": "string" },
+        "approver": { "$ref": "#/$defs/approverRef" },
+        "quorum": { "type": "integer", "minimum": 1 },
+        "timeout": { "$ref": "#/$defs/duration" },
+        "on_timeout": { "enum": ["deny", "allow"] },
+        "edits": { "type": "boolean" }
+      }
+    },
+    "test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "expect"],
+      "properties": {
+        "name": { "type": "string" },
+        "action": { "$ref": "https://getviewport.com/schemas/hitl/action/v1.json" },
+        "facts": { "type": "object" },
+        "expect": {
+          "if": { "type": "string" },
+          "then": { "$ref": "#/$defs/effect" },
+          "else": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["effect"],
+            "properties": {
+              "effect": { "$ref": "#/$defs/effect" },
+              "rules": { "type": "array", "items": { "type": "string" } },
+              "approvers": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}

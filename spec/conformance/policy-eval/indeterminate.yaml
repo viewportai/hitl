@@ -1,0 +1,42 @@
+name: fail-closed on undecidable conditions
+policy:
+  rules:
+    refunds: { allow: issue_refund }
+    small-refunds-auto:
+      allow: refund_small
+      when: { args: { amount: { lte: 50 } } }
+    large-refunds:
+      ask: issue_refund
+      when: { args: { amount: { gt: 50 } } }
+    negated:
+      allow: send_credit
+      when: { args: { amount: { not: { gt: 100 } } } }
+    no-prod-deletes:
+      deny: "delete_*"
+      when: { context: { env: production } }
+      unless: { actor: { roles: { contains: sre } } }
+cases:
+  - name: string amount makes an ask rule apply (unknown counts as match)
+    action: { tool: issue_refund, args: { amount: "900" } }
+    expect: { effect: ask, rules: [large-refunds], trace: { large-refunds: unknown, refunds: match } }
+  - name: string amount does not satisfy an allow rule (unknown is not a match)
+    action: { tool: refund_small, args: { amount: "20" } }
+    expect: { effect: deny, rules: [], trace: { small-refunds-auto: unknown } }
+  - name: not of unknown stays unknown, so the allow rule does not apply
+    action: { tool: send_credit, args: { amount: "900" } }
+    expect: { effect: deny, trace: { negated: unknown } }
+  - name: not of a decided value works
+    action: { tool: send_credit, args: { amount: 20 } }
+    expect: { effect: allow, rules: [negated] }
+  - name: missing key is a plain non-match, not unknown
+    action: { tool: issue_refund, args: {} }
+    expect: { effect: allow, rules: [refunds], trace: { large-refunds: no_match } }
+  - name: deny in production
+    action: { tool: delete_customer, args: { id: 7 }, context: { env: production }, actor: { id: "user:1", roles: [support] } }
+    expect: { effect: deny, rules: [no-prod-deletes] }
+  - name: unless exempts sre
+    action: { tool: delete_customer, args: { id: 7 }, context: { env: production }, actor: { id: "user:2", roles: [sre] } }
+    expect: { effect: deny, rules: [], trace: { no-prod-deletes: no_match } }
+  - name: unknown unless does not exempt (roles is a number)
+    action: { tool: delete_customer, args: { id: 7 }, context: { env: production }, actor: { id: "user:3", roles: 5 } }
+    expect: { effect: deny, rules: [no-prod-deletes] }

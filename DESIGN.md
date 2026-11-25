@@ -1,6 +1,6 @@
 # Viewport HITL: design
 
-Status: design for v0.1 (M2). Not built yet. Owner of this file: HITL package lead.
+Status: approved design for v0.1 (M2), in build (see Build status at the end). Owner of this file: HITL package lead.
 Binding context: `../FOUNDATIONS.md` v2, `../CLAUDE.md`. HITL depends only on `core` (FOUNDATIONS 3.1).
 
 Viewport HITL puts a policy and, when needed, a human between an agent and its side effects. You declare in YAML
@@ -1144,7 +1144,7 @@ reaching stacks without an adapter), stateless signed approvals for edge deploym
 
 ## 17. Open decisions
 
-1. Postgres in v0.1 (recommended, for Harrison) or v0.2.
+1. Postgres in v0.1 (recommended, for Harrison) or v0.2. **Decided: v0.1 (packages lead approved, Nov 25; owner can veto).**
 2. `viewport-hitl` CLI in both packages (recommended: Python-only shops need `receipts verify` without Node; one
    command set pinned by conformance) or TS only, as the reviewer suggested.
 3. `gate.tool({ input_schema })` follows core's `defineTool` key; the reviewer preferred `inputSchema`. Decide once
@@ -1189,3 +1189,24 @@ reaching stacks without an adapter), stateless signed approvals for edge deploym
 | Under-scoped: ask_human, tenants, batch cards, reload, mcp-proxy, init | Tenants and reload in v0.1; others designed for v0.2 (15) |
 | AI SDK `toolApproval` async support unverified | Kept as a build-time check with a sync fallback (7.5) |
 | Code-defined rules (`@gate(ask=...)`) | Deferred, open decision 17.4 |
+
+---
+
+## Build status
+
+Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
+TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); infra (Makefile, hygiene, CI,
+`scripts/`); adapters per language after core; docs/examples/README last.
+
+- [x] DESIGN.md approved (api-designer reviewed)
+- [x] TS: policy engine, lifecycle, memory store, receipts chain on real @viewportai/core (45 tests)
+- [ ] TS: Gate, consume, grants, edits, approvers, sqlite/postgres stores, channels (cli, slack, webhook, web), crypto, events, otel, testing, CLI, index
+- [ ] Python: full core surface (parity with TS)
+- [ ] Conformance vectors: policy-eval, policy-invalid, digest (done); lifecycle, receipts, signatures; both languages green
+- [ ] Infra: Makefile, hygiene files, CI, release-please, scripts (conformance, examples, docs)
+- [ ] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk
+- [ ] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (if clean)
+- [ ] Examples (no keys) both languages
+- [ ] README quickstarts, docs/ (index, quickstart, concepts, guides >= 2, reference), CHANGELOG
+- [ ] Adversarial review (security focus) clean, re-reviewed
+- [ ] `make check` green

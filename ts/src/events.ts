@@ -1,0 +1,33 @@
+import { emit, type SinkLike } from "@viewportai/core";
+import type { Decision } from "./policy/evaluate.js";
+import type { Approval, AuthorizationStatus } from "./types.js";
+
+export interface ApprovalEventInput {
+  tool: string;
+  callId?: string;
+  status: AuthorizationStatus;
+  decision: Decision;
+  approval: Approval | null;
+  waitMs?: number;
+  sink?: SinkLike;
+}
+
+/** One `approval` event per gated action at its terminal outcome (FOUNDATIONS 2.3, extended). */
+export function emitApproval(e: ApprovalEventInput): void {
+  if (e.status === "pending") return;
+  const event: Record<string, unknown> = {
+    type: "approval",
+    tool_name: e.tool,
+    decision: e.decision.effect,
+    status: e.status,
+    rules: e.decision.rules,
+    reason: e.decision.reason,
+    risk: e.decision.risk,
+    decided_by: e.approval?.decided_by ?? "policy",
+  };
+  if (e.callId !== undefined) event.call_id = e.callId;
+  if (e.approval) event.approval_id = e.approval.id;
+  if (e.waitMs !== undefined) event.wait_ms = Math.round(e.waitMs);
+  // biome-ignore lint/suspicious/noExplicitAny: the ApprovalEvent type is open; extra fields are additive
+  emit(event as any, e.sink ? { sink: e.sink } : {});
+}

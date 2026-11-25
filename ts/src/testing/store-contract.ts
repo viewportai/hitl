@@ -1,0 +1,256 @@
+import { isoTimestamp } from "@viewportai/core";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { seal } from "../receipts/chain.js";
+import type { HitlStore } from "../store/types.js";
+import { isConflict } from "../store/types.js";
+import type { Approval, Grant } from "../types.js";
+
+export interface StoreContractOptions {
+  /** Concurrent writers in race tests. Default 25. */
+  writers?: number;
+  /** Skip with this reason (e.g. no database configured). */
+  skip?: string | false;
+  /** Called after each test with the store (drop tables, close). */
+  cleanup?: (store: HitlStore) => Promise<void> | void;
+}
+
+const T0 = Date.UTC(2026, 10, 25, 10, 0, 0);
+let seq = 0;
+
+/** A minimal valid approval record for store tests. */
+export function sampleApproval(over: Partial<Approval> = {}): Approval {
+  seq++;
+  const id = over.id ?? `apr_contract_${Date.now().toString(36)}_${seq}`;
+  return {
+    id,
+    idempotency_key: `key:${id}`,
+    status: "pending",
+    version: 1,
+    tenant: null,
+    action: { tool: "issue_refund", args: { amount: 900 } },
+    args_digest: `sha256:${"a".repeat(64)}`,
+    action_digest: `sha256:${"b".repeat(64)}`,
+    decision: { effect: "ask", rules: ["large"], reason: "big", risk: 0, policy_digest: `sha256:${"c".repeat(64)}` },
+    requirements: [{ rule: "large", approver: "default", quorum: 1, satisfied: false }],
+    reviews: [],
+    granted_args: null,
+    granted_digest: null,
+    requested_at: isoTimestamp(T0 + seq),
+    expires_at: isoTimestamp(T0 + 3_600_000),
+    on_timeout: "deny",
+    decided_at: null,
+    decided_by: null,
+    use_by: null,
+    consumed_at: null,
+    message: null,
+    edits: false,
+    deliveries: [],
+    resume: null,
+    trace: null,
+    bound_paths: [],
+    nonce: null,
+    superseded_by: null,
+    ...over,
+  };
+}
+
+/**
+ * The public conformance suite for stores (DESIGN 8). Registers vitest tests: CAS races with many concurrent
+ * writers, idempotent creation, expiry queries, limit reservations under contention, grants, receipt head conflicts
+ * and (when the store has it) `watch`. Every built-in store passes it.
+ *
+ * ```ts
+ * storeContract("my store", () => myStore());
+ * ```
+ */
+export function storeContract(
+  name: string,
+  makeStore: () => HitlStore | Promise<HitlStore>,
+  options: StoreContractOptions = {},
+): void {
+  const writers = options.writers ?? 25;
+  const suite = options.skip ? describe.skip : describe;
+  suite(`store contract: ${name}${options.skip ? ` (skipped: ${options.skip})` : ""}`, () => {
+    let store: HitlStore;
+    beforeEach(async () => {
+      store = await makeStore();
+    });
+    afterEach(async () => {
+      await options.cleanup?.(store);
+    });
+
+    it("creates idempotently by key and reads back unknown fields", async () => {
+      const a = sampleApproval({ extra_field: { kept: true } });
+      const first = await store.createOrGet(a);
+      expect(first.created).toBe(true);
+      const second = await store.createOrGet({ ...sampleApproval(), idempotency_key: a.idempotency_key });
+      expect(second.created).toBe(false);
+      expect(second.approval.id).toBe(a.id);
+      expect((await store.get(a.id))?.extra_field).toEqual({ kept: true });
+      expect((await store.findByKey(a.idempotency_key))?.id).toBe(a.id);
+      expect(await store.get("apr_missing")).toBeNull();
+      expect(await store.findByKey("missing")).toBeNull();
+    });
+
+    it("creates exactly one approval under concurrent createOrGet", async () => {
+      const key = `race:${Date.now()}:${Math.random()}`;
+      const results = await Promise.all(
+        Array.from({ length: writers }, () => store.createOrGet(sampleApproval({ idempotency_key: key }))),
+      );
+      expect(results.filter((r) => r.created)).toHaveLength(1);
+      expect(new Set(results.map((r) => r.approval.id)).size).toBe(1);
+    });
+
+    it("compare-and-set: stale versions conflict with the current record", async () => {
+      const a = (await store.createOrGet(sampleApproval())).approval;
+      const ok = await store.update({ ...a, version: 2, status: "approved" }, 1);
+      expect(isConflict(ok)).toBe(false);
+      const stale = await store.update({ ...a, version: 2, status: "denied" }, 1);
+      expect(isConflict(stale)).toBe(true);
+      if (isConflict(stale)) expect(stale.current?.status).toBe("approved");
+      const notNewer = await store.update({ ...a, version: 2 }, 2);
+      expect(isConflict(notNewer)).toBe(true);
+      const missing = await store.update({ ...a, id: "apr_none", version: 2 }, 1);
+      expect(isConflict(missing) && missing.current).toBeNull();
+    });
+
+    it("exactly one of many concurrent writers wins a CAS race", async () => {
+      const a = (await store.createOrGet(sampleApproval())).approval;
+      const results = await Promise.all(
+        Array.from({ length: writers }, (_, i) =>
+          store.update({ ...a, version: 2, status: i % 2 ? "approved" : "denied", decided_by: `w${i}` }, 1),
+        ),
+      );
+      const winners = results.filter((r) => !isConflict(r)) as Approval[];
+      expect(winners).toHaveLength(1);
+      expect((await store.get(a.id))?.decided_by).toBe(winners[0]?.decided_by);
+    });
+
+    it("lists newest first with filters and pages, and finds overdue approvals", async () => {
+      const tool = `tool_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      const made: Approval[] = [];
+      for (let i = 0; i < 5; i++)
+        made.push((await store.createOrGet(sampleApproval({ action: { tool, args: {} } }))).approval);
+      const p1 = await store.list({ tool, limit: 2 });
+      expect(p1.items.map((x) => x.id)).toEqual([made[4]?.id, made[3]?.id]);
+      expect(p1.next).not.toBeNull();
+      const p2 = await store.list({ tool, limit: 2, cursor: p1.next });
+      expect(p2.items.map((x) => x.id)).toEqual([made[2]?.id, made[1]?.id]);
+      const p3 = await store.list({ tool, limit: 2, cursor: p2.next });
+      expect(p3.items.map((x) => x.id)).toEqual([made[0]?.id]);
+      expect(p3.next).toBeNull();
+      const first = made[0] as Approval;
+      await store.update({ ...first, version: 2, status: "approved" }, 1);
+      expect((await store.list({ tool, status: "pending" })).items).toHaveLength(4);
+      expect((await store.list({ tool, tenant: "acme" })).items).toHaveLength(0);
+      const due = await store.dueForExpiry(isoTimestamp(T0 + 3_600_000), 1000);
+      expect(due.some((d) => d.id === made[1]?.id)).toBe(true);
+      expect(due.some((d) => d.id === first.id)).toBe(false);
+      expect(await store.dueForExpiry(isoTimestamp(T0), 1000)).toEqual([]);
+    });
+
+    it("reserves limits atomically under contention", async () => {
+      const key = `limit:${Date.now()}:${Math.random()}`;
+      const now = T0;
+      const results = await Promise.all(
+        Array.from({ length: writers }, () =>
+          store.reserve({ key, amount: 1, max: 10, windowMs: 3_600_000, ttlMs: 60_000, now }),
+        ),
+      );
+      const ok = results.filter((r) => r.ok);
+      expect(ok).toHaveLength(Math.min(10, writers));
+      expect(await store.usage(key, 3_600_000, now)).toBe(Math.min(10, writers));
+      const [first, second] = ok as { ok: true; id: string }[];
+      await store.release(second?.id as string);
+      expect(await store.usage(key, 3_600_000, now)).toBe(Math.min(10, writers) - 1);
+      await store.commit(first?.id as string, now);
+      // Reservations lapse after their TTL; committed usage stays until it leaves the window.
+      expect(await store.usage(key, 3_600_000, now + 120_000)).toBe(1);
+      expect(await store.usage(key, 3_600_000, now + 3_600_001)).toBe(0);
+      const big = await store.reserve({
+        key,
+        amount: 5,
+        max: 5,
+        windowMs: 3_600_000,
+        ttlMs: 60_000,
+        now: now + 120_000,
+      });
+      expect(big.ok).toBe(false);
+      const unchecked = await store.reserve({
+        key,
+        amount: 50,
+        max: Number.POSITIVE_INFINITY,
+        windowMs: 3_600_000,
+        ttlMs: 60_000,
+        now,
+      });
+      expect(unchecked.ok).toBe(true);
+    });
+
+    it("stores, finds and revokes grants by scope, tool and tenant", async () => {
+      const tool = `g_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      const g: Grant = {
+        id: `grt_${tool}`,
+        tenant: "acme",
+        scope: "session",
+        scope_key: "s1",
+        tool,
+        match: "tool",
+        action_digest: null,
+        approval_id: "apr_1",
+        created_at: isoTimestamp(T0),
+        expires_at: isoTimestamp(T0 + 1000),
+        revoked_at: null,
+      };
+      await store.putGrant(g);
+      const q = { tenant: "acme", scopeKeys: ["session:s1"], tool, nowIso: isoTimestamp(T0) };
+      expect((await store.findGrants(q)).map((x) => x.id)).toEqual([g.id]);
+      expect(await store.findGrants({ ...q, tenant: null })).toEqual([]);
+      expect(await store.findGrants({ ...q, scopeKeys: ["session:s2"] })).toEqual([]);
+      expect(await store.findGrants({ ...q, nowIso: isoTimestamp(T0 + 1000) })).toEqual([]);
+      expect(await store.revokeGrant(g.id, isoTimestamp(T0))).toBe(true);
+      expect(await store.revokeGrant(g.id, isoTimestamp(T0))).toBe(false);
+      expect(await store.findGrants(q)).toEqual([]);
+    });
+
+    it("appends receipts with compare-and-set on the chain head", async () => {
+      const receipts = store.receipts;
+      if (!receipts) return;
+      const head0 = await receipts.head();
+      const r1 = seal(
+        { kind: "decision", effect: "allow" },
+        head0,
+        `rcp_${Math.random().toString(36).slice(2)}`,
+        isoTimestamp(T0),
+      );
+      const results = await Promise.all(
+        Array.from({ length: Math.min(writers, 10) }, () => receipts.append(r1, head0?.digest ?? null)),
+      );
+      expect(results.filter((r) => !isConflict(r))).toHaveLength(1);
+      const stale = await receipts.append(
+        seal({ kind: "decision" }, head0, "rcp_x", isoTimestamp(T0)),
+        head0?.digest ?? null,
+      );
+      expect(isConflict(stale)).toBe(true);
+      const head1 = await receipts.head();
+      expect(head1).toEqual({ seq: r1.seq, digest: r1.entry_digest });
+      const read: unknown[] = [];
+      for await (const r of receipts.read(r1.seq)) read.push(r);
+      expect(read).toEqual([r1]);
+    });
+
+    it("pushes new versions to watchers when it supports watch", async () => {
+      if (!store.watch) return;
+      const a = (await store.createOrGet(sampleApproval())).approval;
+      const ac = new AbortController();
+      const it = store.watch(a.id, ac.signal)[Symbol.asyncIterator]();
+      const next = it.next();
+      await new Promise((r) => setTimeout(r, 50));
+      await store.update({ ...a, version: 2, status: "approved" }, 1);
+      const got = await Promise.race([next, new Promise((r) => setTimeout(() => r("timeout"), 3000))]);
+      expect((got as IteratorResult<Approval>).value?.status).toBe("approved");
+      ac.abort();
+      await it.return?.(undefined);
+    });
+  });
+}

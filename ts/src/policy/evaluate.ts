@@ -1,0 +1,341 @@
+import { type MatchResult, queryPath } from "@viewportai/core";
+import type { Action, Effect, Grant, Requirement } from "../types.js";
+import { effectRank, type MergedPolicy, type Rule } from "./normalize.js";
+
+/** What the gate loads from the store before evaluating. Pure evaluation takes it as an argument. */
+export interface Facts {
+  /** Committed plus reserved usage in the current window, by rule id, for rules with a `limit`. */
+  usage?: Readonly<Record<string, number>>;
+  /** Live grants already filtered to the action's scope and tenant. */
+  grants?: readonly Grant[];
+  /** The action digest, so `exact` grants can be checked. */
+  actionDigest?: string;
+}
+
+export type RuleStatus = "match" | "no_match" | "unknown";
+
+export interface RuleTrace {
+  rule: string;
+  effect: Effect;
+  status: RuleStatus;
+  applied: boolean;
+  /** Why, in one line: which part did not match, or what could not be decided. */
+  why: string;
+}
+
+export interface DecisionData {
+  effect: Effect;
+  rules: string[];
+  reason: string;
+  risk: number;
+  requirements: Requirement[];
+  policy_digest: string;
+  /** Applied ask rules that carry a limit: grants never bypass them. */
+  limited: string[];
+  edits: boolean;
+  timeout_ms: number | null;
+  on_timeout: "deny" | "allow";
+}
+
+/** The pure output of policy evaluation. A value, never an exception. */
+export class Decision implements DecisionData {
+  readonly effect: Effect;
+  readonly rules: string[];
+  readonly reason: string;
+  readonly risk: number;
+  readonly requirements: Requirement[];
+  readonly policy_digest: string;
+  readonly limited: string[];
+  readonly edits: boolean;
+  readonly timeout_ms: number | null;
+  readonly on_timeout: "deny" | "allow";
+  readonly trace: readonly RuleTrace[];
+
+  constructor(data: DecisionData, trace: readonly RuleTrace[]) {
+    this.effect = data.effect;
+    this.rules = data.rules;
+    this.reason = data.reason;
+    this.risk = data.risk;
+    this.requirements = data.requirements;
+    this.policy_digest = data.policy_digest;
+    this.limited = data.limited;
+    this.edits = data.edits;
+    this.timeout_ms = data.timeout_ms;
+    this.on_timeout = data.on_timeout;
+    this.trace = trace;
+    Object.freeze(this);
+  }
+
+  get allowed(): boolean {
+    return this.effect === "allow";
+  }
+  get denied(): boolean {
+    return this.effect === "deny";
+  }
+  get needsApproval(): boolean {
+    return this.effect === "ask";
+  }
+
+  /** Multi-line trace: the outcome, then each rule with matched / not matched / unknown and why. */
+  explain(): string {
+    const head = `${this.effect.toUpperCase()}${this.rules.length > 0 ? ` by ${this.rules.join(", ")}` : ""}: ${this.reason}`;
+    const lines = this.trace.map(
+      (t) =>
+        `  ${t.applied ? "*" : " "} ${t.rule} (${t.effect}): ${t.status.replace("_", " ")}${t.why ? `. ${t.why}` : ""}`,
+    );
+    const req =
+      this.requirements.length > 0
+        ? [`  needs: ${this.requirements.map((r) => `${r.approver} x${r.quorum} (${r.rule})`).join(", ")}`]
+        : [];
+    return [head, ...lines, ...req].join("\n");
+  }
+
+  toJSON(): DecisionData & { trace: readonly RuleTrace[] } {
+    return {
+      effect: this.effect,
+      rules: this.rules,
+      reason: this.reason,
+      risk: this.risk,
+      requirements: this.requirements,
+      policy_digest: this.policy_digest,
+      limited: this.limited,
+      edits: this.edits,
+      timeout_ms: this.timeout_ms,
+      on_timeout: this.on_timeout,
+      trace: this.trace,
+    };
+  }
+}
+
+/** The document `when` and `unless` match against. Absent fields stay absent (missing is not null). */
+export function matchTarget(action: Action): Record<string, unknown> {
+  const doc: Record<string, unknown> = {};
+  if (action.args !== undefined) doc.args = action.args;
+  if (action.actor !== undefined) doc.actor = action.actor;
+  if (action.resource !== undefined) doc.resource = action.resource;
+  if (action.tenant !== undefined) doc.tenant = action.tenant;
+  if (action.context !== undefined) doc.context = action.context;
+  doc.risk = action.risk ?? 0;
+  return doc;
+}
+
+/** The document JSONPath in `limit.sum`, `limit.by` and `to:` resolves against: the whole action. */
+export function pathTarget(action: Action): Record<string, unknown> {
+  return {
+    tool: action.tool,
+    ...matchTarget(action),
+    ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
+  };
+}
+
+const firstLine = (r: MatchResult): string =>
+  r.failures[0] ? `${r.failures[0].path || "value"}: ${r.failures[0].message}` : "";
+const unknownLine = (r: MatchResult): string => {
+  const f = r.failures.find((x) => x.status === "unknown");
+  return f ? `${f.path || "value"}: ${f.message}` : firstLine(r);
+};
+
+/** The amount this action adds to a limit: the `sum` value, or 1 for counts. `undefined` means undecidable. */
+export function limitAmount(rule: Rule, action: Action): number | undefined {
+  if (!rule.limit) return undefined;
+  if (rule.limit.sum === undefined) return 1;
+  const nodes = queryPath(pathTarget(action), rule.limit.sum);
+  const v = nodes.length === 1 ? nodes[0] : undefined;
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+}
+
+/** The partition key value for `limit.by`, as a string. Missing values partition together under `-`. */
+export function limitPartition(rule: Rule, action: Action): string {
+  if (!rule.limit?.by) return "*";
+  const nodes = queryPath(pathTarget(action), rule.limit.by);
+  if (nodes.length !== 1) return "-";
+  const v = nodes[0];
+  return typeof v === "string" ? v : JSON.stringify(v);
+}
+
+/** Does the rule's tool pattern and `when` match, ignoring `unless` and `limit`? Used for limit accounting. */
+export function ruleScopeMatches(rule: Rule, action: Action): boolean {
+  if (rule.tenant !== undefined && action.tenant !== rule.tenant) return false;
+  if (!rule.toolMatcher.match(action.tool).passed) return false;
+  if (!rule.when) return true;
+  return rule.when.match(matchTarget(action)).status !== "fail";
+}
+
+function evaluateRule(rule: Rule, action: Action, target: Record<string, unknown>, facts: Facts): RuleTrace {
+  const t = (status: RuleStatus, why: string): RuleTrace => ({
+    rule: rule.id,
+    effect: rule.effect,
+    status,
+    applied: rule.effect === "allow" ? status === "match" : status !== "no_match",
+    why,
+  });
+  if (rule.tenant !== undefined && action.tenant !== rule.tenant)
+    return t("no_match", `only for tenant ${rule.tenant}`);
+  if (!rule.toolMatcher.match(action.tool).passed)
+    return t("no_match", `tool "${action.tool}" is not ${rule.tools.join(" or ")}`);
+  let status: RuleStatus = "match";
+  let why = "";
+  if (rule.when) {
+    const r = rule.when.match(target);
+    if (r.status === "fail") return t("no_match", firstLine(r));
+    if (r.status === "unknown") {
+      status = "unknown";
+      why = `indeterminate: ${unknownLine(r)}`;
+    }
+  }
+  if (rule.unless) {
+    const r = rule.unless.match(target);
+    // unless: pass means the exception applies; unknown is treated as "the exception does not apply".
+    if (r.status === "pass") return t("no_match", "unless matched");
+  }
+  if (rule.limit) {
+    const amount = limitAmount(rule, action);
+    const usage = facts.usage?.[rule.id];
+    if (amount === undefined) {
+      status = "unknown";
+      why = `indeterminate: ${rule.limit.sum} is not a non-negative number`;
+    } else if (usage === undefined) {
+      status = "unknown";
+      why = "indeterminate: limit usage unavailable";
+    } else if (usage + amount <= rule.limit.max) {
+      return t("no_match", `within limit: ${usage} + ${amount} <= ${rule.limit.max} per ${rule.limit.per}`);
+    } else if (status === "match") {
+      why = `over limit: ${usage} + ${amount} > ${rule.limit.max} per ${rule.limit.per}`;
+    }
+  }
+  return t(status, why);
+}
+
+export interface EvaluateOptions {
+  /** Timeouts and quorum defaults from approver specs and the gate. */
+  defaultTimeoutMs?: number;
+}
+
+/**
+ * Pure policy evaluation. Every rule is evaluated; the most restrictive applied effect wins (deny > ask > allow);
+ * no applied rule means the policy default. Ask rules combine: every applied ask rule's requirements are needed.
+ */
+export function evaluatePolicy(
+  policy: MergedPolicy,
+  action: Action,
+  facts: Facts = {},
+  options: EvaluateOptions = {},
+): Decision {
+  const target = matchTarget(action);
+  const trace = policy.rules.map((r) => evaluateRule(r, action, target, facts));
+  const applied = trace.filter((t) => t.applied);
+  const risk = action.risk ?? 0;
+  let effect: Effect = policy.default;
+  let winners: RuleTrace[] = [];
+  if (applied.length > 0) {
+    effect = applied.reduce<Effect>((e, t) => (effectRank(t.effect) > effectRank(e) ? t.effect : e), "allow");
+    winners = applied.filter((t) => t.effect === effect);
+  }
+  const ruleById = new Map(policy.rules.map((r) => [r.id, r]));
+  const winnerRules = winners.map((w) => ruleById.get(w.rule) as Rule);
+  const reasonFrom = (): string => {
+    if (winners.length === 0) return `No rule matched; the default is ${policy.default}`;
+    const withReason = winnerRules.find((r) => r.reason);
+    const unknown = winners.find((w) => w.status === "unknown");
+    if (withReason?.reason && !unknown) return withReason.reason;
+    if (unknown)
+      return withReason?.reason ? `${withReason.reason} (${unknown.why})` : `Rule ${unknown.rule}: ${unknown.why}`;
+    return `Rule ${winners[0]?.rule} says ${effect}`;
+  };
+
+  let requirements: Requirement[] = [];
+  let limited: string[] = [];
+  let edits = false;
+  let timeoutMs: number | null = null;
+  let onTimeout: "deny" | "allow" = "deny";
+  if (effect === "ask") {
+    const asks = winnerRules.length > 0 ? winnerRules : [];
+    limited = asks.filter((r) => r.limit !== undefined).map((r) => r.id);
+    const seen = new Set<string>();
+    const timeouts: number[] = [];
+    const onTimeouts: Array<"deny" | "allow"> = [];
+    for (const r of asks) {
+      for (const name of r.approvers) {
+        const spec = policy.approvers.get(name);
+        const key = `${r.id}\u0000${name}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        requirements.push({ rule: r.id, approver: name, quorum: r.quorum ?? spec?.quorum ?? 1, satisfied: false });
+        const tm = r.timeoutMs ?? spec?.timeoutMs ?? options.defaultTimeoutMs;
+        if (tm !== undefined) timeouts.push(tm);
+        onTimeouts.push(r.onTimeout ?? spec?.onTimeout ?? "deny");
+      }
+    }
+    if (asks.length === 0) {
+      requirements = [{ rule: "default", approver: "default", quorum: 1, satisfied: false }];
+      const spec = policy.approvers.get("default");
+      const tm = spec?.timeoutMs ?? options.defaultTimeoutMs;
+      if (tm !== undefined) timeouts.push(tm);
+      onTimeouts.push(spec?.onTimeout ?? "deny");
+    }
+    edits = asks.length > 0 && asks.every((r) => r.edits);
+    timeoutMs = timeouts.length > 0 ? Math.min(...timeouts) : null;
+    onTimeout = onTimeouts.length > 0 && onTimeouts.every((o) => o === "allow") ? "allow" : "deny";
+
+    // Grants turn ask into allow, never deny into anything, and never bypass a limit.
+    if (limited.length === 0 && facts.grants) {
+      const grant = facts.grants.find(
+        (g) =>
+          g.revoked_at === null &&
+          g.tool === action.tool &&
+          (g.match === "tool" || (facts.actionDigest !== undefined && g.action_digest === facts.actionDigest)),
+      );
+      if (grant) {
+        return new Decision(
+          {
+            effect: "allow",
+            rules: [`grant:${grant.id}`],
+            reason: `Allowed by a remembered approval (${grant.approval_id})`,
+            risk,
+            requirements: [],
+            policy_digest: policy.digest,
+            limited: [],
+            edits: false,
+            timeout_ms: null,
+            on_timeout: "deny",
+          },
+          trace,
+        );
+      }
+    }
+  }
+  return new Decision(
+    {
+      effect,
+      rules: winners.map((w) => w.rule),
+      reason: reasonFrom(),
+      risk,
+      requirements,
+      policy_digest: policy.digest,
+      limited,
+      edits,
+      timeout_ms: timeoutMs,
+      on_timeout: onTimeout,
+    },
+    trace,
+  );
+}
+
+/** A deny decision for refusals that happen outside the rules (store down, invalid args, no approver). */
+export function refusal(policyDigest: string, reason: string, risk = 0, rules: string[] = []): Decision {
+  return new Decision(
+    {
+      effect: "deny",
+      rules,
+      reason,
+      risk,
+      requirements: [],
+      policy_digest: policyDigest,
+      limited: [],
+      edits: false,
+      timeout_ms: null,
+      on_timeout: "deny",
+    },
+    [],
+  );
+}

@@ -1,0 +1,21 @@
+name: risk thresholds are rules
+policy:
+  rules:
+    all: { allow: "*" }
+    risky:
+      ask: "*"
+      when: { risk: { gte: 50 } }
+    too-risky:
+      deny: "*"
+      when: { risk: { gte: 80 } }
+      reason: Risk score too high
+cases:
+  - name: low risk
+    action: { tool: anything, risk: 10 }
+    expect: { effect: allow, rules: [all] }
+  - name: medium risk asks
+    action: { tool: anything, risk: 50 }
+    expect: { effect: ask, rules: [risky] }
+  - name: high risk denies
+    action: { tool: anything, risk: 95 }
+    expect: { effect: deny, rules: [too-risky], reason: Risk score too high }

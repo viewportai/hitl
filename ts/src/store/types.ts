@@ -1,0 +1,89 @@
+import type { Receipt } from "../receipts/chain.js";
+import type { Approval, ApprovalStatus, Grant } from "../types.js";
+
+/** Returned instead of the write when compare-and-set fails. `current` is what the store holds now. */
+export interface Conflict {
+  readonly conflict: true;
+  readonly current: Approval | null;
+}
+export const isConflict = (v: unknown): v is Conflict =>
+  typeof v === "object" && v !== null && (v as { conflict?: unknown }).conflict === true;
+
+export interface ApprovalQuery {
+  status?: ApprovalStatus;
+  tenant?: string | null;
+  tool?: string;
+  limit?: number;
+  /** Opaque cursor from a previous page. */
+  cursor?: string | null;
+}
+
+export interface Page<T> {
+  items: T[];
+  next: string | null;
+}
+
+/** Durable approvals. Every write is compare-and-set on `version`; creation is idempotent by `idempotency_key`. */
+export interface ApprovalStore {
+  createOrGet(approval: Approval): Promise<{ approval: Approval; created: boolean }>;
+  get(id: string): Promise<Approval | null>;
+  findByKey(key: string): Promise<Approval | null>;
+  /** Write `next` only if the stored version equals `expectedVersion`. `next.version` must be greater. */
+  update(next: Approval, expectedVersion: number): Promise<Approval | Conflict>;
+  /** Newest first. */
+  list(query?: ApprovalQuery): Promise<Page<Approval>>;
+  /** Pending approvals whose `expires_at` is at or before `nowIso`. */
+  dueForExpiry(nowIso: string, limit: number): Promise<Approval[]>;
+  /** Optional push of new versions of one approval (the gate polls otherwise). */
+  watch?(id: string, signal: AbortSignal): AsyncIterable<Approval>;
+}
+
+export interface ReserveInput {
+  key: string;
+  amount: number;
+  /** Maximum allowed usage in the window, or `Infinity` to record without checking. */
+  max: number;
+  windowMs: number;
+  ttlMs: number;
+  now: number;
+}
+export type ReserveResult = { ok: true; id: string } | { ok: false; usage: number };
+
+/** Sliding-window usage for `limit` rules, with two-phase reservations so concurrent calls cannot overspend. */
+export interface LimitStore {
+  /** Atomically: if usage(key) + amount <= max, record a reservation. */
+  reserve(input: ReserveInput): Promise<ReserveResult>;
+  commit(id: string, now: number): Promise<void>;
+  release(id: string): Promise<void>;
+  /** Committed usage plus live reservations within the window. */
+  usage(key: string, windowMs: number, now: number): Promise<number>;
+}
+
+export interface GrantQuery {
+  tenant: string | null;
+  scopeKeys: readonly string[];
+  tool: string;
+  nowIso: string;
+}
+
+/** Remembered approvals ("allow this for the rest of the session"). */
+export interface GrantStore {
+  putGrant(grant: Grant): Promise<void>;
+  findGrants(query: GrantQuery): Promise<Grant[]>;
+  revokeGrant(id: string, nowIso: string): Promise<boolean>;
+}
+
+/** An append-only hash chain. `append` is compare-and-set on the chain head. */
+export interface ReceiptStore {
+  append(receipt: Receipt, expectedHead: string | null): Promise<Receipt | Conflict>;
+  head(): Promise<{ seq: number; digest: string } | null>;
+  read(fromSeq?: number): AsyncIterable<Receipt>;
+}
+
+/** What `Gate({ store })` takes. `hitl.sqlite()`, `postgres()` and `memory()` implement all of it. */
+export interface HitlStore extends ApprovalStore, LimitStore, GrantStore {
+  readonly name: string;
+  /** Receipts in the same database, when the store offers it. */
+  readonly receipts?: ReceiptStore;
+  close?(): Promise<void>;
+}

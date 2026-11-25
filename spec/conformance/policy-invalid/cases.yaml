@@ -1,0 +1,29 @@
+name: invalid policies
+cases:
+  - name: typo in a rule key
+    policy: { rules: { r1: { allow: x, wehn: { args: {} } } } }
+    issues: [{ path: rules.r1.wehn, code: unknown_key }]
+  - name: two effects
+    policy: { rules: { r1: { allow: x, deny: x } } }
+    issues: [{ path: rules.r1, code: effect_ambiguous }]
+  - name: no effect
+    policy: { rules: { r1: { when: { args: {} } } } }
+    issues: [{ path: rules.r1, code: effect_missing }]
+  - name: ask-only key on allow
+    policy: { rules: { r1: { allow: x, approver: finance } } }
+    issues: [{ path: rules.r1.approver, code: ask_only }]
+  - name: judge is not allowed in policies
+    policy: { rules: { r1: { ask: x, when: { args: { judge: { rubric: looks bad } } } } } }
+    issues_contain_code: operator_not_allowed
+  - name: bad duration
+    policy: { rules: { r1: { ask: x, timeout: 4 hours } } }
+    issues: [{ path: rules.r1.timeout, code: duration_invalid }]
+  - name: unknown approver
+    policy: { rules: { r1: { ask: x, approver: finanse } }, approvers: { finance: { channel: slack } } }
+    issues: [{ path: rules.r1.approver, code: unknown_approver }]
+  - name: bad limit path
+    policy: { rules: { r1: { ask: x, limit: { max: 1, per: 1h, sum: args.amount } } } }
+    issues: [{ path: rules.r1.limit.sum, code: path_invalid }]
+  - name: unknown top-level key
+    policy: { rule: { r1: { allow: x } } }
+    issues: [{ path: rule, code: unknown_key }]

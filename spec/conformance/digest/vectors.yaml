@@ -1,0 +1,9 @@
+name: digests
+cases:
+  - name: key order and float formatting do not matter to args digest
+    args: { b: 1.5, a: [1, 2.0, "x"], "é": null }
+  - name: integers and floats
+    args: { amount: 42.5, big: 123456789.125, small: 1e-7, neg: -0.0 }
+  - name: action digest binds context the policy reads
+    action: { tool: issue_refund, args: { amount: 900 }, call_id: toolu_1, actor: { id: "user:42" }, context: { env: production, trace_id: abc } }
+    bound_paths: [context.env]

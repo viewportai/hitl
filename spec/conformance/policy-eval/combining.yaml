@@ -1,0 +1,49 @@
+name: most restrictive wins; ask requirements combine
+policy:
+  approvers:
+    finance: { channel: slack, to: "#finance", timeout: 4h, quorum: 1 }
+    security: { channel: slack, to: "#security", timeout: 30m, quorum: 2 }
+  rules:
+    everything-read: { allow: ["lookup_*", "list_*"] }
+    refunds: { allow: issue_refund }
+    large-refunds:
+      ask: issue_refund
+      when: { args: { amount: { gt: 50 } } }
+      approver: finance
+      reason: Refunds over $50 need finance sign-off
+    prod-changes:
+      ask: "*"
+      when: { context: { env: production } }
+      approver: security
+      edits: true
+    refunds-in-prod-edit:
+      ask: issue_refund
+      when: { context: { env: production } }
+      approver: [finance, security]
+      edits: true
+    banned:
+      deny: lookup_secrets
+      reason: Never read secrets
+cases:
+  - name: glob allow
+    action: { tool: lookup_order, args: { id: 1 } }
+    expect: { effect: allow, rules: [everything-read] }
+  - name: deny beats allow regardless of order
+    action: { tool: lookup_secrets }
+    expect: { effect: deny, rules: [banned], reason: Never read secrets }
+  - name: two asks need both requirements, timeout is the shortest, edits only if all allow edits
+    action: { tool: issue_refund, args: { amount: 900 }, context: { env: production } }
+    expect:
+      effect: ask
+      rules: [large-refunds, prod-changes, refunds-in-prod-edit]
+      requirements:
+        - { rule: large-refunds, approver: finance, quorum: 1, satisfied: false }
+        - { rule: prod-changes, approver: security, quorum: 2, satisfied: false }
+        - { rule: refunds-in-prod-edit, approver: finance, quorum: 1, satisfied: false }
+        - { rule: refunds-in-prod-edit, approver: security, quorum: 2, satisfied: false }
+      edits: false
+      timeout_ms: 1800000
+      on_timeout: deny
+  - name: edits allowed when every applied ask rule allows them
+    action: { tool: change_plan, args: {}, context: { env: production } }
+    expect: { effect: ask, rules: [prod-changes], edits: true, timeout_ms: 1800000 }

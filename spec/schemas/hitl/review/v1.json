@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://getviewport.com/schemas/hitl/review/v1.json",
+  "title": "Viewport HITL review v1",
+  "description": "One answer to an approval, from a person through a channel or from a code approver.",
+  "type": "object",
+  "required": ["id", "answer", "by", "digest"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "answer": { "enum": ["approve", "deny", "escalate"] },
+    "by": { "type": "string", "minLength": 1 },
+    "at": { "type": "string" },
+    "reason": { "type": "string" },
+    "message": { "type": "string" },
+    "edited_args": {},
+    "remember": {
+      "type": "object",
+      "required": ["scope"],
+      "properties": {
+        "scope": { "enum": ["session", "thread", "actor"] },
+        "ttl": { "type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$" },
+        "match": { "enum": ["exact", "tool"] }
+      }
+    },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "decided_via": { "enum": ["channel", "resume_payload", "cli", "code"] }
+  }
+}

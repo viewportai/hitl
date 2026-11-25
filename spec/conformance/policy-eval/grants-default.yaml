@@ -1,0 +1,34 @@
+name: grants, default ask, shorthand, merged files
+policy:
+  - default: ask
+    rules:
+      lookup_*: allow
+      deploy: ask
+  - default: deny
+    rules:
+      no-friday-deploys:
+        deny: deploy
+        when: { context: { weekday: friday } }
+cases:
+  - name: most restrictive default across files wins
+    action: { tool: unknown_tool }
+    expect: { effect: deny, rules: [] }
+  - name: shorthand rule ids are the patterns
+    action: { tool: lookup_user }
+    expect: { effect: allow, rules: ["lookup_*"] }
+  - name: tool grant turns ask into allow
+    action: { tool: deploy, args: { svc: api } }
+    facts:
+      grants: [{ id: grt_9, tenant: null, scope: session, scope_key: s1, tool: deploy, match: tool, action_digest: null, approval_id: apr_9, created_at: "2026-11-25T00:00:00.000Z", expires_at: "2026-11-26T00:00:00.000Z", revoked_at: null }]
+    expect: { effect: allow, rules: ["grant:grt_9"], requirements: [] }
+  - name: exact grant needs the same digest
+    action: { tool: deploy, args: { svc: api } }
+    facts:
+      action_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      grants: [{ id: grt_8, tenant: null, scope: session, scope_key: s1, tool: deploy, match: exact, action_digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111", approval_id: apr_8, created_at: "2026-11-25T00:00:00.000Z", expires_at: "2026-11-26T00:00:00.000Z", revoked_at: null }]
+    expect: { effect: ask, rules: [deploy] }
+  - name: grants never override deny
+    action: { tool: deploy, context: { weekday: friday } }
+    facts:
+      grants: [{ id: grt_9, tenant: null, scope: session, scope_key: s1, tool: deploy, match: tool, action_digest: null, approval_id: apr_9, created_at: "2026-11-25T00:00:00.000Z", expires_at: "2026-11-26T00:00:00.000Z", revoked_at: null }]
+    expect: { effect: deny, rules: [no-friday-deploys] }

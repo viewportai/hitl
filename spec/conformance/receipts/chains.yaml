@@ -1,0 +1,24 @@
+name: receipt chains
+# expect_digests were computed independently with Python's json and hashlib (canonical JSON v1 rules).
+chains:
+  - name: full lifecycle of one approved action
+    entries:
+      - {"id": "rcp_1", "at": "2026-11-25T10:37:00.123Z", "entry": {"kind": "decision", "phase": "authorize", "action": {"tool": "issue_refund", "call_id": "toolu_01", "args_digest": "sha256:4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f", "actor_id": "user:42"}, "policy_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777", "rules": ["large-refunds"], "effect": "ask", "risk": 30}}
+      - {"id": "rcp_2", "at": "2026-11-25T10:37:00.200Z", "entry": {"kind": "approval_requested", "approval_id": "apr_1", "action": {"tool": "issue_refund", "args_digest": "sha256:4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f", "action_digest": "sha256:9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a"}, "policy_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777", "rules": ["large-refunds"], "effect": "ask", "risk": 30, "status": "pending"}}
+      - {"id": "rcp_3", "at": "2026-11-25T10:41:12.004Z", "entry": {"kind": "approval_response", "approval_id": "apr_1", "review_id": "slack:U01ABC:1", "answer": "approve", "by": "slack:U01ABC", "decided_via": "channel", "digest": "sha256:9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a", "status": "approved"}}
+      - {"id": "rcp_4", "at": "2026-11-25T10:41:12.010Z", "entry": {"kind": "approval_decided", "approval_id": "apr_1", "status": "approved", "decided_by": "slack:U01ABC", "effect": "ask", "rules": ["large-refunds"], "risk": 30}}
+      - {"id": "rcp_5", "at": "2026-11-25T10:41:13.500Z", "entry": {"kind": "executed", "approval_id": "apr_1", "action": {"tool": "issue_refund", "args_digest": "sha256:4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f"}, "ok": true}}
+    expect_digests:
+      - "sha256:3801aa242576a709f0fdeee1ba2787d25c6744c94a3b31d35681df00c0989804"
+      - "sha256:ca1f3495e7e0b0010085fbe68e4116efdf847807e820152c49eac3ee43cc3bfe"
+      - "sha256:fc83bf98562deadd937c1ddbf1cf9fc9da0c78b60c433b3575626304f989c591"
+      - "sha256:f4aed1e10d80e4f82021aa30f2035b1239ccb689de025b09e39c8775cb81a064"
+      - "sha256:3f11830849f4886a0b6ddad7e9c36f8f71cbe828f7c0678b611d9c416cf6d8f3"
+    verify:
+      - {"name": "intact", "expect": {"ok": true, "count": 5, "head_seq": 5}}
+      - {"name": "intact with anchor", "anchor": "sha256:fc83bf98562deadd937c1ddbf1cf9fc9da0c78b60c433b3575626304f989c591", "expect": {"ok": true, "count": 5, "head_seq": 5}}
+      - {"name": "anchor not in chain", "anchor": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "expect": {"ok": false, "error_seq": 5}}
+      - {"name": "tampered field", "mutate": {"seq": 2, "set": {"risk": 99}}, "expect": {"ok": false, "error_seq": 2}}
+      - {"name": "tampered and resealed entry breaks the next link", "mutate": {"seq": 2, "set": {"risk": 99}, "reseal": true}, "expect": {"ok": false, "error_seq": 3}}
+      - {"name": "dropped entry", "drop": 3, "expect": {"ok": false, "error_seq": 4}}
+      - {"name": "float is not canonical", "mutate": {"seq": 1, "set": {"risk": 30.5}}, "expect": {"ok": false, "error_seq": 1}}

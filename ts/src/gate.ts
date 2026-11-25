@@ -1,0 +1,1887 @@
+/**
+ * The Gate (DESIGN 2.3): policy + approvers + channels + store + receipts + clock. Stateless itself: everything that
+ * must survive a restart lives in the store, so any process holding an equivalent gate can answer, resume or sweep.
+ *
+ * Every path fails closed. Errors, timeouts, unknown results, store failures and missing approvers all deny.
+ */
+
+import {
+  type Clock,
+  compileMatcher,
+  type DefineToolOptions,
+  defineTool,
+  type IdGenerator,
+  isoTimestamp,
+  type JsonSchemaObject,
+  parseDuration,
+  type SinkLike,
+  type StandardJsonSchema,
+  systemClock,
+  type Tool,
+  type ToolContext,
+  toolMiddleware,
+  UlidIds,
+  wrapTool,
+} from "@viewportai/core";
+import { grantFrom, scopeKeys } from "./approval/grants.js";
+import { applyReview, cancel as cancelTransition, expireIfDue } from "./approval/lifecycle.js";
+import { approvalRequest } from "./approval/request.js";
+import { type Approver, type ApproverContext, type Deferred, human, isDeferred } from "./approvers/index.js";
+import { Authorization } from "./authorization.js";
+import type {
+  ApprovalRequest,
+  Channel,
+  Inbound,
+  InboundRequest,
+  InboundResponse,
+  RespondResult,
+} from "./channel/types.js";
+import { actionDigest, freezeArgs, matchDigest } from "./digest.js";
+import { HitlError } from "./errors.js";
+import { emitApproval } from "./events.js";
+import { initOtel, startSpan } from "./otel.js";
+import { Decision, type Facts, limitAmount, limitPartition, refusal, ruleScopeMatches } from "./policy/evaluate.js";
+import type { ApproverSpec, Rule } from "./policy/normalize.js";
+import { Policy, type PolicyInput } from "./policy/policy.js";
+import { type ReceiptEntry, ReceiptLog } from "./receipts/chain.js";
+import { FileReceipts } from "./receipts/file.js";
+import { terminalChannel } from "./runtime.js";
+import { currentFake, FAKE_SCOPE, type FakeScope } from "./scope.js";
+import { MemoryStore } from "./store/memory.js";
+import { type ApprovalQuery, type HitlStore, isConflict, type ReceiptStore } from "./store/types.js";
+import {
+  type Action,
+  type Approval,
+  type AuthorizationStatus,
+  type Effect,
+  type Grant,
+  isTerminal,
+  type Requirement,
+  type Review,
+  type ReviewInput,
+} from "./types.js";
+import { isPlainObject } from "./util.js";
+
+// ---------------------------------------------------------------- options
+
+/** Structured, silent by default. Args and results are never logged at info level. */
+export interface Logger {
+  debug?(message: string, fields?: Record<string, unknown>): void;
+  info?(message: string, fields?: Record<string, unknown>): void;
+  warn?(message: string, fields?: Record<string, unknown>): void;
+  error?(message: string, fields?: Record<string, unknown>): void;
+}
+
+/** A named risk scorer: `(action) => 0..100`. Errors and timeouts score 100 (unknown means risky). */
+export type Scorer = (action: Readonly<Action>) => number | Promise<number>;
+
+/** Maps a principal (`slack:U01ABC`, `user:42`) to a canonical person id, for the self-approval check. */
+export type IdentityResolver =
+  | ((principal: string) => string | null | undefined | Promise<string | null | undefined>)
+  | Readonly<Record<string, string>>;
+
+export type GateMode = "wait" | "suspend";
+
+export interface GateOptions {
+  /** A path, folder, list, inline document, shorthand mapping or `Policy`. Default: `policies/` (Node). */
+  policy?: PolicyInput;
+  /** Overrides the policy files' `default`. */
+  default?: Effect;
+  /** Approvals, limits and grants. Default: `memory()`. */
+  store?: HitlStore;
+  /** Channels referenced by name from YAML approvers. */
+  channels?: readonly Channel[];
+  /** Approvers registered in code, by the name YAML uses (`approver: kyc`). */
+  approvers?: Readonly<Record<string, Approver>> | readonly Approver[];
+  /** Channel used by the implicit `default` approver. Default: the terminal (TTY), else the only channel. */
+  defaultChannel?: string;
+  /** Hash-chained receipts: a JSONL path (Node), a ReceiptStore, or `true` for the store's own receipts. */
+  receipts?: string | ReceiptStore | boolean;
+  /** Deny when a pre-execution receipt cannot be written. Default: true when receipts are on. */
+  receiptsRequired?: boolean;
+  /** Default `wait`. Adapters pick per call. */
+  mode?: GateMode;
+  identities?: IdentityResolver;
+  scorers?: Readonly<Record<string, Scorer>>;
+  /** Per scorer. Default 1000 ms. */
+  scorerTimeoutMs?: number;
+  /** Runs before args are persisted or sent to a channel. Digests always cover the unredacted args. */
+  redact?: (args: unknown, action: Readonly<Action>) => unknown;
+  /** What to tell the model on refusal. */
+  denyMessage?: (authorization: Authorization) => string;
+  onDecided?: (approval: Approval) => void | Promise<void>;
+  /** `hitl.receipt_lost` and other errors that cannot fail the call. */
+  onError?: (error: HitlError) => void;
+  logger?: Logger;
+  /** Emit `approval` events here instead of the ambient sink. */
+  sink?: SinkLike;
+  clock?: Clock;
+  ids?: IdGenerator;
+  /** Merged under every action's `context` (e.g. `{ env: "production" }`). */
+  context?: Readonly<Record<string, unknown>>;
+  tenant?: string;
+  /** Approval timeout when neither rule nor approver sets one. Default `1h`. */
+  defaultTimeout?: string;
+  /** How long a limit reservation lives if the process dies before commit. Default `15m`. */
+  reservationTtl?: string;
+  /** Wait-mode polling bounds when the store cannot push. */
+  pollMs?: { min: number; max: number };
+}
+
+export interface AuthorizeOptions {
+  /** Wait for a terminal status (default: the gate's mode). `false` returns `pending` immediately. */
+  wait?: boolean;
+  /** Caller idempotency key. Required in suspend mode when the action has no `call_id`. */
+  key?: string;
+  /** Adapter slug and scope for the default key `<adapter>:<scope>:<call_id>`. */
+  adapter?: string;
+  scope?: string;
+  /** Consume the approval and reserve limits now (default true). Native hooks pass false; the execution wrapper consumes. */
+  consume?: boolean;
+  signal?: AbortSignal;
+  /** What an adapter needs to resume, stored on the approval. */
+  resume?: Record<string, unknown>;
+  /** Trace context stored on the approval (links spans across a suspend). */
+  trace?: Record<string, unknown>;
+  /** The tool's input schema: args that fail it are denied with `hitl.invalid_args` before any rule runs. */
+  inputSchema?: Record<string, unknown>;
+  sink?: SinkLike;
+}
+
+export interface RespondOptions {
+  /** Count this review for every requirement (trusted resume payloads, `trust_resume`). Recorded on receipts. */
+  trusted?: boolean;
+  via?: Review["decided_via"];
+}
+
+export interface PolicyInfo {
+  digest: string;
+  files: readonly string[];
+  rules: number;
+}
+
+/** Options for `gate.tool({...})`, on top of core's `defineTool` shape. */
+export interface GatedToolOptions {
+  /** Resource id for the action, e.g. `(args) => \`order:${args.order_id}\``. */
+  resource?: (args: never) => string | undefined;
+  /** Extra context for every call of this tool. */
+  context?: Readonly<Record<string, unknown>>;
+}
+
+/** A gated callable: call it like a function, pass it anywhere a core `Tool` goes. */
+export type GatedTool<A, R> = ((args: A, context?: ToolContext) => Promise<R>) &
+  Tool<A, R> & { readonly tool: Tool<A, R> };
+
+const GATED = Symbol.for("viewportai.hitl.gated");
+
+interface GatedMark {
+  readonly gate: Gate;
+  readonly tool: Tool;
+}
+
+/** If `tool` is gated, the gate and the original (ungated) tool. Adapters unwrap so a call is never gated twice. */
+export function gatedBy(tool: unknown): GatedMark | undefined {
+  if ((typeof tool !== "object" && typeof tool !== "function") || tool === null) return undefined;
+  return (tool as { [GATED]?: GatedMark })[GATED];
+}
+
+/** Per-call options adapters pass through `ToolContext.attributes.hitl`. */
+export interface ToolCallOptions extends AuthorizeOptions {
+  actor?: Action["actor"];
+  tenant?: string;
+  context?: Record<string, unknown>;
+  resource?: string;
+}
+
+// ---------------------------------------------------------------- internals
+
+const DEFAULT_TIMEOUT = "1h";
+const DEFAULT_RESERVATION_TTL = "15m";
+const MAX_CAS_RETRIES = 16;
+
+interface Env {
+  readonly store: HitlStore;
+  readonly clock: Clock;
+  readonly receipts: ReceiptLog | null;
+  readonly fake: FakeScope | undefined;
+}
+
+interface Frozen {
+  readonly action: Action;
+  readonly args: unknown;
+  readonly argsDigest: string;
+  readonly digest: string;
+  readonly nonce: string | null;
+  readonly boundPaths: readonly string[];
+}
+
+class StoreFailure extends Error {
+  constructor(override readonly cause: unknown) {
+    super("store unavailable");
+  }
+}
+
+class ReceiptFailure extends Error {
+  constructor(override readonly cause: unknown) {
+    super("receipt append failed");
+  }
+}
+
+const OPTION_KEYS = new Set([
+  "policy",
+  "store",
+  "channels",
+  "approvers",
+  "defaultChannel",
+  "receipts",
+  "receiptsRequired",
+  "mode",
+  "identities",
+  "scorers",
+  "scorerTimeoutMs",
+  "redact",
+  "denyMessage",
+  "onDecided",
+  "onError",
+  "logger",
+  "sink",
+  "clock",
+  "ids",
+  "context",
+  "tenant",
+  "defaultTimeout",
+  "reservationTtl",
+  "pollMs",
+  "default",
+]);
+
+const EFFECTS = new Set(["allow", "ask", "deny"]);
+
+/** An object is a policy document (not options) when it has `rules`/`version` or every value is an effect. */
+function isPolicyDocument(v: Record<string, unknown>): boolean {
+  if ("rules" in v || "version" in v || "tests" in v || "$schema" in v || "risk" in v) return true;
+  const entries = Object.entries(v);
+  if (entries.length > 0 && entries.every(([, x]) => typeof x === "string" && EFFECTS.has(x))) return true;
+  return !Object.keys(v).every((k) => OPTION_KEYS.has(k));
+}
+
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const t = setTimeout(done, ms);
+    function done() {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }
+    function onAbort() {
+      clearTimeout(t);
+      reject(signal?.reason);
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+
+const errorType = (e: unknown): string =>
+  e instanceof HitlError
+    ? e.code
+    : e instanceof Error
+      ? e.constructor.name === "Error"
+        ? "Error"
+        : e.constructor.name
+      : typeof e;
+
+// ---------------------------------------------------------------- Gate
+
+/**
+ * Puts a policy and, when needed, a human between an agent and its side effects.
+ *
+ * ```ts
+ * const gate = new Gate("policies/refunds.yaml");
+ * const issueRefund = gate.tool({ name: "issue_refund", input_schema, execute });
+ * ```
+ */
+export class Gate {
+  private policyValue: Policy;
+  private readonly policyInput: PolicyInput | undefined;
+  private readonly options: GateOptions;
+  private readonly store: HitlStore;
+  private readonly clock: Clock;
+  private readonly ids: IdGenerator;
+  private readonly channelMap: Map<string, Channel>;
+  private readonly approverMap: Map<string, Approver>;
+  private readonly scorerMap = new Map<string, Scorer>();
+  private readonly receiptLog: ReceiptLog | null;
+  private readonly decidedHooks = new Set<(approval: Approval) => void | Promise<void>>();
+  private readonly defaultTimeoutMs: number;
+  private readonly reservationTtlMs: number;
+  private readonly warned = new Set<string>();
+
+  /** Remembered approvals: `gate.grants.revoke(id)`. */
+  readonly grants: { revoke(id: string): Promise<boolean>; list(action: Action): Promise<Grant[]> };
+
+  constructor();
+  constructor(policy: string | readonly string[] | Policy, options?: Omit<GateOptions, "policy">);
+  constructor(options: GateOptions);
+  constructor(policy: Record<string, unknown>, options?: Omit<GateOptions, "policy">);
+  constructor(first?: PolicyInput | GateOptions, second?: Omit<GateOptions, "policy">) {
+    let options: GateOptions;
+    if (first === undefined) options = { ...second };
+    else if (typeof first === "string" || Array.isArray(first) || first instanceof Policy) {
+      options = { ...second, policy: first as PolicyInput };
+    } else if (isPlainObject(first) && isPolicyDocument(first)) options = { ...second, policy: first };
+    else if (isPlainObject(first)) options = { ...(first as GateOptions), ...second };
+    else
+      throw new HitlError("hitl.gate_options", "new Gate() takes a policy (path, list, document, Policy) or options");
+    this.options = options;
+    this.policyInput = options.policy;
+    this.store = options.store ?? new MemoryStore();
+    this.clock = options.clock ?? systemClock;
+    this.ids = options.ids ?? new UlidIds({ clock: this.clock });
+    this.channelMap = new Map((options.channels ?? []).map((c) => [c.name, c]));
+    this.approverMap = new Map(
+      Array.isArray(options.approvers)
+        ? (options.approvers as readonly Approver[]).map((a) => [a.name, a])
+        : Object.entries((options.approvers ?? {}) as Record<string, Approver>),
+    );
+    for (const [name, fn] of Object.entries(options.scorers ?? {})) this.scorerMap.set(name, fn);
+    if (options.onDecided) this.decidedHooks.add(options.onDecided);
+    this.defaultTimeoutMs = parseDuration(options.defaultTimeout ?? DEFAULT_TIMEOUT);
+    this.reservationTtlMs = parseDuration(options.reservationTtl ?? DEFAULT_RESERVATION_TTL);
+    this.receiptLog = this.makeReceipts(options.receipts);
+    this.policyValue = this.loadPolicy();
+    this.grants = {
+      revoke: (id) => this.store.revokeGrant(id, isoTimestamp(this.clock.now())),
+      list: (action) =>
+        this.store.findGrants({
+          tenant: action.tenant ?? this.options.tenant ?? null,
+          scopeKeys: scopeKeys(action),
+          tool: action.tool,
+          nowIso: isoTimestamp(this.clock.now()),
+        }),
+    };
+    void initOtel();
+  }
+
+  private makeReceipts(r: GateOptions["receipts"]): ReceiptLog | null {
+    if (r === undefined || r === false) return null;
+    const store: ReceiptStore | undefined =
+      r === true ? this.store.receipts : typeof r === "string" ? new FileReceipts(r) : r;
+    if (!store)
+      throw new HitlError(
+        "hitl.receipts_unavailable",
+        `store "${this.store.name}" has no receipts; pass a path or a ReceiptStore`,
+      );
+    return new ReceiptLog(
+      store,
+      () => this.ids.next("rcp"),
+      () => isoTimestamp(this.clock.now()),
+    );
+  }
+
+  private loadPolicy(): Policy {
+    const opts = {
+      ...(this.options.default !== undefined ? { default: this.options.default } : {}),
+      knownApprovers: this.approverMap.keys(),
+      ...(this.options.scorers !== undefined ? { knownScorers: this.scorerMap.keys() } : {}),
+    };
+    if (this.policyInput instanceof Policy) return this.policyInput;
+    return Policy.from(this.policyInput, opts);
+  }
+
+  /** The loaded policy. */
+  get policy(): Policy {
+    return this.policyValue;
+  }
+
+  /** Channels by name. */
+  get channels(): ReadonlyMap<string, Channel> {
+    return this.channelMap;
+  }
+
+  /** Register a named risk scorer referenced from YAML `risk: [...]`. */
+  scorer(name: string, fn: Scorer): this {
+    this.scorerMap.set(name, fn);
+    return this;
+  }
+
+  /** Run `fn` after every terminal transition, wherever `respond` ran. Returns an unsubscribe function. */
+  onDecided(fn: (approval: Approval) => void | Promise<void>): () => void {
+    this.decidedHooks.add(fn);
+    return () => this.decidedHooks.delete(fn);
+  }
+
+  /** Reload policies. A failed reload throws `PolicyError` and keeps the old policy. */
+  reload(): PolicyInfo {
+    const next = this.loadPolicy();
+    this.policyValue = next;
+    return { digest: next.digest, files: next.files, rules: next.rules.length };
+  }
+
+  // ---------------------------------------------------------------- environment
+
+  private env(): Env {
+    const fake = (this.options as { [FAKE_SCOPE]?: FakeScope })[FAKE_SCOPE] ?? currentFake();
+    if (fake) return { store: fake.store, clock: fake.clock, receipts: null, fake };
+    return { store: this.store, clock: this.clock, receipts: this.receiptLog, fake: undefined };
+  }
+
+  private log(level: keyof Logger, message: string, fields?: Record<string, unknown>): void {
+    try {
+      this.options.logger?.[level]?.(message, fields);
+    } catch {
+      // A broken logger must never change an outcome.
+    }
+  }
+
+  private reportError(error: HitlError): void {
+    this.log("error", error.message, { code: error.code });
+    try {
+      this.options.onError?.(error);
+    } catch {
+      // ignored: hooks cannot change outcomes
+    }
+  }
+
+  private async io<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (e) {
+      throw new StoreFailure(e);
+    }
+  }
+
+  private async receipt(env: Env, entry: ReceiptEntry, required: boolean): Promise<void> {
+    if (!env.receipts) return;
+    try {
+      await env.receipts.append(entry);
+    } catch (e) {
+      const err = new HitlError("hitl.receipt_failed", `Could not write a ${entry.kind} receipt`, { cause: e });
+      this.reportError(err);
+      if (required && (this.options.receiptsRequired ?? true)) throw new ReceiptFailure(e);
+    }
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  private normalizeAction(input: Action): Action {
+    if (!isPlainObject(input) || typeof input.tool !== "string" || input.tool.length === 0) {
+      throw new HitlError("hitl.action_invalid", "an action needs a non-empty `tool` name");
+    }
+    const context = { ...(this.options.context ?? {}), ...(input.context ?? {}) };
+    const tenant = input.tenant ?? this.options.tenant;
+    return {
+      tool: input.tool,
+      args: input.args === undefined ? {} : input.args,
+      ...(input.call_id !== undefined ? { call_id: input.call_id } : {}),
+      ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      ...(input.resource !== undefined ? { resource: input.resource } : {}),
+      ...(tenant !== undefined ? { tenant } : {}),
+      ...(Object.keys(context).length > 0 ? { context } : {}),
+      ...(input.risk !== undefined ? { risk: input.risk } : {}),
+    };
+  }
+
+  private async score(action: Action): Promise<number> {
+    let total = typeof action.risk === "number" && Number.isFinite(action.risk) ? action.risk : 0;
+    const timeoutMs = this.options.scorerTimeoutMs ?? 1000;
+    for (const name of this.policyValue.risk) {
+      const fn = this.scorerMap.get(name);
+      if (!fn) {
+        if (!this.warned.has(name)) {
+          this.warned.add(name);
+          this.log("error", `risk scorer "${name}" is not registered; it scores 100`, { scorer: name });
+        }
+        total += 100;
+        continue;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const v = await Promise.race([
+          Promise.resolve().then(() => fn(action)),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("scorer timed out")), timeoutMs);
+          }),
+        ]);
+        total += typeof v === "number" && Number.isFinite(v) ? v : 100;
+      } catch (e) {
+        this.log("warn", `risk scorer "${name}" failed; it scores 100`, { scorer: name, error: errorType(e) });
+        total += 100;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    return Math.max(0, Math.min(100, Math.round(total)));
+  }
+
+  private freeze(action: Action, discriminator: string | null): Frozen {
+    const f = freezeArgs(action.args);
+    const boundPaths = this.policyValue.boundPaths;
+    const frozenAction = { ...action, args: f.args };
+    return {
+      action: frozenAction,
+      args: f.args,
+      argsDigest: f.digest,
+      digest: actionDigest(frozenAction, f.digest, boundPaths, discriminator ?? undefined),
+      nonce: discriminator,
+      boundPaths,
+    };
+  }
+
+  /** Recompute an action digest the way an approval bound it. */
+  private digestFor(action: Action, approval: Pick<Approval, "bound_paths" | "nonce">): string {
+    const f = freezeArgs(action.args);
+    return actionDigest({ ...action, args: f.args }, f.digest, approval.bound_paths, approval.nonce ?? undefined);
+  }
+
+  private limitKey(rule: Rule, action: Action): string {
+    return `${action.tenant ?? "-"}|${rule.id}|${limitPartition(rule, action)}`;
+  }
+
+  private async facts(env: Env, action: Action, frozen: Frozen): Promise<Facts> {
+    const now = env.clock.now();
+    const usage: Record<string, number> = {};
+    for (const rule of this.policyValue.rules) {
+      if (!rule.limit || !ruleScopeMatches(rule, action)) continue;
+      const limit = rule.limit;
+      usage[rule.id] = await this.io(() => env.store.usage(this.limitKey(rule, action), limit.perMs, now));
+    }
+    const keys = scopeKeys(action);
+    const grants =
+      keys.length === 0
+        ? []
+        : await this.io(() =>
+            env.store.findGrants({
+              tenant: action.tenant ?? null,
+              scopeKeys: keys,
+              tool: action.tool,
+              nowIso: isoTimestamp(now),
+            }),
+          );
+    return { usage, grants, actionDigest: matchDigest(action, frozen.argsDigest, frozen.boundPaths) };
+  }
+
+  private evaluateWith(action: Action, facts: Facts): Decision {
+    return this.policyValue.evaluate(action, facts, { defaultTimeoutMs: this.defaultTimeoutMs });
+  }
+
+  /** Policy only: loads facts (limit usage, grants), then runs the pure engine. Store failures deny. */
+  async evaluate(input: Action): Promise<Decision> {
+    const env = this.env();
+    const action = this.normalizeAction(input);
+    action.risk = await this.score(action);
+    let frozen: Frozen;
+    try {
+      frozen = this.freeze(action, null);
+    } catch (e) {
+      return refusal(this.policyValue.digest, `Invalid args: ${(e as Error).message}`, action.risk);
+    }
+    try {
+      return this.evaluateWith(frozen.action, await this.facts(env, frozen.action, frozen));
+    } catch (e) {
+      if (e instanceof StoreFailure)
+        return refusal(this.policyValue.digest, "The approval store is unavailable", action.risk);
+      throw e;
+    }
+  }
+
+  // ---------------------------------------------------------------- authorize
+
+  /**
+   * The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never throws
+   * for denied, expired or pending outcomes. Throws `HitlError("hitl.key_required")` in suspend mode without a
+   * `call_id` or `key`.
+   */
+  async authorize(input: Action, options: AuthorizeOptions = {}): Promise<Authorization> {
+    const env = this.env();
+    const action0 = this.normalizeAction(input);
+    const wait = options.wait ?? (this.options.mode ?? "wait") === "wait";
+    if (!wait && action0.call_id === undefined && options.key === undefined) {
+      throw new HitlError(
+        "hitl.key_required",
+        "Suspend mode needs a call_id on the action or a caller key; the gate refuses to guess",
+      );
+    }
+    const started = env.clock.now();
+    const span = startSpan("viewport.hitl.gate", {
+      "gen_ai.tool.name": action0.tool,
+      ...(action0.call_id !== undefined ? { "gen_ai.tool.call.id": action0.call_id } : {}),
+      "viewport.hitl.policy_digest": this.policyValue.digest,
+    });
+    let auth: Authorization;
+    try {
+      auth = await this.authorizeInner(env, action0, { ...options, wait }, started);
+    } catch (e) {
+      span.recordError(errorType(e));
+      span.end();
+      throw e;
+    }
+    span.setAttribute("viewport.hitl.effect", auth.decision.effect);
+    span.setAttribute("viewport.hitl.status", auth.status);
+    span.setAttribute("viewport.hitl.rules", auth.decision.rules);
+    span.setAttribute("viewport.hitl.risk", auth.decision.risk);
+    if (auth.approval) span.setAttribute("viewport.hitl.approval_id", auth.approval.id);
+    if (auth.status === "pending")
+      span.addEvent("viewport.hitl.approval.requested", { "viewport.hitl.approval_id": auth.approval?.id ?? "" });
+    if (auth.code) span.recordError(auth.code);
+    span.end();
+    this.observe(env, auth, options, started);
+    return auth;
+  }
+
+  /** One event per gated action at its outcome; the execution point owns it when a hook only checked. */
+  private observe(env: Env, auth: Authorization, options: AuthorizeOptions, started: number): void {
+    if (auth.status === "pending") return;
+    if (options.consume === false && auth.granted) return;
+    const approval = auth.approval;
+    const waitMs = approval?.decided_at
+      ? Math.max(0, Date.parse(approval.decided_at) - Date.parse(approval.requested_at))
+      : undefined;
+    try {
+      emitApproval({
+        tool: auth.action.tool,
+        ...(auth.action.call_id !== undefined ? { callId: auth.action.call_id } : {}),
+        status: auth.status,
+        decision: auth.decision,
+        approval,
+        ...(approval && waitMs !== undefined ? { waitMs } : {}),
+        ...((options.sink ?? this.options.sink) ? { sink: options.sink ?? this.options.sink } : {}),
+      });
+    } catch (e) {
+      this.log("warn", "an event sink threw", { error: errorType(e) });
+    }
+    env.fake?.record({
+      tool: auth.action.tool,
+      args: auth.action.args,
+      effect: auth.decision.effect,
+      status: auth.status,
+      rules: auth.decision.rules,
+      reason: auth.decision.reason,
+      risk: auth.decision.risk,
+      approval,
+      asked: approval !== null,
+    });
+    void started;
+  }
+
+  private refuse(
+    action: Action,
+    decision: Decision,
+    code: string | undefined,
+    message: string,
+    approval: Approval | null = null,
+    status: AuthorizationStatus = "denied",
+  ): Authorization {
+    const base = new Authorization({ status, action, args: action.args, decision, approval, message, code });
+    const custom = this.options.denyMessage;
+    if (!custom) return base;
+    let text = message;
+    try {
+      text = custom(base);
+    } catch (e) {
+      this.log("warn", "denyMessage threw; using the default message", { error: errorType(e) });
+    }
+    return new Authorization({ status, action, args: action.args, decision, approval, message: text, code });
+  }
+
+  private refusalMessage(approval: Approval | null, decision: Decision, status: AuthorizationStatus): string {
+    if (approval?.message) return approval.message;
+    if (decision.reason)
+      return status === "denied" || status === "allowed"
+        ? decision.reason
+        : `Not approved: ${status}. ${decision.reason}`;
+    return `Not approved: ${status}`;
+  }
+
+  private async authorizeInner(
+    env: Env,
+    action0: Action,
+    options: AuthorizeOptions & { wait: boolean },
+    started: number,
+  ): Promise<Authorization> {
+    const digest0 = this.policyValue.digest;
+    // 1. Args fail the tool's input schema: deny before any rule runs.
+    if (options.inputSchema) {
+      const problem = validateArgs(options.inputSchema, action0.args);
+      if (problem) {
+        const d = refusal(digest0, `Invalid args: ${problem}`);
+        await this.receipt(env, this.decisionEntry(action0, null, d, "authorize", "hitl.invalid_args"), false);
+        return this.refuse(action0, d, "hitl.invalid_args", d.reason);
+      }
+    }
+    action0.risk = await this.score(action0);
+    const discriminator =
+      action0.call_id !== undefined ? null : options.key !== undefined ? `key:${options.key}` : this.ids.next("nonce");
+    let frozen: Frozen;
+    try {
+      frozen = this.freeze(action0, discriminator);
+    } catch (e) {
+      const d = refusal(digest0, `Invalid args: ${(e as Error).message}`, action0.risk);
+      return this.refuse(action0, d, "hitl.invalid_args", d.reason);
+    }
+    const action = frozen.action;
+    try {
+      // 2. Evaluate with fresh facts.
+      const decision = this.evaluateWith(action, await this.facts(env, action, frozen));
+      await this.receipt(env, this.decisionEntry(action, frozen, decision, "authorize"), true);
+      if (decision.effect === "deny")
+        return this.refuse(action, decision, undefined, this.refusalMessage(null, decision, "denied"));
+      if (decision.effect === "allow") {
+        if (options.consume === false)
+          return new Authorization({
+            status: "allowed",
+            action,
+            args: frozen.args,
+            decision,
+            approval: null,
+            message: "",
+          });
+        const reserved = await this.reserve(env, action, decision);
+        if (reserved === "exceeded") return this.retryOverLimit(env, action0, options, started);
+        return this.granted(env, "allowed", action, frozen.args, decision, null, reserved);
+      }
+      // 3. Ask: find or create the approval for this exact action.
+      const key = `${options.key ?? `${options.adapter ?? "gate"}:${options.scope ?? "-"}:${action.call_id ?? discriminator}`}:${frozen.digest}`;
+      let approval = await this.findCurrent(env, key);
+      if (!approval) {
+        const created = await this.io(() =>
+          env.store.createOrGet(this.newApproval(env, action, frozen, decision, key, options)),
+        );
+        approval = created.approval;
+        if (created.created) {
+          await this.receipt(env, this.approvalEntry("approval_requested", approval), true);
+          approval = await this.solicit(env, approval, options.wait, options.signal);
+        }
+      }
+      return await this.settle(env, approval, action, frozen, options, started, 0);
+    } catch (e) {
+      if (e instanceof StoreFailure) {
+        this.reportError(
+          new HitlError("hitl.store_unavailable", "The approval store is unavailable", { cause: e.cause }),
+        );
+        const d = refusal(digest0, "The approval store is unavailable", action.risk ?? 0);
+        return this.refuse(action, d, "hitl.store_unavailable", d.reason);
+      }
+      if (e instanceof ReceiptFailure) {
+        const d = refusal(digest0, "The audit receipt could not be written", action.risk ?? 0);
+        return this.refuse(action, d, "hitl.receipt_failed", d.reason);
+      }
+      throw e;
+    }
+  }
+
+  private async retryOverLimit(
+    env: Env,
+    action0: Action,
+    options: AuthorizeOptions & { wait: boolean },
+    started: number,
+  ): Promise<Authorization> {
+    const tries = ((options as { _limitTries?: number })._limitTries ?? 0) + 1;
+    if (tries > 3) {
+      const d = refusal(this.policyValue.digest, "Limit usage changed while authorizing; try again", action0.risk ?? 0);
+      return this.refuse(action0, d, "hitl.limit_contention", d.reason);
+    }
+    return this.authorizeInner(
+      env,
+      { ...action0 },
+      { ...options, _limitTries: tries } as AuthorizeOptions & { wait: boolean },
+      started,
+    );
+  }
+
+  /** Follow `superseded_by` from the approval stored under `key`. */
+  private async findCurrent(env: Env, key: string): Promise<Approval | null> {
+    let a = await this.io(() => env.store.findByKey(key));
+    for (let i = 0; a?.superseded_by && i < 32; i++) {
+      const next: string = a.superseded_by;
+      a = await this.io(() => env.store.get(next));
+    }
+    return a ? this.load(env, a.id) : null;
+  }
+
+  private newApproval(
+    env: Env,
+    action: Action,
+    frozen: Frozen,
+    decision: Decision,
+    key: string,
+    options: AuthorizeOptions,
+  ): Approval {
+    const now = env.clock.now();
+    const redacted = this.redactArgs(action);
+    return {
+      id: this.ids.next("apr"),
+      idempotency_key: key,
+      status: "pending",
+      version: 1,
+      tenant: action.tenant ?? null,
+      action: { ...action, args: redacted },
+      args_digest: frozen.argsDigest,
+      action_digest: frozen.digest,
+      decision: {
+        effect: decision.effect,
+        rules: decision.rules,
+        reason: decision.reason,
+        risk: decision.risk,
+        policy_digest: decision.policy_digest,
+      },
+      requirements: decision.requirements.map((r) => ({ ...r, satisfied: false })),
+      reviews: [],
+      granted_args: null,
+      granted_digest: null,
+      requested_at: isoTimestamp(now),
+      expires_at: isoTimestamp(now + (decision.timeout_ms ?? this.defaultTimeoutMs)),
+      on_timeout: decision.on_timeout,
+      decided_at: null,
+      decided_by: null,
+      use_by: null,
+      consumed_at: null,
+      message: null,
+      edits: decision.edits,
+      deliveries: [],
+      resume: options.resume ?? null,
+      trace: options.trace ?? null,
+      bound_paths: [...frozen.boundPaths],
+      nonce: frozen.nonce,
+      superseded_by: null,
+    };
+  }
+
+  private redactArgs(action: Action): unknown {
+    if (!this.options.redact) return action.args;
+    try {
+      return this.options.redact(structuredClone(action.args), action);
+    } catch (e) {
+      this.log("warn", "redact threw; args are withheld", { error: errorType(e) });
+      return "[redacted]";
+    }
+  }
+
+  /** The approval's lifetime, used as the default `use_by` window (DESIGN 4.1). */
+  private useByMs(a: Approval): number {
+    return Math.max(1, Date.parse(a.expires_at) - Date.parse(a.requested_at));
+  }
+
+  /** Read an approval and apply lazy expiry. */
+  private async load(env: Env, id: string): Promise<Approval | null> {
+    for (let i = 0; i < MAX_CAS_RETRIES; i++) {
+      const a = await this.io(() => env.store.get(id));
+      if (!a) return null;
+      const next = expireIfDue(a, env.clock.now(), this.useByMs(a));
+      if (!next) return a;
+      const out = await this.io(() => env.store.update(next, a.version));
+      if (isConflict(out)) continue;
+      await this.finalize(env, out);
+      return out;
+    }
+    throw new StoreFailure(new Error("too much contention on approval"));
+  }
+
+  // ---------------------------------------------------------------- approvers and delivery
+
+  private resolveApprover(env: Env, name: string): { approver: Approver; spec: ApproverSpec | undefined } | null {
+    const spec = this.policyValue.approvers.get(name);
+    if (env.fake) {
+      const fake = env.fake;
+      return { approver: { name, kind: "code", review: (req, ctx) => fake.answer(req, ctx) }, spec };
+    }
+    const coded = this.approverMap.get(name);
+    if (coded) return { approver: coded, spec };
+    if (spec) {
+      const ch = this.channelMap.get(spec.channel) ?? (spec.channel === "cli" ? this.terminal() : undefined);
+      return ch ? { approver: human(ch, { name }), spec } : null;
+    }
+    if (name === "default") {
+      const ch = this.defaultChannel();
+      return ch ? { approver: human(ch, { name }), spec } : null;
+    }
+    return null;
+  }
+
+  private terminalCache: Channel | null | undefined;
+  private terminal(): Channel | undefined {
+    if (this.terminalCache === undefined) this.terminalCache = terminalChannel();
+    return this.terminalCache ?? undefined;
+  }
+
+  private defaultChannel(): Channel | undefined {
+    const named = this.options.defaultChannel;
+    if (named !== undefined) return this.channelMap.get(named) ?? (named === "cli" ? this.terminal() : undefined);
+    const cli = this.channelMap.get("cli") ?? this.terminal();
+    if (cli) return cli;
+    const all = [...this.channelMap.values()].filter((c) => c.deliver || c.prompt);
+    return all.length === 1 ? all[0] : undefined;
+  }
+
+  private defaultChannelName(): string | undefined {
+    return this.defaultChannel()?.name;
+  }
+
+  /**
+   * Ask every unsatisfied requirement's approver. Code approvers answer now; humans are delivered to (once, recorded)
+   * or prompted in place in wait mode. A requirement nobody can answer denies the approval (`hitl.no_approver`).
+   */
+  private async solicit(
+    env: Env,
+    approval: Approval,
+    wait: boolean,
+    signal: AbortSignal | undefined,
+  ): Promise<Approval> {
+    let current = approval;
+    const names = [...new Set(current.requirements.filter((r) => !r.satisfied).map((r) => r.approver))];
+    const ac = new AbortController();
+    const onAbort = () => ac.abort(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      for (const name of names) {
+        if (current.status !== "pending") break;
+        const resolved = this.resolveApprover(env, name);
+        if (!resolved) {
+          return await this.denySystem(
+            env,
+            current,
+            "hitl.no_approver",
+            `No approver or channel is available for "${name}"`,
+          );
+        }
+        const request =
+          env.fake || resolved.approver.kind !== "human"
+            ? approvalRequest(current, name, resolved.spec)
+            : await this.withLinks(approvalRequest(current, name, resolved.spec));
+        const ctx: ApproverContext = { approval: current, wait, signal: ac.signal, channels: this.channelMap };
+        let result: ReviewInput | Deferred;
+        try {
+          result = await resolved.approver.review(request, ctx);
+        } catch (e) {
+          if (signal?.aborted) throw e;
+          this.reportError(
+            new HitlError("hitl.channel_failed", `Approver "${name}" failed: ${(e as Error)?.message ?? e}`, {
+              cause: e,
+            }),
+          );
+          return await this.denySystem(
+            env,
+            current,
+            "hitl.no_approver",
+            `The approval request could not be delivered to "${name}"`,
+          );
+        }
+        if (isDeferred(result)) {
+          if (result.deliveries.length > 0) current = await this.recordDeliveries(env, current, name, result);
+          continue;
+        }
+        const review: ReviewInput =
+          resolved.approver.kind === "code" && !env.fake
+            ? { ...result, by: `auto:${name}` }
+            : { ...result, by: result.by ?? `auto:${name}` };
+        const out = await this.respondIn(env, current.id, review, {
+          trusted: env.fake !== undefined,
+          via: resolved.approver.kind === "code" ? "code" : "channel",
+        });
+        if (out.status === "not_found") break;
+        current = out.approval;
+        if (out.status === "rejected") this.log("warn", `review from ${review.by} was rejected`, { code: out.code });
+      }
+      return (await this.load(env, current.id)) ?? current;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /** Add signed response links from link-producing channels (`web`) so other channels can include them. */
+  private async withLinks(request: ApprovalRequest): Promise<ApprovalRequest> {
+    let links: Record<string, string> | undefined;
+    for (const ch of this.channelMap.values()) {
+      if (!ch.links) continue;
+      try {
+        links = { ...links, ...(await ch.links(request)) };
+      } catch (e) {
+        this.reportError(new HitlError("hitl.channel_failed", `Could not sign ${ch.name} links`, { cause: e }));
+      }
+    }
+    return links ? { ...request, links } : request;
+  }
+
+  private async recordDeliveries(
+    env: Env,
+    approval: Approval,
+    approver: string,
+    deferred: Deferred,
+  ): Promise<Approval> {
+    let a = approval;
+    for (let i = 0; i < MAX_CAS_RETRIES; i++) {
+      const at = isoTimestamp(env.clock.now());
+      const next = {
+        ...a,
+        version: a.version + 1,
+        deliveries: [...a.deliveries, ...deferred.deliveries.map((d) => ({ ...d, approver, at }))],
+      };
+      const out = await this.io(() => env.store.update(next, a.version));
+      if (!isConflict(out)) return out;
+      if (!out.current) return a;
+      a = out.current;
+    }
+    return a;
+  }
+
+  /** Deny an approval for a system reason (no approver, undeliverable). */
+  private async denySystem(env: Env, approval: Approval, code: string, message: string): Promise<Approval> {
+    let a: Approval | null = approval;
+    for (let i = 0; a && i < MAX_CAS_RETRIES; i++) {
+      if (a.status !== "pending") return a;
+      const next: Approval = {
+        ...a,
+        status: "denied",
+        version: a.version + 1,
+        decided_at: isoTimestamp(env.clock.now()),
+        decided_by: "system",
+        message,
+        denied_code: code,
+      };
+      const out = await this.io(() => env.store.update(next, a?.version ?? 0));
+      if (!isConflict(out)) {
+        await this.finalize(env, out);
+        return out;
+      }
+      a = out.current;
+    }
+    return a ?? approval;
+  }
+
+  // ---------------------------------------------------------------- waiting and settling
+
+  private async waitForDecision(env: Env, id: string, signal: AbortSignal | undefined): Promise<Approval> {
+    const min = env.fake ? 1 : (this.options.pollMs?.min ?? 50);
+    const max = env.fake ? 5 : (this.options.pollMs?.max ?? 2000);
+    let delay = min;
+    const ac = new AbortController();
+    const it = env.store.watch?.(id, ac.signal)[Symbol.asyncIterator]();
+    let next: Promise<unknown> | undefined;
+    const span = startSpan("viewport.hitl.approval.wait", { "viewport.hitl.approval_id": id });
+    try {
+      for (;;) {
+        const a = await this.load(env, id);
+        if (!a) throw new StoreFailure(new Error(`approval ${id} disappeared`));
+        if (isTerminal(a.status)) return a;
+        if (signal?.aborted) throw signal.reason;
+        const untilExpiry = Date.parse(a.expires_at) - env.clock.now();
+        const ms = Math.max(1, Math.min(delay, untilExpiry > 0 ? untilExpiry + 1 : 1));
+        if (it && !next) next = it.next().catch(() => undefined);
+        const changed = await Promise.race([
+          sleep(ms, signal).then(() => false),
+          ...(next ? [next.then(() => true)] : []),
+        ]);
+        if (changed) next = undefined;
+        delay = Math.min(delay * 2, max);
+      }
+    } finally {
+      span.end();
+      ac.abort();
+      void it?.return?.(undefined)?.catch(() => undefined);
+    }
+  }
+
+  /** Turn the stored approval into an Authorization: wait or suspend, then consume when approved. */
+  private async settle(
+    env: Env,
+    approval0: Approval,
+    action: Action,
+    frozen: Frozen,
+    options: AuthorizeOptions & { wait: boolean },
+    started: number,
+    depth: number,
+  ): Promise<Authorization> {
+    let approval = approval0;
+    const decisionOf = (a: Approval) => this.decisionFromRecord(a);
+    if (approval.status === "pending" && options.wait)
+      approval = await this.waitForDecision(env, approval.id, options.signal);
+    if (approval.status === "pending") {
+      return new Authorization({
+        status: "pending",
+        action,
+        args: frozen.args,
+        decision: decisionOf(approval),
+        approval,
+        message: `Waiting for approval ${approval.id}`,
+      });
+    }
+    if (approval.status !== "approved") {
+      const status = approval.status as AuthorizationStatus;
+      return this.refuse(
+        action,
+        decisionOf(approval),
+        (approval.denied_code as string | undefined) ?? undefined,
+        this.refusalMessage(approval, decisionOf(approval), status),
+        approval,
+        status,
+      );
+    }
+    if (options.consume === false) {
+      const args = approval.granted_args ?? frozen.args;
+      return new Authorization({
+        status: "approved",
+        action,
+        args,
+        decision: decisionOf(approval),
+        approval,
+        message: "",
+      });
+    }
+    return this.consume(env, approval, action, frozen, options, started, depth);
+  }
+
+  private decisionFromRecord(a: Approval): Decision {
+    return new Decision(
+      {
+        effect: a.decision.effect,
+        rules: a.decision.rules,
+        reason: a.decision.reason ?? "",
+        risk: a.decision.risk,
+        requirements: a.requirements,
+        policy_digest: a.decision.policy_digest,
+        limited: [],
+        edits: a.edits,
+        timeout_ms: Math.max(0, Date.parse(a.expires_at) - Date.parse(a.requested_at)),
+        on_timeout: a.on_timeout,
+      },
+      [],
+    );
+  }
+
+  /**
+   * Consume (DESIGN 5.2), the last check before the side effect: (1) the args about to run digest to the approved
+   * action, (2) the current policy re-evaluated with fresh facts still grants it, (3) limits are reserved, (4)
+   * `consumed_at` is set with compare-and-set. A stale approval past `use_by` is asked again.
+   */
+  private async consume(
+    env: Env,
+    approval: Approval,
+    action: Action,
+    frozen: Frozen,
+    options: AuthorizeOptions & { wait: boolean },
+    started: number,
+    depth: number,
+  ): Promise<Authorization> {
+    const now = env.clock.now();
+    const decisionOf = () => this.decisionFromRecord(approval);
+    if (approval.consumed_at !== null) {
+      return this.refuse(action, decisionOf(), "hitl.already_used", "This approval was already used", approval);
+    }
+    if (approval.use_by !== null && now > Date.parse(approval.use_by)) {
+      if (depth > 2)
+        return this.refuse(
+          action,
+          decisionOf(),
+          "hitl.approval_stale",
+          "The approval was not used in time",
+          approval,
+          "expired",
+        );
+      const fresh = this.newApproval(
+        env,
+        action,
+        frozen,
+        this.evaluateWith(action, await this.facts(env, action, frozen)),
+        `${approval.idempotency_key}~${approval.id}`,
+        options,
+      );
+      const created = await this.io(() => env.store.createOrGet(fresh));
+      const sup = await this.io(() =>
+        env.store.update(
+          { ...approval, version: approval.version + 1, superseded_by: created.approval.id },
+          approval.version,
+        ),
+      );
+      if (isConflict(sup)) this.log("debug", "superseding raced; continuing with the new approval");
+      let next = created.approval;
+      if (created.created) {
+        await this.receipt(env, this.approvalEntry("approval_requested", next), true);
+        next = await this.solicit(env, next, options.wait, options.signal);
+      }
+      return this.settle(env, next, action, frozen, options, started, depth + 1);
+    }
+    // 1. The action presented now must be the approved one.
+    let presented: string;
+    try {
+      presented = this.digestFor(action, approval);
+    } catch {
+      presented = "";
+    }
+    if (presented !== approval.action_digest && presented !== approval.granted_digest) {
+      return this.refuse(
+        action,
+        decisionOf(),
+        "hitl.digest_mismatch",
+        "The action differs from what was approved",
+        approval,
+      );
+    }
+    const runArgs = approval.granted_args ?? frozen.args;
+    const runAction: Action = { ...action, args: runArgs };
+    // 2. Re-evaluate the current policy on what will run.
+    const fresh = this.evaluateWith(
+      runAction,
+      await this.facts(env, runAction, this.freeze(runAction, approval.nonce)),
+    );
+    await this.receipt(
+      env,
+      { ...this.decisionEntry(runAction, null, fresh, "consume"), approval_id: approval.id },
+      true,
+    );
+    if (fresh.effect === "deny") {
+      return this.refuse(runAction, fresh, "hitl.policy_changed", this.refusalMessage(null, fresh, "denied"), approval);
+    }
+    if (fresh.effect === "ask") {
+      const have = new Set(approval.requirements.map((r) => `${r.rule}\u0000${r.approver}`));
+      const added = fresh.requirements.filter((r) => !have.has(`${r.rule}\u0000${r.approver}`));
+      if (added.length > 0) {
+        if (depth > 2)
+          return this.refuse(
+            runAction,
+            fresh,
+            "hitl.policy_changed",
+            "The policy keeps changing; not approved",
+            approval,
+          );
+        const reopened = await this.reopen(env, approval, added);
+        const solicited = await this.solicit(env, reopened, options.wait, options.signal);
+        return this.settle(env, solicited, action, frozen, options, started, depth + 1);
+      }
+    }
+    // 3. Reserve limits. Limits that triggered this ask were approved by a human: record without checking.
+    const limited = new Set([...fresh.limited, ...approval.decision.rules]);
+    const reserved = await this.reserve(env, runAction, fresh, limited);
+    if (reserved === "exceeded") {
+      if (depth > 2)
+        return this.refuse(
+          runAction,
+          fresh,
+          "hitl.limit_contention",
+          "Limit usage changed while authorizing",
+          approval,
+        );
+      const latest = (await this.load(env, approval.id)) ?? approval;
+      return this.consume(env, latest, action, frozen, options, started, depth + 1);
+    }
+    // 4. Single use.
+    let current = approval;
+    for (let i = 0; i < MAX_CAS_RETRIES; i++) {
+      const next = { ...current, version: current.version + 1, consumed_at: isoTimestamp(env.clock.now()) };
+      const out = await this.io(() => env.store.update(next, current.version));
+      if (!isConflict(out)) {
+        return this.granted(env, "approved", runAction, runArgs, this.decisionFromRecord(out), out, reserved);
+      }
+      const cur = out.current;
+      if (cur?.status !== "approved" || cur.consumed_at !== null) {
+        await this.releaseAll(env, reserved);
+        return this.refuse(
+          action,
+          decisionOf(),
+          "hitl.already_used",
+          "This approval was already used",
+          cur ?? approval,
+        );
+      }
+      current = cur;
+    }
+    await this.releaseAll(env, reserved);
+    throw new StoreFailure(new Error("too much contention consuming the approval"));
+  }
+
+  /** New requirements appeared at consume: back to pending until they are met (an edit never inherits approval). */
+  private async reopen(env: Env, approval: Approval, added: readonly Requirement[]): Promise<Approval> {
+    let a = approval;
+    for (let i = 0; i < MAX_CAS_RETRIES; i++) {
+      const next: Approval = {
+        ...a,
+        status: "pending",
+        version: a.version + 1,
+        requirements: [...a.requirements, ...added.map((r) => ({ ...r, satisfied: false }))],
+        decided_at: null,
+        decided_by: null,
+        use_by: null,
+        expires_at: isoTimestamp(env.clock.now() + this.useByMs(a)),
+      };
+      const out = await this.io(() => env.store.update(next, a.version));
+      if (!isConflict(out)) return out;
+      if (!out.current) throw new StoreFailure(new Error("approval disappeared"));
+      a = out.current;
+    }
+    throw new StoreFailure(new Error("too much contention reopening the approval"));
+  }
+
+  /** Reserve every limit whose rule matches. Returns reservation ids, or `exceeded` after releasing them. */
+  private async reserve(
+    env: Env,
+    action: Action,
+    decision: Decision,
+    approvedLimits: ReadonlySet<string> = new Set(),
+  ): Promise<string[] | "exceeded"> {
+    const ids: string[] = [];
+    const now = env.clock.now();
+    for (const rule of this.policyValue.rules) {
+      if (!rule.limit || !ruleScopeMatches(rule, action)) continue;
+      const amount = limitAmount(rule, action) ?? 0;
+      const unchecked = rule.effect === "allow" || decision.limited.includes(rule.id) || approvedLimits.has(rule.id);
+      const limit = rule.limit;
+      let r: Awaited<ReturnType<HitlStore["reserve"]>>;
+      try {
+        r = await env.store.reserve({
+          key: this.limitKey(rule, action),
+          amount,
+          max: unchecked ? Number.POSITIVE_INFINITY : limit.max,
+          windowMs: limit.perMs,
+          ttlMs: this.reservationTtlMs,
+          now,
+        });
+      } catch (e) {
+        await this.releaseAll(env, ids);
+        throw new StoreFailure(e);
+      }
+      if (!r.ok) {
+        await this.releaseAll(env, ids);
+        return "exceeded";
+      }
+      ids.push(r.id);
+    }
+    return ids;
+  }
+
+  private async releaseAll(env: Env, ids: readonly string[]): Promise<void> {
+    for (const id of ids) {
+      try {
+        await env.store.release(id);
+      } catch (e) {
+        this.log("warn", "could not release a limit reservation; it expires on its own", { error: errorType(e) });
+      }
+    }
+  }
+
+  private granted(
+    env: Env,
+    status: "allowed" | "approved",
+    action: Action,
+    args: unknown,
+    decision: Decision,
+    approval: Approval | null,
+    reservations: readonly string[],
+  ): Authorization {
+    return new Authorization({
+      status,
+      action,
+      args,
+      decision,
+      approval,
+      message: "",
+      consumed: true,
+      settle: async (ok, error) => {
+        for (const id of reservations) {
+          try {
+            if (ok) await env.store.commit(id, env.clock.now());
+            else await env.store.release(id);
+          } catch (e) {
+            this.log("warn", "limit reservation could not be settled; it expires on its own", { error: errorType(e) });
+          }
+        }
+        await this.executedReceipt(env, action, approval, ok, error);
+      },
+    });
+  }
+
+  /** The `executed` entry cannot fail the call (the side effect happened): retried, then `hitl.receipt_lost`. */
+  private async executedReceipt(
+    env: Env,
+    action: Action,
+    approval: Approval | null,
+    ok: boolean,
+    error: unknown,
+  ): Promise<void> {
+    if (!env.receipts) return;
+    const entry: ReceiptEntry = {
+      kind: "executed",
+      ...this.actionFields(action, null),
+      ...(approval ? { approval_id: approval.id } : {}),
+      ok,
+      ...(!ok && error !== undefined ? { error_type: errorType(error) } : {}),
+    };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await env.receipts.append(entry);
+        return;
+      } catch (e) {
+        if (attempt === 3) {
+          this.reportError(
+            new HitlError("hitl.receipt_lost", "The executed receipt could not be written", { cause: e }),
+          );
+          return;
+        }
+        await sleep(25 * 4 ** attempt);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- receipts
+
+  private actionFields(action: Action, frozen: Frozen | null): Pick<ReceiptEntry, "action" | "tenant"> {
+    let argsDigest: string;
+    try {
+      argsDigest = frozen?.argsDigest ?? freezeArgs(action.args).digest;
+    } catch {
+      argsDigest = "sha256:unavailable";
+    }
+    return {
+      action: {
+        tool: action.tool,
+        args_digest: argsDigest,
+        ...(frozen ? { action_digest: frozen.digest } : {}),
+        ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
+        ...(action.actor?.id !== undefined ? { actor_id: action.actor.id } : {}),
+      },
+      ...(action.tenant !== undefined ? { tenant: action.tenant } : {}),
+    };
+  }
+
+  private decisionEntry(
+    action: Action,
+    frozen: Frozen | null,
+    d: Decision,
+    phase: "authorize" | "consume",
+    code?: string,
+  ): ReceiptEntry {
+    return {
+      kind: "decision",
+      phase,
+      ...this.actionFields(action, frozen),
+      policy_digest: d.policy_digest,
+      rules: [...d.rules],
+      effect: d.effect,
+      risk: d.risk,
+      ...(code ? { code } : {}),
+    };
+  }
+
+  private approvalEntry(kind: "approval_requested" | "approval_decided", a: Approval): ReceiptEntry {
+    return {
+      kind,
+      approval_id: a.id,
+      action: {
+        tool: a.action.tool,
+        args_digest: a.args_digest,
+        action_digest: a.action_digest,
+        ...(a.action.call_id !== undefined ? { call_id: a.action.call_id } : {}),
+        ...(a.action.actor?.id !== undefined ? { actor_id: a.action.actor.id } : {}),
+      },
+      ...(a.tenant !== null ? { tenant: a.tenant } : {}),
+      policy_digest: a.decision.policy_digest,
+      rules: [...a.decision.rules],
+      effect: a.decision.effect,
+      risk: a.decision.risk,
+      status: a.status,
+      ...(a.decided_by ? { decided_by: a.decided_by } : {}),
+      ...(a.granted_digest ? { granted_digest: a.granted_digest } : {}),
+    };
+  }
+
+  /** After every terminal transition: receipt, hooks, channel updates, grants. Hooks never change outcomes. */
+  private async finalize(env: Env, a: Approval): Promise<void> {
+    if (!isTerminal(a.status)) return;
+    await this.receipt(env, this.approvalEntry("approval_decided", a), false);
+    if (a.status === "approved") await this.rememberGrants(env, a);
+    for (const hook of this.decidedHooks) {
+      try {
+        await hook(a);
+      } catch (e) {
+        this.log("warn", "an on_decided hook threw", { error: errorType(e), approval_id: a.id });
+      }
+    }
+    if (env.fake) return;
+    const byChannel = new Map<string, typeof a.deliveries>();
+    for (const d of a.deliveries) byChannel.set(d.channel, [...(byChannel.get(d.channel) ?? []), d]);
+    for (const [name, deliveries] of byChannel) {
+      const ch = this.channelMap.get(name);
+      if (!ch?.update) continue;
+      try {
+        await ch.update(a, deliveries);
+      } catch (e) {
+        this.reportError(new HitlError("hitl.channel_failed", `Could not update the ${name} message`, { cause: e }));
+      }
+    }
+  }
+
+  private async rememberGrants(env: Env, a: Approval): Promise<void> {
+    for (const r of a.reviews) {
+      if (r.answer !== "approve" || !r.remember) continue;
+      try {
+        const grant = grantFrom(a, r.remember, this.ids.next("grt"), env.clock.now());
+        if (grant) await env.store.putGrant(grant);
+        else
+          this.log("warn", `cannot remember for scope ${r.remember.scope}: the action has no key for it`, {
+            approval_id: a.id,
+          });
+      } catch (e) {
+        this.log("warn", "could not store a grant", { error: errorType(e) });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- respond, cancel, read
+
+  /**
+   * Record one answer. Compare-and-set, idempotent by `review.id`. Returns `accepted`, `duplicate`, `conflict`
+   * (someone already decided), `rejected` (not a member, self approval, wrong digest, expired) or `not_found`.
+   */
+  async respond(approvalId: string, review: ReviewInput, options: RespondOptions = {}): Promise<RespondResult> {
+    return this.respondIn(this.env(), approvalId, review, options);
+  }
+
+  private async respondIn(
+    env: Env,
+    approvalId: string,
+    input: ReviewInput,
+    options: RespondOptions,
+  ): Promise<RespondResult> {
+    if (!isPlainObject(input) || !["approve", "deny", "escalate"].includes(input.answer as string)) {
+      throw new HitlError("hitl.review_invalid", "a review needs answer: approve, deny or escalate");
+    }
+    if (typeof input.by !== "string" || input.by.length === 0) {
+      throw new HitlError(
+        "hitl.review_invalid",
+        'a review needs `by`, the identity of who answered (e.g. "slack:U01ABC")',
+      );
+    }
+    const reviewId = input.id ?? this.ids.next("rev");
+    for (let i = 0; i < MAX_CAS_RETRIES; i++) {
+      const a = await this.load(env, approvalId);
+      if (!a) return { status: "not_found" };
+      const review: Review = {
+        ...input,
+        id: reviewId,
+        by: input.by,
+        digest: input.digest ?? a.granted_digest ?? a.action_digest,
+        ...(options.via !== undefined
+          ? { decided_via: options.via }
+          : options.trusted
+            ? { decided_via: "resume_payload" }
+            : {}),
+      } as Review;
+      let edit: Parameters<typeof applyReview>[2]["edit"];
+      if (review.answer === "approve" && review.edited_args !== undefined && a.edits) {
+        try {
+          const f = freezeArgs(review.edited_args);
+          const edited: Action = { ...a.action, args: f.args };
+          const digest = actionDigest(edited, f.digest, a.bound_paths, a.nonce ?? undefined);
+          const d = this.evaluateWith(
+            edited,
+            await this.facts(env, edited, {
+              action: edited,
+              args: f.args,
+              argsDigest: f.digest,
+              digest,
+              nonce: a.nonce,
+              boundPaths: a.bound_paths,
+            }),
+          );
+          edit = { args: f.args, digest, effect: d.effect, requirements: d.requirements, reason: d.reason };
+        } catch (e) {
+          if (e instanceof StoreFailure) throw e;
+          return {
+            status: "rejected",
+            approval: a,
+            code: "hitl.invalid_args",
+            message: `Edited args are not valid JSON: ${(e as Error).message}`,
+          };
+        }
+      }
+      const actorId = a.action.actor?.id;
+      const reviewerIdentity = await this.identity(review.by);
+      const actorIdentity = actorId !== undefined ? await this.identity(actorId) : null;
+      const outcome = applyReview(a, review, {
+        now: env.clock.now(),
+        approvers: this.policyValue.approvers,
+        defaultChannel: this.defaultChannelName(),
+        codeApprovers: new Set(this.approverMap.keys()),
+        reviewerIdentity,
+        actorIdentity,
+        trusted: options.trusted === true,
+        useByMs: this.useByMs(a),
+        ...(edit ? { edit } : {}),
+      });
+      if (outcome.kind === "duplicate") return { status: "duplicate", approval: outcome.approval };
+      if (outcome.kind === "conflict")
+        return { status: "conflict", approval: outcome.approval, code: outcome.code, message: outcome.message };
+      if (outcome.kind === "rejected") {
+        await this.receipt(env, this.responseEntry(a, review, outcome.code), false);
+        return { status: "rejected", approval: outcome.approval, code: outcome.code, message: outcome.message };
+      }
+      const out = await this.io(() => env.store.update(outcome.approval, a.version));
+      if (isConflict(out)) continue;
+      await this.receipt(env, this.responseEntry(out, review), false);
+      if (outcome.decided) await this.finalize(env, out);
+      return { status: "accepted", approval: out, decided: outcome.decided };
+    }
+    const latest = await this.load(env, approvalId);
+    if (!latest) return { status: "not_found" };
+    return {
+      status: "conflict",
+      approval: latest,
+      code: "hitl.contention",
+      message: "Too many concurrent answers; try again",
+    };
+  }
+
+  private responseEntry(a: Approval, r: Review, code?: string): ReceiptEntry {
+    return {
+      kind: "approval_response",
+      approval_id: a.id,
+      review_id: r.id,
+      answer: r.answer,
+      by: r.by,
+      ...(r.decided_via ? { decided_via: r.decided_via } : {}),
+      digest: r.digest,
+      ...(r.edited_args !== undefined ? { edited: true } : {}),
+      ...(code ? { code } : { status: a.status }),
+    };
+  }
+
+  private async identity(principal: string): Promise<string | null> {
+    const r = this.options.identities;
+    if (!r) return principal;
+    try {
+      const v = typeof r === "function" ? await r(principal) : r[principal];
+      return typeof v === "string" && v.length > 0 ? v : principal;
+    } catch (e) {
+      this.log("warn", "the identities resolver threw; comparing raw ids", { error: errorType(e) });
+      return principal;
+    }
+  }
+
+  /** Cancel a pending approval. Terminal approvals are returned unchanged. */
+  async cancel(approvalId: string, reason: string, by = "system"): Promise<Approval> {
+    const env = this.env();
+    for (let i = 0; i < MAX_CAS_RETRIES; i++) {
+      const a = await this.loadOrThrow(env, approvalId);
+      const next = cancelTransition(a, reason, env.clock.now(), by);
+      if (!next) return a;
+      const out = await this.io(() => env.store.update(next, a.version));
+      if (isConflict(out)) continue;
+      await this.finalize(env, out);
+      return out;
+    }
+    throw new HitlError("hitl.contention", "Could not cancel under contention; try again");
+  }
+
+  private async loadOrThrow(env: Env, id: string): Promise<Approval> {
+    let a: Approval | null;
+    try {
+      a = await this.load(env, id);
+    } catch (e) {
+      throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", {
+        cause: e instanceof StoreFailure ? e.cause : e,
+      });
+    }
+    if (!a) throw new HitlError("hitl.not_found", `No approval ${id}`);
+    return a;
+  }
+
+  /** Read one approval (lazy expiry applied). */
+  async get(approvalId: string): Promise<Approval | null> {
+    try {
+      return await this.load(this.env(), approvalId);
+    } catch (e) {
+      throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", {
+        cause: e instanceof StoreFailure ? e.cause : e,
+      });
+    }
+  }
+
+  /** Pending approvals, newest first, across pages. */
+  async *pending(query: Omit<ApprovalQuery, "status" | "cursor"> = {}): AsyncGenerator<Approval> {
+    const env = this.env();
+    let cursor: string | null = null;
+    do {
+      const page = await env.store.list({ ...query, status: "pending", cursor });
+      for (const a of page.items) {
+        const fresh = await this.load(env, a.id);
+        if (fresh?.status === "pending") yield fresh;
+      }
+      cursor = page.next;
+    } while (cursor !== null);
+  }
+
+  /** Expire overdue approvals now (lazy expiry makes this optional). Returns how many changed. */
+  async sweep(limit = 500): Promise<number> {
+    const env = this.env();
+    const due = await env.store.dueForExpiry(isoTimestamp(env.clock.now()), limit);
+    let n = 0;
+    for (const a of due) {
+      const after = await this.load(env, a.id);
+      if (after && after.status !== "pending") n++;
+    }
+    return n;
+  }
+
+  /** The request a channel renders for one approver of an approval (for custom channels and re-delivery). */
+  request(approval: Approval, approver: string): ReturnType<typeof approvalRequest> {
+    return approvalRequest(approval, approver, this.policyValue.approvers.get(approver));
+  }
+
+  // ---------------------------------------------------------------- tools
+
+  /**
+   * ToolMiddleware: `(Tool) => Tool` that authorizes, then executes with the frozen (or edited) args, and settles
+   * limits and receipts. Throws `ActionDenied` or `ApprovalPending` when not granted. Already gated tools are
+   * returned as is (never gated twice).
+   */
+  readonly wrap = <A, R>(tool: Tool<A, R>, defaults: GatedToolOptions = {}): Tool<A, R> => {
+    const mark = gatedBy(tool);
+    if (mark?.gate === this) return tool;
+    const inner = (mark?.tool ?? tool) as Tool<A, R>;
+    const schema = inner.input_schema;
+    const mw = toolMiddleware(async (call, next) => {
+      const per = (call.context.attributes?.hitl ?? {}) as ToolCallOptions;
+      const resource = per.resource ?? (defaults.resource ? safeCall(defaults.resource, call.args) : undefined);
+      const action: Action = {
+        tool: inner.name,
+        args: call.args,
+        ...(call.context.callId !== undefined ? { call_id: call.context.callId } : {}),
+        ...(per.actor !== undefined ? { actor: per.actor } : {}),
+        ...(per.tenant !== undefined ? { tenant: per.tenant } : {}),
+        ...(resource !== undefined ? { resource } : {}),
+        ...(defaults.context || per.context
+          ? { context: { ...(defaults.context ?? {}), ...(per.context ?? {}) } }
+          : {}),
+      };
+      const { actor: _a, tenant: _t, context: _c, resource: _r, ...authOptions } = per;
+      const auth = await this.authorize(action, {
+        ...authOptions,
+        ...(call.context.signal && !authOptions.signal ? { signal: call.context.signal } : {}),
+        ...(schema && Object.keys(schema).length > 0 ? { inputSchema: schema } : {}),
+      });
+      auth.raiseForStatus();
+      let result: unknown;
+      try {
+        result = await next(auth.args, call.context);
+      } catch (e) {
+        await auth.failed(e);
+        throw e;
+      }
+      await auth.succeeded();
+      return result;
+    });
+    const wrapped = wrapTool(inner, mw) as Tool<A, R>;
+    Object.defineProperty(wrapped, GATED, { value: { gate: this, tool: inner }, enumerable: false });
+    return wrapped;
+  };
+
+  /** Define a gated core Tool that is also a plain async function: `await issueRefund({ order_id, amount })`. */
+  tool<const S extends JsonSchemaObject | StandardJsonSchema, R>(
+    options: DefineToolOptions<S, R> & GatedToolOptions,
+  ): GatedTool<ToolArgs<S>, Awaited<R>> {
+    const { resource, context, ...def } = options;
+    const base = defineTool(def as DefineToolOptions<S, R>);
+    const gated = this.wrap(base, { ...(resource ? { resource } : {}), ...(context ? { context } : {}) });
+    const fn = ((args: ToolArgs<S>, ctx?: ToolContext) => gated.execute(args as never, ctx)) as GatedTool<
+      ToolArgs<S>,
+      Awaited<R>
+    >;
+    for (const [k, v] of Object.entries(gated))
+      if (k !== "name" && k !== "length") (fn as unknown as Record<string, unknown>)[k] = v;
+    Object.defineProperty(fn, "name", { value: gated.name, enumerable: true });
+    Object.defineProperty(fn, "tool", { value: gated, enumerable: false });
+    Object.defineProperty(fn, GATED, { value: gatedBy(gated), enumerable: false });
+    return fn;
+  }
+
+  // ---------------------------------------------------------------- webhooks
+
+  /**
+   * One inbound handler for every channel with a receiver: a Fetch `(Request) => Promise<Response>`. Routes by the
+   * channel name in the path (`/hitl/slack`, `/api/hitl/webhook`). Reads the raw body before anything parses it.
+   */
+  webhooks(options: { basePath?: string; maxBodyBytes?: number } = {}): (request: Request) => Promise<Response> {
+    const maxBody = options.maxBodyBytes ?? 1_000_000;
+    return async (request) => {
+      const url = new URL(request.url);
+      let path = url.pathname;
+      if (options.basePath && path.startsWith(options.basePath)) path = path.slice(options.basePath.length);
+      const segments = path.split("/").filter(Boolean);
+      const idx = segments.findIndex((s) => this.channelMap.get(s)?.receiver !== undefined);
+      if (idx < 0) return json(404, { error: "not_found" });
+      const channel = this.channelMap.get(segments[idx] as string) as Channel;
+      const receiver = channel.receiver?.();
+      if (!receiver) return json(404, { error: "not_found" });
+      const declared = Number(request.headers.get("content-length") ?? "0");
+      if (declared > maxBody) return json(413, { error: "too_large" });
+      const body = await request.text();
+      if (body.length > maxBody) return json(413, { error: "too_large" });
+      const inbound: InboundRequest = {
+        method: request.method,
+        path: `/${segments.slice(idx + 1).join("/")}`.replace(/\/$/, ""),
+        headers: request.headers,
+        body,
+        query: url.searchParams,
+      };
+      try {
+        const env = this.env();
+        const verified = await receiver.verify(inbound, env.clock.now());
+        if (!verified.ok) {
+          this.log("warn", `rejected a ${channel.name} callback`, { code: verified.code, reason: verified.reason });
+          return json(verified.status, { error: verified.code });
+        }
+        const parsed: Inbound = await receiver.parse(verified);
+        if ("reply" in parsed) return toResponse(parsed.reply);
+        const result = await this.respondIn(env, parsed.approvalId, parsed.review, { via: "channel" });
+        if (receiver.reply) return toResponse(await receiver.reply(result, verified));
+        return json(result.status === "not_found" ? 404 : 200, {
+          status: result.status,
+          ...("approval" in result ? { approval_status: result.approval.status } : {}),
+          ...("code" in result ? { code: result.code } : {}),
+        });
+      } catch (e) {
+        if (e instanceof HitlError && e.code === "hitl.review_invalid") return json(400, { error: e.code });
+        this.reportError(
+          e instanceof HitlError ? e : new HitlError("hitl.webhook_failed", "A channel callback failed", { cause: e }),
+        );
+        return json(500, { error: "internal" });
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------- helpers
+
+/** The argument type `defineTool` infers from an `input_schema`. */
+type ToolArgs<S extends JsonSchemaObject | StandardJsonSchema> =
+  ReturnType<typeof defineTool<S, unknown>> extends Tool<infer A, unknown> ? A : never;
+
+function safeCall<T>(fn: (args: never) => T, args: unknown): T | undefined {
+  try {
+    return fn(args as never);
+  } catch {
+    return undefined;
+  }
+}
+
+const schemaCache = new WeakMap<object, ReturnType<typeof compileMatcher> | null>();
+
+/** Validate args against a tool's JSON Schema with core's `json_schema` matcher. Returns a problem or null. */
+function validateArgs(schema: Record<string, unknown>, args: unknown): string | null {
+  let m = schemaCache.get(schema);
+  if (m === undefined) {
+    try {
+      m = compileMatcher({ json_schema: schema });
+    } catch {
+      m = null;
+    }
+    schemaCache.set(schema, m);
+  }
+  if (m === null) return null;
+  const r = m.match(args);
+  return r.status === "pass" ? null : r.message;
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+function toResponse(r: InboundResponse): Response {
+  return new Response(r.body ?? null, { status: r.status, ...(r.headers ? { headers: r.headers } : {}) });
+}

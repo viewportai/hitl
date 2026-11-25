@@ -1,0 +1,138 @@
+import { match } from "@viewportai/core";
+import type { Rule } from "./normalize.js";
+import type { Policy } from "./policy.js";
+
+export interface LintFinding {
+  level: "error" | "warning";
+  code: string;
+  /** Issue path in the policy, e.g. `rules.large-refunds.on_timeout`. */
+  path: string;
+  message: string;
+  file?: string;
+  line?: number;
+  column?: number;
+}
+
+export interface LintOptions {
+  /** Channel names that will be configured (enables the reachable-approver check). */
+  channels?: readonly string[];
+  /** Approver names registered in code. */
+  codeApprovers?: readonly string[];
+  /** Tool names and input schemas the agent has (enables coverage and dead-path checks). */
+  tools?: readonly { name: string; input_schema?: Record<string, unknown> }[];
+}
+
+const isGlob = (p: string): boolean => /[*?[]/.test(p);
+const unconditional = (r: Rule): boolean => !r.when && !r.unless && !r.limit && r.tenant === undefined;
+
+/** Does deny rule `d` fully cover allow pattern `p`? Exact for literal patterns, conservative for globs. */
+function covers(d: Rule, p: string): boolean {
+  if (!isGlob(p)) return d.toolMatcher.match(p).passed;
+  return d.tools.some((t) => t === "*" || t === p);
+}
+
+/** Paths a matcher reads under `args`: `{ args: { amount: ... } }` gives `amount`. */
+function argPaths(spec: unknown): string[] {
+  if (typeof spec !== "object" || spec === null || Array.isArray(spec)) return [];
+  const args = (spec as Record<string, unknown>).args;
+  if (typeof args !== "object" || args === null || Array.isArray(args)) return [];
+  return Object.keys(args).filter(
+    (k) => !["equals", "fields", "jsonpath", "any_of", "all_of", "not", "exists", "is"].includes(k),
+  );
+}
+
+/** Lint a loaded policy (DESIGN 3.7). Schema errors never get here: they are `PolicyError` at load. */
+export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFinding[] {
+  const out: LintFinding[] = [];
+  const at = (r: Rule, suffix = "") => ({ path: `rules.${r.id}${suffix}`, ...(r.source ?? {}) });
+  if (policy.default === "allow") {
+    out.push({
+      level: "warning",
+      code: "default_allow",
+      path: "default",
+      message: "default: allow lets every unmentioned tool run; prefer deny",
+    });
+  }
+  const denies = policy.rules.filter((r) => r.effect === "deny" && unconditional(r));
+  for (const r of policy.rules) {
+    const onTimeout =
+      r.onTimeout ?? r.approvers.map((a) => policy.approvers.get(a)?.onTimeout).find((x) => x === "allow");
+    if (r.effect === "ask" && onTimeout === "allow") {
+      out.push({
+        level: "warning",
+        code: "fail_open_timeout",
+        ...at(r, ".on_timeout"),
+        message: "on_timeout: allow runs the action when nobody answers (fail open)",
+      });
+    }
+    if (r.effect === "allow") {
+      const dead = r.tools.filter((p) => denies.some((d) => covers(d, p)));
+      if (dead.length === r.tools.length) {
+        out.push({
+          level: "warning",
+          code: "allow_shadowed",
+          ...at(r),
+          message: `an unconditional deny covers every tool this rule allows (${dead.join(", ")})`,
+        });
+      }
+    }
+    if (r.effect === "ask" && options.channels) {
+      for (const name of r.approvers) {
+        const spec = policy.approvers.get(name);
+        const coded = options.codeApprovers?.includes(name) ?? false;
+        const reachable =
+          coded || (spec ? options.channels.includes(spec.channel) : name === "default" && options.channels.length > 0);
+        if (!reachable) {
+          out.push({
+            level: "error",
+            code: "approver_unreachable",
+            ...at(r, ".approver"),
+            message: `approver "${name}" has no configured channel; asks will be denied (hitl.no_approver)`,
+          });
+        }
+      }
+    }
+  }
+  for (const a of policy.approvers.values()) {
+    if (a.onTimeout === "allow") {
+      out.push({
+        level: "warning",
+        code: "fail_open_timeout",
+        path: `approvers.${a.name}.on_timeout`,
+        ...(a.source ?? {}),
+        message: "on_timeout: allow runs the action when nobody answers (fail open)",
+      });
+    }
+  }
+  if (options.tools) {
+    for (const t of options.tools) {
+      if (!policy.rules.some((r) => r.toolMatcher.match(t.name).passed)) {
+        out.push({
+          level: "warning",
+          code: "tool_uncovered",
+          path: "rules",
+          message: `no rule mentions tool "${t.name}"; it is ${policy.default === "deny" ? "denied" : policy.default}`,
+        });
+      }
+    }
+    for (const r of policy.rules) {
+      if (r.effect === "allow" || !r.when) continue;
+      for (const p of argPaths(r.when.spec)) {
+        const named = options.tools.filter((t) => r.toolMatcher.match(t.name).passed);
+        const known = named.filter((t) => t.input_schema && typeof t.input_schema.properties === "object");
+        if (
+          known.length > 0 &&
+          known.every((t) => !match({ fields: { [p]: { exists: true } } }, t.input_schema?.properties).passed)
+        ) {
+          out.push({
+            level: "warning",
+            code: "dead_path",
+            ...at(r, ".when"),
+            message: `args.${p} is in no input schema of the tools this rule names; the rule never applies`,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}

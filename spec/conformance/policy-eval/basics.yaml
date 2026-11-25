@@ -1,0 +1,28 @@
+name: basics
+policy:
+  rules:
+    refunds: { allow: issue_refund }
+    large-refunds:
+      ask: issue_refund
+      when: { args: { amount: { gt: 50 } } }
+      reason: Refunds over $50 need a human
+cases:
+  - name: small refund allowed
+    action: { tool: issue_refund, args: { order_id: A-1, amount: 20 } }
+    expect: { effect: allow, rules: [refunds], requirements: [] }
+  - name: boundary is allowed
+    action: { tool: issue_refund, args: { amount: 50 } }
+    expect: { effect: allow, rules: [refunds] }
+  - name: large refund asks
+    action: { tool: issue_refund, args: { amount: 900 } }
+    expect:
+      effect: ask
+      rules: [large-refunds]
+      reason: Refunds over $50 need a human
+      requirements: [{ rule: large-refunds, approver: default, quorum: 1, satisfied: false }]
+  - name: unknown tool falls to default deny
+    action: { tool: delete_customer, args: { id: 1 } }
+    expect: { effect: deny, rules: [], reason: "No rule matched; the default is deny" }
+  - name: float amounts compare numerically
+    action: { tool: issue_refund, args: { amount: 50.01 } }
+    expect: { effect: ask }

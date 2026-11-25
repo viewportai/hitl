@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://getviewport.com/schemas/hitl/action/v1.json",
+  "title": "Viewport HITL action v1",
+  "description": "A proposed side effect under review.",
+  "type": "object",
+  "required": ["tool"],
+  "properties": {
+    "tool": { "type": "string", "minLength": 1 },
+    "args": {},
+    "call_id": { "type": "string" },
+    "actor": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "roles": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "resource": { "type": "string" },
+    "tenant": { "type": "string" },
+    "context": { "type": "object" },
+    "risk": { "type": "integer", "minimum": 0, "maximum": 100 }
+  }
+}

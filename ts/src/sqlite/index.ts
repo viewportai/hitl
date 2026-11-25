@@ -1,0 +1,426 @@
+/**
+ * `@viewportai/hitl/sqlite`: durable approvals, limits, grants and receipts in one SQLite file. WAL mode,
+ * `BEGIN IMMEDIATE` for every compare-and-set, `UNIQUE(idempotency_key)`. Uses `node:sqlite` when available
+ * (Node >= 22.13 unflagged), else the optional peer `better-sqlite3`. Safe across processes sharing the file.
+ */
+
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { newId } from "@viewportai/core";
+import { HitlError } from "../errors.js";
+import type { Receipt } from "../receipts/chain.js";
+import type {
+  ApprovalQuery,
+  Conflict,
+  GrantQuery,
+  HitlStore,
+  Page,
+  ReceiptStore,
+  ReserveInput,
+  ReserveResult,
+} from "../store/types.js";
+import type { Approval, Grant } from "../types.js";
+
+/** The statement surface shared by `node:sqlite` and `better-sqlite3`. */
+interface Statement {
+  run(...params: unknown[]): { changes: number | bigint };
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+}
+export interface SqliteDatabase {
+  exec(sql: string): unknown;
+  prepare(sql: string): Statement;
+  close(): unknown;
+}
+
+export interface SqliteOptions {
+  /** Use this connection instead of opening `path` (any `node:sqlite` / `better-sqlite3` compatible database). */
+  database?: SqliteDatabase;
+  /** Force a driver. Default: `node:sqlite` when it loads, else `better-sqlite3`. */
+  driver?: "node:sqlite" | "better-sqlite3";
+  /** Milliseconds to wait for another process's write lock. Default 5000. */
+  busyTimeoutMs?: number;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS hitl_approvals (
+  id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  tenant TEXT,
+  tool TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  doc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hitl_approvals_status ON hitl_approvals (status, expires_at);
+CREATE INDEX IF NOT EXISTS hitl_approvals_requested ON hitl_approvals (requested_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS hitl_limits (
+  id TEXT PRIMARY KEY,
+  key TEXT NOT NULL,
+  amount REAL NOT NULL,
+  at REAL NOT NULL,
+  state TEXT NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hitl_limits_key ON hitl_limits (key, at);
+CREATE TABLE IF NOT EXISTS hitl_grants (
+  id TEXT PRIMARY KEY,
+  tenant TEXT,
+  scope_key TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT,
+  doc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hitl_grants_lookup ON hitl_grants (tool, scope_key);
+CREATE TABLE IF NOT EXISTS hitl_receipts (
+  seq INTEGER PRIMARY KEY,
+  entry_digest TEXT NOT NULL,
+  doc TEXT NOT NULL
+);
+`;
+
+type Listener = (a: Approval) => void;
+/** In-process wake-ups for stores sharing one file; other processes are seen by polling. */
+const listeners = new Map<string, Map<string, Set<Listener>>>();
+
+async function openDatabase(path: string, driver: SqliteOptions["driver"]): Promise<SqliteDatabase> {
+  if (driver !== "better-sqlite3") {
+    try {
+      const mod = (await import("node:sqlite")) as unknown as { DatabaseSync: new (p: string) => SqliteDatabase };
+      return new mod.DatabaseSync(path);
+    } catch (e) {
+      if (driver === "node:sqlite")
+        throw new HitlError("hitl.store_unavailable", "node:sqlite is not available (Node >= 22.13)", { cause: e });
+    }
+  }
+  try {
+    const mod = (await import("better-sqlite3")) as unknown as { default: new (p: string) => SqliteDatabase };
+    return new mod.default(path);
+  } catch (e) {
+    throw new HitlError(
+      "hitl.store_unavailable",
+      "SQLite needs Node >= 22.13 (node:sqlite) or the better-sqlite3 package: npm install better-sqlite3",
+      { cause: e },
+    );
+  }
+}
+
+const parse = <T>(row: unknown): T => JSON.parse((row as { doc: string }).doc) as T;
+
+/** SQLite store. Construct with `sqlite(path)`; the connection opens lazily on first use. */
+export class SqliteStore implements HitlStore {
+  readonly name = "sqlite";
+  readonly receipts: ReceiptStore;
+  private db: SqliteDatabase | undefined;
+  private opening: Promise<SqliteDatabase> | undefined;
+  private readonly stmts = new Map<string, Statement>();
+
+  constructor(
+    readonly path: string,
+    private readonly options: SqliteOptions = {},
+  ) {
+    this.receipts = {
+      append: (r, head) => this.appendReceipt(r, head),
+      head: () => this.receiptHead(),
+      read: (from) => this.readReceipts(from),
+    };
+  }
+
+  private async conn(): Promise<SqliteDatabase> {
+    if (this.db) return this.db;
+    this.opening ??= (async () => {
+      let db = this.options.database;
+      if (!db) {
+        if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
+        db = await openDatabase(this.path, this.options.driver);
+      }
+      db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(this.options.busyTimeoutMs ?? 5000))}`);
+      if (this.path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
+      db.exec("PRAGMA synchronous = NORMAL");
+      db.exec(SCHEMA);
+      this.db = db;
+      return db;
+    })();
+    return this.opening;
+  }
+
+  private st(db: SqliteDatabase, sql: string): Statement {
+    let s = this.stmts.get(sql);
+    if (!s) {
+      s = db.prepare(sql);
+      this.stmts.set(sql, s);
+    }
+    return s;
+  }
+
+  /** Run `fn` inside `BEGIN IMMEDIATE`: the write lock is taken up front, so read-check-write is atomic. */
+  private async tx<T>(fn: (db: SqliteDatabase) => T): Promise<T> {
+    const db = await this.conn();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn(db);
+      db.exec("COMMIT");
+      return out;
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  private notify(a: Approval): void {
+    for (const fn of listeners.get(this.path)?.get(a.id) ?? []) fn(structuredClone(a));
+  }
+
+  async createOrGet(approval: Approval): Promise<{ approval: Approval; created: boolean }> {
+    return this.tx((db) => {
+      const r = this.st(
+        db,
+        "INSERT INTO hitl_approvals (id, idempotency_key, status, tenant, tool, requested_at, expires_at, version, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (idempotency_key) DO NOTHING",
+      ).run(
+        approval.id,
+        approval.idempotency_key,
+        approval.status,
+        approval.tenant,
+        approval.action.tool,
+        approval.requested_at,
+        approval.expires_at,
+        approval.version,
+        JSON.stringify(approval),
+      );
+      if (Number(r.changes) === 1) return { approval: structuredClone(approval), created: true };
+      const row = this.st(db, "SELECT doc FROM hitl_approvals WHERE idempotency_key = ?").get(approval.idempotency_key);
+      return { approval: parse<Approval>(row), created: false };
+    });
+  }
+
+  async get(id: string): Promise<Approval | null> {
+    const row = this.st(await this.conn(), "SELECT doc FROM hitl_approvals WHERE id = ?").get(id);
+    return row ? parse<Approval>(row) : null;
+  }
+
+  async findByKey(key: string): Promise<Approval | null> {
+    const row = this.st(await this.conn(), "SELECT doc FROM hitl_approvals WHERE idempotency_key = ?").get(key);
+    return row ? parse<Approval>(row) : null;
+  }
+
+  async update(next: Approval, expectedVersion: number): Promise<Approval | Conflict> {
+    const out = await this.tx((db): Approval | Conflict => {
+      if (next.version <= expectedVersion) {
+        const cur = this.st(db, "SELECT doc FROM hitl_approvals WHERE id = ?").get(next.id);
+        return { conflict: true, current: cur ? parse<Approval>(cur) : null };
+      }
+      const r = this.st(
+        db,
+        "UPDATE hitl_approvals SET status = ?, tenant = ?, expires_at = ?, version = ?, doc = ? WHERE id = ? AND version = ?",
+      ).run(next.status, next.tenant, next.expires_at, next.version, JSON.stringify(next), next.id, expectedVersion);
+      if (Number(r.changes) === 1) return structuredClone(next);
+      const cur = this.st(db, "SELECT doc FROM hitl_approvals WHERE id = ?").get(next.id);
+      return { conflict: true, current: cur ? parse<Approval>(cur) : null };
+    });
+    if (!("conflict" in out)) this.notify(out);
+    return out;
+  }
+
+  async list(query: ApprovalQuery = {}): Promise<Page<Approval>> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (query.status) {
+      where.push("status = ?");
+      params.push(query.status);
+    }
+    if (query.tenant !== undefined) {
+      where.push("tenant IS ?");
+      params.push(query.tenant);
+    }
+    if (query.tool) {
+      where.push("tool = ?");
+      params.push(query.tool);
+    }
+    if (query.cursor) {
+      const [at, id] = decodeCursor(query.cursor);
+      where.push("(requested_at < ? OR (requested_at = ? AND id < ?))");
+      params.push(at, at, id);
+    }
+    const limit = Math.max(1, Math.min(query.limit ?? 50, 1000));
+    const sql = `SELECT doc FROM hitl_approvals ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY requested_at DESC, id DESC LIMIT ?`;
+    const rows = (await this.conn()).prepare(sql).all(...params, limit + 1);
+    const items = rows.slice(0, limit).map((r) => parse<Approval>(r));
+    const last = items[items.length - 1];
+    return { items, next: rows.length > limit && last ? encodeCursor(last.requested_at, last.id) : null };
+  }
+
+  async dueForExpiry(nowIso: string, limit: number): Promise<Approval[]> {
+    return this.st(
+      await this.conn(),
+      "SELECT doc FROM hitl_approvals WHERE status = 'pending' AND expires_at <= ? ORDER BY expires_at LIMIT ?",
+    )
+      .all(nowIso, limit)
+      .map((r) => parse<Approval>(r));
+  }
+
+  async *watch(id: string, signal: AbortSignal): AsyncIterable<Approval> {
+    const queue: Approval[] = [];
+    let wake: (() => void) | undefined;
+    const fn: Listener = (a) => {
+      queue.push(a);
+      wake?.();
+    };
+    const byId = listeners.get(this.path) ?? new Map<string, Set<Listener>>();
+    listeners.set(this.path, byId);
+    const set = byId.get(id) ?? new Set();
+    byId.set(id, set);
+    set.add(fn);
+    const onAbort = () => wake?.();
+    signal.addEventListener("abort", onAbort);
+    try {
+      while (!signal.aborted) {
+        if (queue.length === 0) await new Promise<void>((r) => (wake = r));
+        wake = undefined;
+        while (queue.length > 0) yield queue.shift() as Approval;
+      }
+    } finally {
+      set.delete(fn);
+      if (set.size === 0) byId.delete(id);
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  // ---------------------------------------------------------------- limits
+
+  private usageIn(db: SqliteDatabase, key: string, windowMs: number, now: number): number {
+    const row = this.st(
+      db,
+      "SELECT COALESCE(SUM(amount), 0) AS total FROM hitl_limits WHERE key = ? AND at > ? AND (state = 'committed' OR expires_at > ?)",
+    ).get(key, now - windowMs, now) as { total: number };
+    return Number(row.total);
+  }
+
+  async reserve(input: ReserveInput): Promise<ReserveResult> {
+    return this.tx((db) => {
+      this.st(db, "DELETE FROM hitl_limits WHERE key = ? AND state = 'reserved' AND expires_at <= ?").run(
+        input.key,
+        input.now,
+      );
+      const usage = this.usageIn(db, input.key, input.windowMs, input.now);
+      if (usage + input.amount > input.max) return { ok: false as const, usage };
+      const id = newId("rsv");
+      this.st(
+        db,
+        "INSERT INTO hitl_limits (id, key, amount, at, state, expires_at) VALUES (?, ?, ?, ?, 'reserved', ?)",
+      ).run(id, input.key, input.amount, input.now, input.now + input.ttlMs);
+      return { ok: true as const, id };
+    });
+  }
+
+  async commit(id: string): Promise<void> {
+    this.st(await this.conn(), "UPDATE hitl_limits SET state = 'committed' WHERE id = ?").run(id);
+  }
+
+  async release(id: string): Promise<void> {
+    this.st(await this.conn(), "DELETE FROM hitl_limits WHERE id = ? AND state = 'reserved'").run(id);
+  }
+
+  async usage(key: string, windowMs: number, now: number): Promise<number> {
+    return this.usageIn(await this.conn(), key, windowMs, now);
+  }
+
+  // ---------------------------------------------------------------- grants
+
+  async putGrant(grant: Grant): Promise<void> {
+    this.st(
+      await this.conn(),
+      "INSERT OR REPLACE INTO hitl_grants (id, tenant, scope_key, tool, expires_at, revoked_at, doc) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      grant.id,
+      grant.tenant,
+      `${grant.scope}:${grant.scope_key}`,
+      grant.tool,
+      grant.expires_at,
+      grant.revoked_at,
+      JSON.stringify(grant),
+    );
+  }
+
+  async findGrants(q: GrantQuery): Promise<Grant[]> {
+    if (q.scopeKeys.length === 0) return [];
+    const marks = q.scopeKeys.map(() => "?").join(", ");
+    return (await this.conn())
+      .prepare(
+        `SELECT doc FROM hitl_grants WHERE tool = ? AND tenant IS ? AND scope_key IN (${marks}) AND revoked_at IS NULL AND expires_at > ? ORDER BY id`,
+      )
+      .all(q.tool, q.tenant, ...q.scopeKeys, q.nowIso)
+      .map((r) => parse<Grant>(r));
+  }
+
+  async revokeGrant(id: string, nowIso: string): Promise<boolean> {
+    return this.tx((db) => {
+      const row = this.st(db, "SELECT doc FROM hitl_grants WHERE id = ? AND revoked_at IS NULL").get(id);
+      if (!row) return false;
+      const g = { ...parse<Grant>(row), revoked_at: nowIso };
+      this.st(db, "UPDATE hitl_grants SET revoked_at = ?, doc = ? WHERE id = ?").run(nowIso, JSON.stringify(g), id);
+      return true;
+    });
+  }
+
+  // ---------------------------------------------------------------- receipts
+
+  private async appendReceipt(receipt: Receipt, expectedHead: string | null): Promise<Receipt | Conflict> {
+    return this.tx((db) => {
+      const head = this.st(db, "SELECT entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1").get() as
+        | { entry_digest: string }
+        | undefined;
+      if ((head?.entry_digest ?? null) !== expectedHead) return { conflict: true as const, current: null };
+      this.st(db, "INSERT INTO hitl_receipts (seq, entry_digest, doc) VALUES (?, ?, ?)").run(
+        receipt.seq,
+        receipt.entry_digest,
+        JSON.stringify(receipt),
+      );
+      return receipt;
+    });
+  }
+
+  private async receiptHead(): Promise<{ seq: number; digest: string } | null> {
+    const row = this.st(
+      await this.conn(),
+      "SELECT seq, entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1",
+    ).get() as { seq: number; entry_digest: string } | undefined;
+    return row ? { seq: Number(row.seq), digest: row.entry_digest } : null;
+  }
+
+  private async *readReceipts(fromSeq = 1): AsyncIterable<Receipt> {
+    const db = await this.conn();
+    let next = fromSeq;
+    for (;;) {
+      const rows = this.st(db, "SELECT doc FROM hitl_receipts WHERE seq >= ? ORDER BY seq LIMIT 500").all(next);
+      for (const r of rows) yield parse<Receipt>(r);
+      if (rows.length < 500) return;
+      next = (parse<Receipt>(rows[rows.length - 1]).seq as number) + 1;
+    }
+  }
+
+  async close(): Promise<void> {
+    const db = this.db ?? (this.opening ? await this.opening.catch(() => undefined) : undefined);
+    this.stmts.clear();
+    this.db = undefined;
+    this.opening = undefined;
+    if (db && !this.options.database) db.close();
+  }
+}
+
+const encodeCursor = (at: string, id: string): string => btoa(JSON.stringify([at, id]));
+function decodeCursor(c: string): [string, string] {
+  try {
+    const v = JSON.parse(atob(c)) as unknown;
+    if (Array.isArray(v) && typeof v[0] === "string" && typeof v[1] === "string") return [v[0], v[1]];
+  } catch {
+    // fall through
+  }
+  throw new HitlError("hitl.cursor_invalid", "invalid list cursor");
+}
+
+/** `sqlite(".viewport/hitl.sqlite")`: approvals, limits, grants and receipts in one file. */
+export const sqlite = (path = ".viewport/hitl.sqlite", options: SqliteOptions = {}): SqliteStore =>
+  new SqliteStore(path, options);

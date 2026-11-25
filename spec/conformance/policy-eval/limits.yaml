@@ -1,0 +1,42 @@
+name: limits and grants
+policy:
+  rules:
+    refunds: { allow: issue_refund }
+    daily-refund-budget:
+      ask: issue_refund
+      limit: { sum: $.args.amount, max: 500, per: 24h, by: $.actor.id }
+      reason: Over the daily refund budget
+    emails: { allow: send_email }
+    email-rate:
+      ask: send_email
+      limit: { max: 3, per: 1h }
+cases:
+  - name: within budget
+    action: { tool: issue_refund, args: { amount: 100 }, actor: { id: "user:1" } }
+    facts: { usage: { daily-refund-budget: 300 } }
+    expect: { effect: allow, rules: [refunds], trace: { daily-refund-budget: no_match } }
+  - name: exactly at budget is within
+    action: { tool: issue_refund, args: { amount: 200 }, actor: { id: "user:1" } }
+    facts: { usage: { daily-refund-budget: 300 } }
+    expect: { effect: allow }
+  - name: over budget asks and is marked limited
+    action: { tool: issue_refund, args: { amount: 250 }, actor: { id: "user:1" } }
+    facts: { usage: { daily-refund-budget: 300 } }
+    expect: { effect: ask, rules: [daily-refund-budget], limited: [daily-refund-budget] }
+  - name: usage unknown fails closed
+    action: { tool: issue_refund, args: { amount: 1 }, actor: { id: "user:1" } }
+    expect: { effect: ask, trace: { daily-refund-budget: unknown } }
+  - name: non-numeric sum fails closed
+    action: { tool: issue_refund, args: { amount: "1" }, actor: { id: "user:1" } }
+    facts: { usage: { daily-refund-budget: 0 } }
+    expect: { effect: ask, trace: { daily-refund-budget: unknown } }
+  - name: count limit
+    action: { tool: send_email, args: { to: a@b.c } }
+    facts: { usage: { email-rate: 3 } }
+    expect: { effect: ask, rules: [email-rate] }
+  - name: grants never bypass limits
+    action: { tool: send_email, args: { to: a@b.c } }
+    facts:
+      usage: { email-rate: 3 }
+      grants: [{ id: grt_1, tenant: null, scope: session, scope_key: s1, tool: send_email, match: tool, action_digest: null, approval_id: apr_1, created_at: "2026-11-25T00:00:00.000Z", expires_at: "2026-11-26T00:00:00.000Z", revoked_at: null }]
+    expect: { effect: ask }

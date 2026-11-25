@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://getviewport.com/schemas/hitl/approval/v1.json",
+  "title": "Viewport HITL approval v1",
+  "description": "Durable record of a human decision, bound to an action digest. Machine record: unknown fields are preserved.",
+  "type": "object",
+  "required": ["id", "idempotency_key", "status", "version", "action", "args_digest", "action_digest", "decision", "requirements", "reviews", "requested_at", "expires_at"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "id": { "type": "string", "pattern": "^apr_" },
+    "idempotency_key": { "type": "string" },
+    "status": { "enum": ["pending", "approved", "denied", "expired", "cancelled"] },
+    "version": { "type": "integer", "minimum": 1 },
+    "tenant": { "type": ["string", "null"] },
+    "action": { "$ref": "https://getviewport.com/schemas/hitl/action/v1.json" },
+    "args_digest": { "$ref": "#/$defs/digest" },
+    "action_digest": { "$ref": "#/$defs/digest" },
+    "decision": { "type": "object" },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rule", "approver", "quorum"],
+        "properties": {
+          "rule": { "type": "string" },
+          "approver": { "type": "string" },
+          "quorum": { "type": "integer", "minimum": 1 },
+          "satisfied": { "type": "boolean" }
+        }
+      }
+    },
+    "reviews": { "type": "array", "items": { "$ref": "https://getviewport.com/schemas/hitl/review/v1.json" } },
+    "granted_args": {},
+    "granted_digest": { "anyOf": [{ "$ref": "#/$defs/digest" }, { "type": "null" }] },
+    "requested_at": { "type": "string" },
+    "expires_at": { "type": "string" },
+    "on_timeout": { "enum": ["deny", "allow"] },
+    "decided_at": { "type": ["string", "null"] },
+    "decided_by": { "type": ["string", "null"] },
+    "use_by": { "type": ["string", "null"] },
+    "consumed_at": { "type": ["string", "null"] },
+    "message": { "type": ["string", "null"] },
+    "deliveries": { "type": "array", "items": { "type": "object" } },
+    "resume": { "type": ["object", "null"] },
+    "trace": { "type": ["object", "null"] }
+  },
+  "$defs": { "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } }
+}

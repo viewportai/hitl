@@ -1,0 +1,228 @@
+import { isoTimestamp } from "@viewportai/core";
+import type { ApproverSpec } from "../policy/normalize.js";
+import type { Approval, Effect, Requirement, Review } from "../types.js";
+
+/** Everything the pure transition functions need, resolved by the gate beforehand. */
+export interface ReviewContext {
+  now: number;
+  approvers: ReadonlyMap<string, ApproverSpec>;
+  /** The channel behind the implicit `default` approver, when one is configured. */
+  defaultChannel?: string | undefined;
+  /** Names of approvers registered in code; their reviews come `by: "auto:<name>"`. */
+  codeApprovers?: ReadonlySet<string>;
+  /** Resolved identities for the self-approval check (`null` when unknown). */
+  reviewerIdentity?: string | null;
+  actorIdentity?: string | null;
+  /** Reviews arriving through a trusted resume payload count for every requirement. */
+  trusted?: boolean;
+  /** How long an approved approval stays redeemable. */
+  useByMs: number;
+  /** For an approve with `edited_args`: the gate's re-evaluation of the edited action. */
+  edit?: { args: unknown; digest: string; effect: Effect; requirements: readonly Requirement[]; reason: string };
+}
+
+export type ReviewOutcome =
+  | { kind: "accepted"; approval: Approval; decided: boolean }
+  | { kind: "duplicate"; approval: Approval }
+  | { kind: "conflict"; approval: Approval; code: string; message: string }
+  | { kind: "rejected"; approval: Approval; code: string; message: string };
+
+/** Does a reviewer identity count for an approver? Members when listed, else the approver's channel namespace. */
+export function eligible(
+  by: string,
+  approverName: string,
+  ctx: Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers">,
+): boolean {
+  if (ctx.codeApprovers?.has(approverName)) return by === `auto:${approverName}`;
+  const spec = ctx.approvers.get(approverName);
+  const namespace = by.includes(":") ? by.slice(0, by.indexOf(":")) : "";
+  if (spec) {
+    if (spec.members && spec.members.length > 0) return spec.members.includes(by);
+    return namespace === spec.channel;
+  }
+  if (approverName === "default" && ctx.defaultChannel !== undefined) return namespace === ctx.defaultChannel;
+  return false;
+}
+
+const reqKey = (r: Requirement): string => `${r.rule}\u0000${r.approver}`;
+
+/** Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target digest. */
+export function satisfy(
+  approval: Approval,
+  ctx: Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers">,
+  trustedIds: ReadonlySet<string> = new Set(),
+): Requirement[] {
+  const target = approval.granted_digest ?? approval.action_digest;
+  // A review counts for the action it saw, or for the edited action it produced.
+  const approvals = approval.reviews.filter(
+    (r) => r.answer === "approve" && (r.digest === target || r.edit_digest === target),
+  );
+  return approval.requirements.map((req) => {
+    const who = new Set(
+      approvals
+        .filter((r) => trustedIds.has(r.id) || r.decided_via === "resume_payload" || eligible(r.by, req.approver, ctx))
+        .map((r) => r.by),
+    );
+    return { ...req, satisfied: who.size >= req.quorum };
+  });
+}
+
+function selfApprovalAllowed(names: readonly string[], approvers: ReadonlyMap<string, ApproverSpec>): boolean {
+  return names.length > 0 && names.every((n) => approvers.get(n)?.selfApproval === true);
+}
+
+/** Apply one review to a pending approval. Pure: returns the next approval (version + 1) or why not. */
+export function applyReview(approval: Approval, review: Review, ctx: ReviewContext): ReviewOutcome {
+  // Idempotency first: a replayed answer is a duplicate even after the approval was decided.
+  if (approval.reviews.some((r) => r.id === review.id)) return { kind: "duplicate", approval };
+  if (approval.status !== "pending") {
+    return {
+      kind: "conflict",
+      approval,
+      code: "hitl.already_decided",
+      message: `Approval is already ${approval.status}${approval.decided_by ? ` by ${approval.decided_by}` : ""}`,
+    };
+  }
+  if (ctx.now >= Date.parse(approval.expires_at)) {
+    return { kind: "rejected", approval, code: "hitl.expired", message: "Approval has expired" };
+  }
+  const target = approval.granted_digest ?? approval.action_digest;
+  if (review.digest !== target) {
+    return {
+      kind: "rejected",
+      approval,
+      code: "hitl.digest_mismatch",
+      message: "The review is for a different version of this action",
+    };
+  }
+  const names = [...new Set(approval.requirements.map((r) => r.approver))];
+  const eligibleNames = ctx.trusted ? names : names.filter((n) => eligible(review.by, n, ctx));
+  if (eligibleNames.length === 0) {
+    return {
+      kind: "rejected",
+      approval,
+      code: "hitl.not_a_member",
+      message: `${review.by} may not answer this approval`,
+    };
+  }
+  if (
+    !ctx.trusted &&
+    ctx.reviewerIdentity &&
+    ctx.actorIdentity &&
+    ctx.reviewerIdentity === ctx.actorIdentity &&
+    !selfApprovalAllowed(eligibleNames, ctx.approvers)
+  ) {
+    return {
+      kind: "rejected",
+      approval,
+      code: "hitl.self_approval",
+      message: "The requester cannot approve their own action",
+    };
+  }
+  const at = isoTimestamp(ctx.now);
+  const recorded: Review = {
+    ...review,
+    at: review.at ?? at,
+    ...(review.edited_args !== undefined && ctx.edit ? { edit_digest: ctx.edit.digest } : {}),
+  };
+  const base: Approval = { ...approval, reviews: [...approval.reviews, recorded], version: approval.version + 1 };
+
+  if (review.answer === "escalate") return { kind: "accepted", approval: base, decided: false };
+  if (review.answer === "deny") {
+    return {
+      kind: "accepted",
+      decided: true,
+      approval: {
+        ...base,
+        status: "denied",
+        decided_at: at,
+        decided_by: review.by,
+        message: review.message ?? review.reason ?? null,
+      },
+    };
+  }
+  let next = base;
+  if (review.edited_args !== undefined) {
+    if (!approval.edits) {
+      return {
+        kind: "rejected",
+        approval,
+        code: "hitl.edits_not_allowed",
+        message: "This approval does not allow edits",
+      };
+    }
+    const edit = ctx.edit;
+    if (!edit) throw new Error("applyReview: edited_args needs ctx.edit (the gate re-evaluates the edited action)");
+    if (edit.effect === "deny") {
+      return {
+        kind: "accepted",
+        decided: true,
+        approval: {
+          ...base,
+          status: "denied",
+          decided_at: at,
+          decided_by: review.by,
+          message: `The edited action is denied by policy: ${edit.reason}`,
+        },
+      };
+    }
+    const have = new Set(approval.requirements.map(reqKey));
+    const added = edit.requirements.filter((r) => !have.has(reqKey(r))).map((r) => ({ ...r, satisfied: false }));
+    next = {
+      ...base,
+      granted_args: edit.args,
+      granted_digest: edit.digest,
+      requirements: [...approval.requirements, ...added],
+    };
+  }
+  const trustedIds = new Set(ctx.trusted ? [review.id] : []);
+  const requirements = satisfy(next, ctx, trustedIds);
+  next = { ...next, requirements };
+  if (requirements.every((r) => r.satisfied)) {
+    next = {
+      ...next,
+      status: "approved",
+      decided_at: at,
+      decided_by: review.by,
+      use_by: isoTimestamp(ctx.now + ctx.useByMs),
+    };
+    return { kind: "accepted", approval: next, decided: true };
+  }
+  return { kind: "accepted", approval: next, decided: false };
+}
+
+/** Lazy expiry: a pending approval past its deadline becomes expired (or approved, for veto-style on_timeout: allow). */
+export function expireIfDue(approval: Approval, now: number, useByMs: number): Approval | null {
+  if (approval.status !== "pending" || now < Date.parse(approval.expires_at)) return null;
+  const at = isoTimestamp(now);
+  if (approval.on_timeout === "allow") {
+    return {
+      ...approval,
+      status: "approved",
+      version: approval.version + 1,
+      decided_at: at,
+      decided_by: "timeout",
+      use_by: isoTimestamp(now + useByMs),
+    };
+  }
+  return {
+    ...approval,
+    status: "expired",
+    version: approval.version + 1,
+    decided_at: at,
+    decided_by: "timeout",
+    message: approval.message ?? "The approval request expired",
+  };
+}
+
+export function cancel(approval: Approval, reason: string, now: number, by = "system"): Approval | null {
+  if (approval.status !== "pending") return null;
+  return {
+    ...approval,
+    status: "cancelled",
+    version: approval.version + 1,
+    decided_at: isoTimestamp(now),
+    decided_by: by,
+    message: reason,
+  };
+}
