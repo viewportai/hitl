@@ -142,6 +142,19 @@ def lint_policy(
                     s.column if s else None,
                 )
             )
+    for inv in policy.invariants:
+        for w in inv.warnings:
+            out.append(
+                LintFinding(
+                    "warning",
+                    w.code,
+                    w.path,
+                    w.message,
+                    w.file,
+                    w.line,
+                    (w.column or 1) if w.line is not None else None,
+                )
+            )
     if tools is not None:
         for t in tools:
             if not any(r.tool_matcher.match(t.name).passed for r in policy.rules):

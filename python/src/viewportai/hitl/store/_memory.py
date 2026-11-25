@@ -15,7 +15,7 @@ from viewportai.core import new_id
 
 from .._types import Approval, ApprovalStatus, Grant
 from ..receipts import ChainHead, Receipt
-from ._types import ANY_TENANT, Conflict, Created, GrantQuery, Page, ReserveResult, TenantFilter
+from ._types import ANY_TENANT, Conflict, Created, GrantQuery, HistoryEntry, Page, ReserveResult, TenantFilter
 
 if TYPE_CHECKING:
     import builtins
@@ -78,6 +78,7 @@ class MemoryStore:
         self._grants: dict[str, str] = {}
         self._listeners: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[Approval]]]] = {}
         self._receipts = MemoryReceipts()
+        self._history: dict[str, list[str]] = {}
 
     @property
     def name(self) -> str:
@@ -206,6 +207,26 @@ class MemoryStore:
     async def usage(self, key: str, window_ms: float, now: float) -> float:
         with self._lock:
             return self._live(key, window_ms, now)
+
+    # ---------------------------------------------------------------- history
+
+    async def append_history(
+        self, entry: HistoryEntry, *, now: float, retention_ms: float | None, max_entries: int
+    ) -> None:
+        with self._lock:
+            items = [HistoryEntry.from_json(json.loads(x)) for x in self._history.get(entry.scope, [])]
+            if all(e.id != entry.id for e in items):
+                items.append(entry)
+            items.sort(key=lambda e: e.at)  # stable: insertion order breaks ties
+            if retention_ms is not None:
+                items = [e for e in items if e.at > now - retention_ms]
+            items = items[max(0, len(items) - max_entries) :]
+            self._history[entry.scope] = [json.dumps(e.to_json(), separators=(",", ":")) for e in items]
+
+    async def read_history(self, scope: str) -> builtins.list[HistoryEntry]:
+        with self._lock:
+            raw = list(self._history.get(scope, []))
+        return [HistoryEntry.from_json(json.loads(x)) for x in raw]
 
     # ---------------------------------------------------------------- grants
 

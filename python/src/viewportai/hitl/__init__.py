@@ -22,7 +22,7 @@ from ._authorization import Authorization
 from ._conflict import Conflict
 from ._digest import action_digest, bound_context, freeze_args, match_digest, short_digest
 from ._errors import ActionDenied, ApprovalPending, HitlError, PolicyError
-from ._gate import AsyncGatedFunction, Gate, GatedFunction, PolicyInfo, SyncGate, gated_by
+from ._gate import AsyncGatedFunction, Gate, GatedFunction, InvariantOptions, PolicyInfo, SyncGate, gated_by
 from ._types import (
     TERMINAL,
     Action,
@@ -46,9 +46,10 @@ from .approvers import Approver, ApproverContext, Deferred, approve, auto, chain
 from .channel import Channel, InboundRequest, InboundResponse, RespondResult
 from .policy import Decision, Facts, Policy, PolicyInput, lint_policy, run_policy_tests
 from .receipts import FileReceipts, ReceiptLog, file_receipts, verify_receipts
-from .store import HitlStore, MemoryStore, memory
+from .store import HistoryEntry, HistoryStore, HitlStore, MemoryStore, memory
 
 if TYPE_CHECKING:
+    from . import langgraph as langgraph
     from . import testing as testing
     from .cli import cli as cli
     from .postgres import postgres as postgres
@@ -113,10 +114,13 @@ __all__ = [
     "GatedFunction",
     "Grant",
     "GrantSpec",
+    "HistoryEntry",
+    "HistoryStore",
     "HitlError",
     "HitlStore",
     "InboundRequest",
     "InboundResponse",
+    "InvariantOptions",
     "MemoryStore",
     "Policy",
     "PolicyError",

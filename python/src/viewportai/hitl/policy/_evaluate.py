@@ -5,12 +5,13 @@ anything undecidable fails closed. No IO: facts (limit usage, grants) are an arg
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from viewportai.core import MatchResult, format_number, query_path, stable_json
 
 from .._types import Action, Effect, Grant, OnTimeout, Requirement
+from ..invariants._evaluate import InvariantFacts, InvariantResult, check_invariants
 from ._normalize import MergedPolicy, Rule, effect_rank
 
 if TYPE_CHECKING:
@@ -29,6 +30,8 @@ class Facts:
     """Live grants already filtered to the action's scope and tenant."""
     action_digest: str | None = None
     """The action's match digest, so ``exact`` grants can be checked."""
+    invariants: InvariantFacts | None = None
+    """Facts for ``invariants:``. Without them, ``after`` and ``limit`` invariants that apply fail closed."""
 
     @staticmethod
     def of(value: Facts | Mapping[str, Any] | None) -> Facts:
@@ -356,6 +359,89 @@ def evaluate_policy(
         on_timeout=on_timeout,
         trace=trace,
     )
+
+
+def apply_invariants(
+    policy: MergedPolicy,
+    action: Action,
+    decision: Decision,
+    facts: Facts | None = None,
+    *,
+    default_timeout_ms: int | None = None,
+) -> Decision:
+    """Apply invariants to a rule decision. A deny violation denies (``rules: ("invariant:<name>",)``); an ask
+    violation asks the ``default`` approver (a human may approve). Grants never bypass invariants. Every invariant
+    appears in the trace."""
+    if not policy.invariants:
+        return decision
+    f = (facts.invariants if facts is not None else None) or InvariantFacts()
+    own = f.self_status
+    if own is None and f.own_outcomes and decision.effect == "allow":
+        own = "allowed"
+    results = check_invariants(policy.invariants, action, replace(f, self_status=own))
+    trace = (
+        *decision.trace,
+        *(
+            RuleTrace(
+                rule=f"invariant:{r.name}",
+                effect=r.effect,
+                status="match" if r.status == "violated" else "no_match",
+                applied=r.status == "violated",
+                why=f"violated: {r.why}" if r.status == "violated" else r.why,
+            )
+            for r in results
+        ),
+    )
+    violated = [r for r in results if r.status == "violated"]
+    denies = [r for r in violated if r.effect == "deny"]
+    asks = [r for r in violated if r.effect == "ask"]
+
+    def ids(rs: list[InvariantResult]) -> tuple[str, ...]:
+        return tuple(f"invariant:{r.name}" for r in rs)
+
+    def reason(r: InvariantResult) -> str:
+        return f'Invariant "{r.name}" would be violated: {r.why}'
+
+    if denies:
+        if decision.effect == "deny":
+            return replace(decision, rules=(*decision.rules, *ids(denies)), trace=trace)
+        return replace(
+            decision,
+            effect="deny",
+            rules=ids(denies),
+            reason=reason(denies[0]),
+            requirements=(),
+            edits=False,
+            timeout_ms=None,
+            on_timeout="deny",
+            limited=(),
+            trace=trace,
+        )
+    if asks and decision.effect != "deny":
+        requirements = tuple(
+            Requirement(rule=f"invariant:{r.name}", approver="default", quorum=1, satisfied=False) for r in asks
+        )
+        from_allow = decision.effect == "allow"
+        spec = policy.approvers.get("default")
+        timeout = spec.timeout_ms if spec is not None and spec.timeout_ms is not None else default_timeout_ms
+        if from_allow or decision.timeout_ms is None:
+            timeout_ms = timeout
+        elif timeout is None:
+            timeout_ms = decision.timeout_ms
+        else:
+            timeout_ms = min(decision.timeout_ms, timeout)
+        return replace(
+            decision,
+            effect="ask",
+            rules=ids(asks) if from_allow else (*decision.rules, *ids(asks)),
+            reason=reason(asks[0]) if from_allow else decision.reason,
+            requirements=requirements if from_allow else (*decision.requirements, *requirements),
+            edits=False if from_allow else decision.edits,
+            timeout_ms=timeout_ms,
+            on_timeout="deny",
+            trace=trace,
+        )
+    return replace(decision, trace=trace)
 
 
 def refusal(policy_digest: str, reason: str, risk: int = 0, rules: Sequence[str] = ()) -> Decision:

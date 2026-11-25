@@ -23,6 +23,7 @@ from viewportai.core import (
 )
 
 from .._errors import PolicyError
+from .._invariants_schema import CompiledInvariant, parse_invariants
 
 if TYPE_CHECKING:
     from .._types import Effect, OnTimeout
@@ -33,7 +34,7 @@ POLICY_OPERATORS: Final[tuple[MatcherOperator, ...]] = tuple(o for o in MATCHER_
 EFFECTS: Final[tuple[Effect, ...]] = ("allow", "ask", "deny")
 _RANK: Final[Mapping[str, int]] = {"allow": 0, "ask": 1, "deny": 2}
 
-_TOP_KEYS: Final = ("$schema", "version", "default", "approvers", "risk", "rules", "tests")
+_TOP_KEYS: Final = ("$schema", "version", "default", "approvers", "risk", "rules", "invariants", "tests")
 _RULE_KEYS: Final = (
     "allow",
     "ask",
@@ -170,6 +171,8 @@ class PolicyDocument:
     tests: tuple[PolicyTest, ...]
     default: Effect | None = None
     file: str | None = None
+    invariants: tuple[CompiledInvariant, ...] = ()
+    """``invariant/v1`` documents enforced before each action (tenant overlays may add them too)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +186,7 @@ class MergedPolicy:
     bound_paths: tuple[str, ...]
     """Context and actor paths that any rule reads; they become part of the action digest."""
     files: tuple[str, ...]
+    invariants: tuple[CompiledInvariant, ...] = ()
 
 
 # ---------------------------------------------------------------- helpers
@@ -599,6 +603,22 @@ def normalize_document(
                 test = _normalize_test(issues, t, i)
                 if test:
                     tests.append(test)
+    invariants: list[CompiledInvariant] = []
+    if "invariants" in d:
+        try:
+            invariants = parse_invariants(d["invariants"], file=file, at=["invariants"], locate=locate)
+            for i, inv in enumerate(invariants):
+                if inv.kind == "followed_by":
+                    issues.add(
+                        ["invariants", i, "followed_by"],
+                        "invariant_not_enforceable",
+                        "followed_by needs the rest of the run; HITL enforces before each action. "
+                        "Check it with Viewport Evals",
+                    )
+            if tenant is not None:
+                invariants = [inv.for_tenant(tenant) for inv in invariants]
+        except SpecError as e:
+            issues.list.extend(e.issues)
     if issues.list:
         raise PolicyError(issues.list, file)
     default = d.get("default")
@@ -609,6 +629,7 @@ def normalize_document(
         tests=tuple(tests),
         default=cast("Effect", default) if _is_effect(default) else None,
         file=file,
+        invariants=tuple(invariants),
     )
 
 
@@ -638,6 +659,7 @@ def merge_documents(
     approvers: dict[str, ApproverSpec] = {}
     risk: list[str] = []
     tests: list[PolicyTest] = []
+    invariants: list[CompiledInvariant] = []
     merged_default: Effect | None = None
     for doc in docs:
         for r in doc.rules:
@@ -666,6 +688,21 @@ def merge_documents(
             if s not in risk:
                 risk.append(s)
         tests.extend(doc.tests)
+        for inv in doc.invariants:
+            if any(x.name == inv.name for x in invariants):
+                src = inv.source
+                issues.append(
+                    SpecIssue(
+                        path="invariants",
+                        code="duplicate_invariant",
+                        message=f'invariant "{inv.name}" is defined in more than one policy file',
+                        file=src[0] if src else None,
+                        line=src[1] if src else None,
+                        column=src[2] if src else None,
+                    )
+                )
+                continue
+            invariants.append(inv)
         if doc.default is not None:
             merged_default = doc.default if merged_default is None else most_restrictive(merged_default, doc.default)
     known = set(known_approvers)
@@ -708,12 +745,14 @@ def merge_documents(
     if issues:
         raise PolicyError(issues)
     effective: Effect = default or merged_default or "deny"
-    digest_doc = {
+    digest_doc: dict[str, object] = {
         "default": effective,
         "rules": {r.id: dict(r.doc) for r in rules},
         "approvers": {a.name: a.digest_doc() for a in approvers.values()},
         "risk": sorted(risk),
     }
+    if invariants:
+        digest_doc["invariants"] = [dict(i.doc) for i in invariants]
     return MergedPolicy(
         default=effective,
         rules=tuple(rules),
@@ -723,6 +762,7 @@ def merge_documents(
         digest=jcs_digest(digest_doc),
         bound_paths=tuple(collect_bound_paths(rules)),
         files=tuple(d.file for d in docs if d.file is not None),
+        invariants=tuple(invariants),
     )
 
 

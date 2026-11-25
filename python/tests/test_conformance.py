@@ -13,10 +13,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from viewportai.core import SpecError
+from viewportai.core.testing import FakeClock, SequentialIds
 from viewportai.core.yaml import load_yaml
 
+from viewportai import hitl
 from viewportai.hitl._digest import action_digest, freeze_args
 from viewportai.hitl._errors import PolicyError
+from viewportai.hitl._invariants_schema import parse_invariants
 from viewportai.hitl._time import parse_iso
 from viewportai.hitl._types import Action, Approval, Requirement, Review
 from viewportai.hitl.approval import EditCheck, ReviewContext, apply_review, cancel, expire_if_due
@@ -29,6 +33,7 @@ from viewportai.hitl.crypto import (
     verify_slack,
     verify_standard_webhook,
 )
+from viewportai.hitl.invariants import HistoryOptions, record_approval
 from viewportai.hitl.policy import Facts, Policy, normalize_document
 from viewportai.hitl.receipts import ChainHead, digest_receipt, seal, verify_receipts
 
@@ -300,3 +305,61 @@ def test_signatures(file: str, doc: Doc) -> None:
             r = verify_link_token(str(v.get("secret", s["secret"])), str(s["expect_token"]), float(v["now"]))
             _record(file, f"link tokens: {s['name']} / {v['name']}", {"result": _code(r.ok, r.code)})
             assert _code(r.ok, r.code) == v["expect"], v["name"]
+
+
+# ---------------------------------------------------------------- invariants
+
+INV_T0 = 1795597200000.0  # 2026-11-25T09:00:00.000Z
+
+
+@pytest.mark.parametrize(("file", "doc", "case"), _cases("invariants"))
+async def test_invariants(file: str, doc: Doc, case: Doc) -> None:
+    clock = FakeClock(INV_T0)
+    store = hitl.MemoryStore()
+    ids = SequentialIds()
+    gate = hitl.Gate(
+        {"rules": {"everything": {"allow": "*"}}, "invariants": case["invariants"]},
+        store=store,
+        clock=clock,
+        ids=ids,
+        invariants=hitl.InvariantOptions(own_approvals=False),
+    )
+    first: dict[str, int] = {}
+    for i, e in enumerate(case["trajectory_events"]):
+        clock.set(parse_iso(e["started_at"]) if isinstance(e.get("started_at"), str) else INV_T0 + i * 1000)
+        action: Doc = {"tool": str(e["tool_name"]), "args": e.get("args") or {}, "context": {"thread_id": "t"}}
+        if isinstance(e.get("call_id"), str):
+            action["call_id"] = e["call_id"]
+        act = hitl.Action.model_validate(action)
+        if e["type"] == "approval":
+            await record_approval(
+                store, gate.policy.invariants, act, e["status"], now=clock.now(), ids=ids, options=HistoryOptions()
+            )
+        elif e["type"] == "tool_call":
+            auth = await gate.authorize(act, wait=False, key=f"event-{i}")
+            for rule in auth.decision.rules:
+                if rule.startswith("invariant:") and rule[10:] not in first:
+                    first[rule[10:]] = i
+            if auth.granted:
+                if e.get("error"):
+                    await auth.failed(RuntimeError(str(e["error"])))
+                else:
+                    await auth.succeeded()
+    verdicts: list[Doc] = []
+    for inv in gate.policy.invariants:
+        v: Doc = {"name": inv.name, "status": "fail" if inv.name in first else "pass"}
+        if inv.name in first:
+            v["first_violation"] = first[inv.name]
+        verdicts.append(v)
+    _record(file, case["name"], {"verdicts": verdicts})
+    assert verdicts == case["expect"]
+
+
+@pytest.mark.parametrize(("file", "doc", "case"), _cases("invariants/invalid"))
+def test_invariants_invalid(file: str, doc: Doc, case: Doc) -> None:
+    with pytest.raises(SpecError) as err:
+        parse_invariants(case["invariants"], at=["invariants"])
+    issues = [{"path": x.path, "code": x.code} for x in err.value.issues]
+    _record(file, f"invalid: {case['name']}", {"issues": issues})
+    for want in case.get("issues") or []:
+        assert want in issues

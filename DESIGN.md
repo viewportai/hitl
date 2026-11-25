@@ -1263,6 +1263,91 @@ Recorded here because the build found better shapes than the design text; each k
     wrappers use it, so tampered args are refused without notifying approvers. One `approval` event per outcome
     (deduplicated by adapter, scope, tool, call id and status); `tool_call_id` comes from core `currentSpanId()`.
 
+
+## Durable execution (Harrison feedback, Nov 25; additive)
+
+Durable runtimes (DBOS, LangGraph, Temporal) run each step at least once and recover in other processes. HITL
+therefore never assumes one run is one process. These are additive and built in both languages with conformance.
+
+**D1. Re-entrant consume and settle by id (CR-HITL-1).**
+- `authorize(action, consume=True, execution_key=k)` / `{ consume: true, executionKey: k }` (also on `redeem`).
+  Consume records an **execution** under `k` in the store, put-if-absent: `{ key, approval_id?, action_digest,
+  reservations, status: consumed | settled, ok?, error_type?, consumed_at, settled_at? }`. A later consume with the
+  same `k` and the same action digest returns the same granted `Authorization` (`consumed: true`) without reserving
+  again or re-checking single use. Same `k` with a different digest: denied `hitl.execution_key_mismatch`. A consumed
+  approval redeemed under a different `k`: `hitl.already_used` (unchanged).
+- `gate.settle(k, ok=..., error_type=None)` / `settle(k, { ok, errorType })`: idempotent; commits (ok) or releases
+  (failed) the reservations recorded under `k`, appends invariant history and writes the `executed` receipt exactly
+  once. Works from any process that shares the store. Unknown `k`: `HitlError("hitl.unknown_execution")`.
+  `Authorization.succeeded()` / `failed()` call `settle` under the hood; without an explicit key the gate generates
+  one, and adapters derive a deterministic key `<adapter>:<scope>:<call_id>:<action_digest>`.
+- Unsettled executions keep their reservations until `reservation_ttl`, then `sweep()` releases them and records
+  `executed` with `error_type: "hitl.unsettled"`.
+- Stores gain execution records (memory, sqlite, postgres); `storeContract` covers put-if-absent races and
+  idempotent settle. `hitl.testing.durable_contract(make_gate)` / `durableContract(makeGate)` injects crashes before,
+  between and after consume, effect and settle (a fresh gate on the same store models a new process) and asserts:
+  the effect is reported granted on recovery, reservations are committed exactly once, exactly one `executed`
+  receipt, no leaked reservations.
+- Conformance: `spec/conformance/durable/` scenario vectors (ordered steps: authorize/consume with key, crash, new
+  gate, consume again, settle, settle again; expected outcomes, usage and receipt kinds).
+
+**At-least-once behaviour of every effectful operation (FOUNDATIONS 12.1).** Each row says what a repeat does and
+which key makes it safe. Nothing that must survive a step boundary lives only in a closure: an `Authorization`'s
+settle is reachable by `execution_key` from any process.
+
+| Operation | Runs twice | Idempotency key |
+|---|---|---|
+| `authorize` (evaluate, create approval, deliver) | Same approval returned (`create_or_get`), deliveries recorded and not repeated, decision receipt may repeat (it records an evaluation, not an effect) | `<key or adapter:scope:call_id>:<action_digest>` |
+| `authorize(consume=True)` / `redeem` | Same granted `Authorization`, no second reservation, no single-use failure | `execution_key` (adapters derive `<adapter>:<scope>:<call_id>:<action_digest>`) |
+| `settle` | No-op after the first; commit or release and the `executed` receipt happen once | `execution_key` |
+| `respond` | `duplicate`, never a second transition | `review.id` (Slack action id, `webhook-id`, link token id) |
+| `cancel` | Returns the terminal approval; no second transition | approval id + CAS `version` |
+| `sweep` | Expiry and unsettled-release transitions are CAS; a concurrent or repeated sweep changes nothing twice | approval id / execution key + `version` |
+| Channel delivery | Skipped when a delivery for that channel is already recorded on the approval | approval id + channel name |
+| `on_decided` hooks | At-least-once (retried with backoff on the injected clock); hooks must be idempotent; the shipped resumers are (they send a wake-up, the decision is read from the store) | approval id |
+| Grant creation (`remember`) | Stored once per review | `review.id` |
+| Receipt append | CAS on the chain head; a retried append after a lost ack is detected by entry id | receipt id |
+| Approval events to the sink | Deduplicated per (adapter, scope, tool, call id, status) in process; across processes, ids are deterministic when the host seeds them | event id |
+
+Deterministic ids: `Gate(ids=...)` takes core's `IdGenerator`; hosts seed it from their execution identity
+(`workflow_id`, `step_id`) so approvals, receipts and events created on a retried step get the same ids.
+
+**Multi-tenancy (FOUNDATIONS 12.2) and CR-HITL-6.** `Action.tenant` partitions approvals, limits, grants, history
+and idempotency keys today. CR-HITL-6 completes it: `Gate(policy_resolver=fn)` (`fn(tenant) -> Policy | path |
+document`, sync or async) resolves the policy per tenant, cached by policy digest (never by mutable tenant state;
+a tenant whose resolver fails is denied, `hitl.policy_unavailable`); receipt chains are keyed by tenant (one head
+per tenant, so tenants never serialize on one append), with `receipts verify --chain <tenant>`; channels and events
+carry `tenant`. Tested with two tenants on one worker: different policies, independent chains that verify alone, no
+cross-tenant reads.
+
+**D2. Pending approval event (CR-HITL-3).** At suspension (`wait=False` returning `pending`) the gate emits an
+`approval` event with `status: pending`, `approval_id`, `decision: ask`, `rules`, `reason`. The terminal event on
+resume carries the same `approval_id`. Dedupe stays per status, so one ask yields at most one `pending` and one
+terminal event.
+
+**D3. Reviewer eligibility from the host (CR-HITL-2).** `Gate(reviewer=fn)` / `new Gate({ reviewer })`,
+`fn(approver_name, identity, approval) -> bool | Awaitable[bool]`. YAML `members` may be a list (as today) or
+`{ permission: "<string>" }`, which is passed to the reviewer (as `approver.permission`). Rules: with a list, a review
+needs list membership AND (when set) the reviewer's yes; with a permission, the reviewer decides; a permission with no
+`reviewer` configured is a `PolicyError` at construction (never a runtime allow). A reviewer that throws or times
+out rejects the review (`hitl.not_a_member`). Self-approval and digest checks stay in HITL and run first.
+
+**D4. Streams (CR-EVALS-2, agreed with Evals).** In trajectories, "approvals" means `approval` events with
+`decision: ask` (a human was asked, any status incl. `pending`; count asks by `approval_id`). "Gated" means every
+`approval` event. HITL's testing helpers use the same meanings (`asked()` is decision ask).
+
+### Backlog from Harrison (planned; v0.1 builds what fits after D1-D4)
+- CR-HITL-4 (v0.1): facts in policy tests (`facts: { usage: {...}, grants: [...] }` in `tests:` blocks) and
+  `explain --usage <rule>=<n>`, so `limit` rules are testable offline instead of indeterminate.
+- CR-HITL-6 (v0.1, required by FOUNDATIONS 12.2; shape above): `Gate(policy_resolver=fn)` keyed by tenant, cached by policy digest; receipt chains
+  keyed by tenant (`receipts verify --chain <tenant>`), so tenants do not serialize on one chain head.
+- CR-HITL-7 (v0.1 if time): `gate.previewer(tool, fn)` producing `ApprovalRequest.preview`, bound into the action
+  digest so the approver approves what they saw.
+- CR-HITL-5 (v0.2): batch approvals (`authorize_many`, one card, one decision, per-action digests and consumes).
+- CR-HITL-8 (v0.2): `ask_human` (already designed in section 15).
+- CR-HITL-9 (v0.1, measure only): benchmark `gate.sync` against Postgres; add a long-lived loop runner if one
+  `asyncio.run` per call is the bottleneck.
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1279,6 +1364,9 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Infra: Makefile, hygiene files, CI, release-please (scripts: conformance done; examples/docs runners in the docs phase)
 - [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk (53 tests, real SDKs, fakes)
 - [ ] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (if clean)
+- [ ] Durable execution D1-D4 (TS, Python, conformance)
+- [ ] Harrison backlog: CR-HITL-4, 6, 7, 9
+- [ ] Console H1-H7 (as decided above; webhook `by` namespacing is a security fix, do first)
 - [ ] Examples (no keys) both languages
 - [ ] README quickstarts, docs/ (index, quickstart, concepts, guides >= 2, reference), CHANGELOG
 - [ ] Adversarial review (security focus) clean, re-reviewed

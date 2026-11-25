@@ -16,7 +16,7 @@ import math
 import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, ParamSpec, TypeAlias, TypeVar, cast, overload
 
 from viewportai.core import (
@@ -92,6 +92,15 @@ from .channel import (
     RespondResult,
     Updates,
 )
+from .invariants import (
+    DEFAULT_HISTORY_MAX_ENTRIES,
+    HistoryOptions,
+    InvariantFacts,
+    load_invariant_facts,
+    record_approval,
+    record_tool_call,
+    reserve_invariants,
+)
 from .policy import ApproverSpec, Decision, Facts, Policy, PolicyInput, Rule, refusal
 from .policy._evaluate import limit_amount, limit_partition, rule_scope_matches
 from .receipts import ReceiptLog
@@ -119,6 +128,18 @@ DEFAULT_RESERVATION_TTL: Final = "15m"
 MAX_CAS_RETRIES: Final = 16
 
 _log = logging.getLogger("viewportai.hitl")
+
+
+@dataclass(frozen=True, slots=True)
+class InvariantOptions:
+    """Invariant enforcement: history bounds and whether the gate's own outcomes satisfy approval selectors."""
+
+    max_entries: int = DEFAULT_HISTORY_MAX_ENTRIES
+    """Events kept per scope; the oldest are dropped."""
+    retention: str | None = None
+    """Drop history older than this Duration (``30d``). Default: keep by count only."""
+    own_approvals: bool = True
+    """A policy allow counts as this call's ``allowed`` approval outcome, and a consumed approval as ``approved``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +260,7 @@ class Gate:
         default_timeout: str = DEFAULT_TIMEOUT,
         reservation_ttl: str = DEFAULT_RESERVATION_TTL,
         poll_ms: tuple[float, float] = (50, 2000),
+        invariants: InvariantOptions | None = None,
         _fake: FakeScope | None = None,
     ) -> None:
         self._policy_input = policy
@@ -265,6 +287,7 @@ class Gate:
         self._default_timeout_ms = parse_duration(default_timeout)
         self._reservation_ttl_ms = parse_duration(reservation_ttl)
         self._poll_ms = poll_ms
+        self._invariant_options = invariants or InvariantOptions()
         self._fake = _fake
         self._decided_hooks: list[Callable[[Approval], object]] = [on_decided] if on_decided else []
         self._warned: set[str] = set()
@@ -447,8 +470,15 @@ class Gate:
     def _limit_key(rule: Rule, action: Action) -> str:
         return f"{action.tenant if action.tenant is not None else '-'}|{rule.id}|{limit_partition(rule, action)}"
 
-    async def _facts(self, env: _Env, action: Action, frozen: _Frozen) -> Facts:
+    async def _facts(
+        self, env: _Env, action: Action, frozen: _Frozen, self_status: Literal["approved"] | None = None
+    ) -> Facts:
         now = env.clock.now()
+        invariants = self._policy.invariants
+        inv_facts: InvariantFacts | None = None
+        if invariants:
+            loaded = await self._io(load_invariant_facts(env.store, env.store, invariants, action, now))
+            inv_facts = replace(loaded, own_outcomes=self._invariant_options.own_approvals, self_status=self_status)
         usage: dict[str, float] = {}
         for rule in self._policy.rules:
             if rule.limit is None or not rule_scope_matches(rule, action):
@@ -463,7 +493,10 @@ class Gate:
                 )
             )
         return Facts(
-            usage=usage, grants=grants, action_digest=match_digest(action, frozen.args.digest, frozen.bound_paths)
+            usage=usage,
+            grants=grants,
+            action_digest=match_digest(action, frozen.args.digest, frozen.bound_paths),
+            invariants=inv_facts,
         )
 
     def _evaluate_with(self, action: Action, facts: Facts) -> Decision:
@@ -574,6 +607,19 @@ class Gate:
                 )
             if auth.code:
                 sp.record_error(auth.code)
+        if auth.status != "pending":
+            status = auth.status
+            await self._remember(
+                lambda o: record_approval(
+                    env.store,
+                    self._policy.invariants,
+                    auth.action,
+                    status,
+                    now=env.clock.now(),
+                    ids=self._ids,
+                    options=o,
+                )
+            )
         self._observe(env, auth, opts, sink=sink, tool_call_id=tool_call_id or current_span_id())
         return auth
 
@@ -1106,7 +1152,7 @@ class Gate:
         run_action = action.model_copy(update={"args": run_args})
         # 2. Re-evaluate the current policy on what will run.
         fresh = self._evaluate_with(
-            run_action, await self._facts(env, run_action, self._freeze(run_action, approval.nonce))
+            run_action, await self._facts(env, run_action, self._freeze(run_action, approval.nonce), "approved")
         )
         await self._receipt(
             env, {**self._decision_entry(run_action, None, fresh, "consume"), "approval_id": approval.id}, required=True
@@ -1127,7 +1173,7 @@ class Gate:
                 solicited = await self._solicit(env, reopened, wait=opts.wait)
                 return await self._settle(env, solicited, action, frozen, opts, depth + 1)
         # 3. Reserve limits. Limits that triggered this ask were approved by a human: record without checking.
-        limited = {*fresh.limited, *approval.decision.rules}
+        limited = {*fresh.limited, *approval.decision.rules, *(r.rule for r in approval.requirements if r.satisfied)}
         reserved = await self._reserve(env, run_action, fresh, limited)
         if reserved is None:
             if depth > 2:
@@ -1207,7 +1253,36 @@ class Gate:
                 await self._release_all(env, ids)
                 return None
             ids.append(r.id)
+        if self._policy.invariants:
+            try:
+                inv_ids, exceeded = await reserve_invariants(
+                    env.store, self._policy.invariants, action, now, self._reservation_ttl_ms, approved_limits
+                )
+            except Exception as e:
+                await self._release_all(env, ids)
+                raise _StoreFailure(e) from e
+            ids.extend(inv_ids)
+            if exceeded:
+                await self._release_all(env, ids)
+                return None
         return ids
+
+    async def _remember(self, write: Callable[[HistoryOptions], Awaitable[None]]) -> None:
+        """Append invariant history; a failure is reported, never raised (the outcome already happened)."""
+        if not self._policy.invariants:
+            return
+        o = self._invariant_options
+        try:
+            await write(
+                HistoryOptions(
+                    max_entries=o.max_entries,
+                    retention_ms=parse_duration(o.retention) if o.retention is not None else None,
+                )
+            )
+        except Exception as e:
+            err = HitlError("hitl.history_failed", "Could not record invariant history")
+            err.__cause__ = e
+            self._report(err)
 
     async def _release_all(self, env: _Env, ids: Sequence[str]) -> None:
         for rid in ids:
@@ -1236,6 +1311,11 @@ class Gate:
                 except Exception:
                     self._logger.warning("limit reservation could not be settled; it expires on its own", exc_info=True)
             await self._executed_receipt(env, action, approval, ok, error)
+            await self._remember(
+                lambda o: record_tool_call(
+                    env.store, self._policy.invariants, action, ok=ok, now=env.clock.now(), ids=self._ids, options=o
+                )
+            )
 
         return Authorization(
             status=status, action=action, args=args, decision=decision, approval=approval, consumed=True, settle=settle
@@ -1862,6 +1942,7 @@ __all__ = [
     "GatedFunction",
     "Grants",
     "IdentityResolver",
+    "InvariantOptions",
     "PolicyInfo",
     "Scorer",
     "SyncGate",

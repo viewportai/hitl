@@ -33,7 +33,7 @@ from .channel import InboundRequest
 from .crypto import sign_slack, standard_webhook_headers
 from .policy import Decision, Facts, Policy, PolicyInput
 from .receipts import seal
-from .store import GrantQuery, HitlStore, MemoryStore
+from .store import GrantQuery, HistoryEntry, HitlStore, MemoryStore
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -497,6 +497,27 @@ async def _receipts(store: HitlStore, writers: int) -> None:
     assert [r async for r in receipts.read(r1["seq"])] == [r1]
 
 
+async def _history(store: HitlStore, writers: int) -> None:
+    scope = f"-|thread:{time.time_ns()}"
+    other = f"{scope}-other"
+
+    def ev(i: int) -> dict[str, Any]:
+        return {"type": "tool_call", "tool_name": "send", "call_id": f"c{i}"}
+
+    for i in range(5):
+        await store.append_history(
+            HistoryEntry(f"h_{scope}_{i}", scope, T0 + i, ev(i)), now=T0 + i, retention_ms=None, max_entries=3
+        )
+    await store.append_history(HistoryEntry(f"h_{scope}_o", other, T0, ev(9)), now=T0, retention_ms=None, max_entries=3)
+    assert [e.event["call_id"] for e in await store.read_history(scope)] == ["c2", "c3", "c4"], "bounded by count"
+    assert [e.event["call_id"] for e in await store.read_history(other)] == ["c9"], "scopes are separate"
+    await store.append_history(
+        HistoryEntry(f"h_{scope}_late", scope, T0 + 10_000, ev(7)), now=T0 + 10_000, retention_ms=5_000, max_entries=3
+    )
+    assert [e.event["call_id"] for e in await store.read_history(scope)] == ["c7"], "bounded by retention"
+    assert await store.read_history("-|thread:none") == []
+
+
 async def _watch(store: HitlStore, writers: int) -> None:
     watch = getattr(store, "watch", None)
     if watch is None:
@@ -520,6 +541,7 @@ _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("reserves limits atomically under contention", _limits),
     ("stores, finds and revokes grants by scope, tool and tenant", _grants),
     ("appends receipts with compare-and-set on the chain head", _receipts),
+    ("keeps per-scope history ordered and bounded by retention and count", _history),
     ("pushes new versions to watchers when it supports watch", _watch),
 )
 STORE_CONTRACT_CHECKS: tuple[str, ...] = tuple(n for n, _ in _CHECKS)

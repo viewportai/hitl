@@ -77,12 +77,6 @@ addopts = "-p no:viewport_hitl"
 [tool.coverage.run]
 branch = true
 source = ["viewportai.hitl"]
-omit = [
-  "*/viewportai/hitl/langgraph.py",
-  "*/viewportai/hitl/claude_agent_sdk.py",
-  "*/viewportai/hitl/openai_agents.py",
-  "*/viewportai/hitl/pydantic_ai.py",
-]
 
 [tool.coverage.report]
 exclude_also = ["if TYPE_CHECKING:", "@overload", "raise NotImplementedError", "\\.\\.\\.$"]

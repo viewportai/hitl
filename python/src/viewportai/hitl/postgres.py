@@ -21,7 +21,7 @@ from ._errors import HitlError
 from ._modules import callable_module
 from ._types import Approval, ApprovalStatus, Grant
 from .receipts import ChainHead, Receipt
-from .store import ANY_TENANT, Created, GrantQuery, Page, ReserveResult, decode_cursor, encode_cursor
+from .store import ANY_TENANT, Created, GrantQuery, HistoryEntry, Page, ReserveResult, decode_cursor, encode_cursor
 
 if TYPE_CHECKING:
     import builtins
@@ -108,7 +108,7 @@ class PostgresStore:
         if not _PREFIX.fullmatch(prefix):
             raise HitlError("hitl.store_invalid", "postgres prefix must be letters, digits and _")
         self.dsn = dsn
-        self.tables = {k: f"{prefix}{k}" for k in ("approvals", "limits", "grants", "receipts")}
+        self.tables = {k: f"{prefix}{k}" for k in ("approvals", "limits", "grants", "receipts", "history")}
         self._max = max_connections
         self._connect_fn = connect
         self._idle: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[AsyncConnection[Any]]] = (
@@ -151,7 +151,7 @@ class PostgresStore:
                 await conn.close()
 
     async def _migrate(self, conn: AsyncConnection[Any]) -> None:
-        a, li, g, r = (self.tables[k] for k in ("approvals", "limits", "grants", "receipts"))
+        a, li, g, r, h = (self.tables[k] for k in ("approvals", "limits", "grants", "receipts", "history"))
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('viewport_hitl_migrate'))")
             for sql in (
@@ -166,6 +166,9 @@ class PostgresStore:
                 f"CREATE TABLE IF NOT EXISTS {g} (id TEXT PRIMARY KEY, tenant TEXT, scope_key TEXT NOT NULL, "
                 "tool TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, doc JSONB NOT NULL)",
                 f"CREATE INDEX IF NOT EXISTS {g}_lookup ON {g} (tool, scope_key)",
+                f"CREATE TABLE IF NOT EXISTS {h} (seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL UNIQUE, "
+                "scope TEXT NOT NULL, at DOUBLE PRECISION NOT NULL, doc JSONB NOT NULL)",
+                f"CREATE INDEX IF NOT EXISTS {h}_scope ON {h} (scope, at, seq)",
                 f"CREATE TABLE IF NOT EXISTS {r} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, "
                 "doc JSONB NOT NULL)",
             ):
@@ -354,6 +357,39 @@ class PostgresStore:
     async def usage(self, key: str, window_ms: float, now: float) -> float:
         async with self._conn() as c:
             return await self._usage_with(c, key, window_ms, now)
+
+    # ---------------------------------------------------------------- history
+
+    async def append_history(
+        self, entry: HistoryEntry, *, now: float, retention_ms: float | None, max_entries: int
+    ) -> None:
+        h = self.tables["history"]
+
+        async def run(c: AsyncConnection[Any]) -> None:
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"viewport_hitl_history:{h}:{entry.scope}",))
+            await c.execute(
+                _sql(
+                    f"INSERT INTO {h} (id, scope, at, doc) VALUES (%s, %s, %s, %s::jsonb) ON CONFLICT (id) DO NOTHING"
+                ),
+                (entry.id, entry.scope, entry.at, json.dumps(entry.to_json())),
+            )
+            if retention_ms is not None:
+                await c.execute(
+                    _sql(f"DELETE FROM {h} WHERE scope = %s AND at <= %s"), (entry.scope, now - retention_ms)
+                )
+            await c.execute(
+                _sql(
+                    f"DELETE FROM {h} WHERE scope = %s AND seq NOT IN "
+                    f"(SELECT seq FROM {h} WHERE scope = %s ORDER BY at DESC, seq DESC LIMIT %s)"
+                ),
+                (entry.scope, entry.scope, max_entries),
+            )
+
+        await self._tx(run)
+
+    async def read_history(self, scope: str) -> builtins.list[HistoryEntry]:
+        rows = await self._all(f"SELECT doc FROM {self.tables['history']} WHERE scope = %s ORDER BY at, seq", (scope,))
+        return [HistoryEntry.from_json(_doc(r[0])) for r in rows]
 
     # ---------------------------------------------------------------- grants
 

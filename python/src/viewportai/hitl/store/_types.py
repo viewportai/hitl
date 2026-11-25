@@ -8,14 +8,14 @@ import base64
 import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
 
 from .._conflict import Conflict
 from .._errors import HitlError
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Mapping, Sequence
 
     from .._types import Approval, ApprovalStatus, Grant
     from ..receipts import ChainHead, Receipt
@@ -119,6 +119,40 @@ class GrantStore(Protocol):
     async def revoke_grant(self, grant_id: str, now_iso: str) -> bool: ...
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryEntry:
+    """One remembered event for look-back invariants."""
+
+    id: str
+    scope: str
+    """``<tenant or ->|<scope kind>:<key>``, e.g. ``acme|thread:t-9``."""
+    at: float
+    """Epoch ms from the gate's clock."""
+    event: dict[str, Any]
+    """A ``tool_call`` or ``approval`` event projection: type, tool_name, call_id, status, referenced args."""
+
+    def to_json(self) -> dict[str, Any]:
+        return {"id": self.id, "scope": self.scope, "at": self.at, "event": self.event}
+
+    @staticmethod
+    def from_json(doc: Mapping[str, Any]) -> HistoryEntry:
+        return HistoryEntry(id=str(doc["id"]), scope=str(doc["scope"]), at=float(doc["at"]), event=dict(doc["event"]))
+
+
+class HistoryStore(Protocol):
+    """Per-scope event history for ``after`` / ``not_after`` invariants, bounded by retention and a per-scope cap."""
+
+    async def append_history(
+        self, entry: HistoryEntry, *, now: float, retention_ms: float | None, max_entries: int
+    ) -> None:
+        """Append, then drop entries at or before ``now - retention_ms`` and all but the newest ``max_entries``."""
+        ...
+
+    async def read_history(self, scope: str) -> builtins.list[HistoryEntry]:
+        """Entries of one scope, oldest first (by ``at``, then insertion)."""
+        ...
+
+
 class ReceiptStore(Protocol):
     """An append-only hash chain. ``append`` is compare-and-set on the chain head."""
 
@@ -127,7 +161,7 @@ class ReceiptStore(Protocol):
     def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]: ...
 
 
-class HitlStore(ApprovalStore, LimitStore, GrantStore, Protocol):
+class HitlStore(ApprovalStore, LimitStore, GrantStore, HistoryStore, Protocol):
     """What ``Gate(store=...)`` takes. ``memory()``, ``sqlite()`` and ``postgres()`` implement all of it."""
 
     @property
@@ -161,6 +195,8 @@ __all__ = [
     "Created",
     "GrantQuery",
     "GrantStore",
+    "HistoryEntry",
+    "HistoryStore",
     "HitlStore",
     "LimitStore",
     "Page",

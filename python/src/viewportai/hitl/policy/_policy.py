@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from viewportai.core import SpecIssue
 from viewportai.core.yaml import load_yaml
 
 from .._errors import HitlError, PolicyError
 from .._types import Action, Effect, as_action
-from ._evaluate import Decision, Facts, evaluate_policy
+from ._evaluate import Decision, Facts, apply_invariants, evaluate_policy
 from ._normalize import (
     ApproverSpec,
     MergedPolicy,
@@ -21,6 +21,9 @@ from ._normalize import (
     merge_documents,
     normalize_document,
 )
+
+if TYPE_CHECKING:
+    from .._invariants_schema import CompiledInvariant
 
 PolicyInput: TypeAlias = "str | Path | Sequence[str | Path] | Mapping[str, Any] | Policy"
 """A path, a folder, a list of either, an inline document, shorthand, or a ``Policy``."""
@@ -201,6 +204,11 @@ class Policy:
         return self._merged.bound_paths
 
     @property
+    def invariants(self) -> tuple[CompiledInvariant, ...]:
+        """``invariant/v1`` documents enforced before each action."""
+        return self._merged.invariants
+
+    @property
     def files(self) -> tuple[str, ...]:
         return self._merged.files
 
@@ -212,7 +220,10 @@ class Policy:
         default_timeout_ms: int | None = None,
     ) -> Decision:
         """Pure, synchronous evaluation with the facts given (no IO)."""
-        return evaluate_policy(self._merged, as_action(action), Facts.of(facts), default_timeout_ms=default_timeout_ms)
+        a = as_action(action)
+        f = Facts.of(facts)
+        decision = evaluate_policy(self._merged, a, f, default_timeout_ms=default_timeout_ms)
+        return apply_invariants(self._merged, a, decision, f, default_timeout_ms=default_timeout_ms)
 
     def __repr__(self) -> str:
         return f"Policy(rules={len(self.rules)}, default={self.default!r}, digest={self.digest[:19]}...)"

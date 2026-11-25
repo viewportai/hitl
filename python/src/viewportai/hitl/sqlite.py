@@ -20,7 +20,7 @@ from ._conflict import Conflict
 from ._modules import callable_module
 from ._types import Approval, ApprovalStatus, Grant
 from .receipts import ChainHead, Receipt
-from .store import ANY_TENANT, Created, GrantQuery, Page, ReserveResult, decode_cursor, encode_cursor
+from .store import ANY_TENANT, Created, GrantQuery, HistoryEntry, Page, ReserveResult, decode_cursor, encode_cursor
 
 if TYPE_CHECKING:
     import builtins
@@ -65,6 +65,14 @@ CREATE TABLE IF NOT EXISTS hitl_grants (
   doc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hitl_grants_lookup ON hitl_grants (tool, scope_key);
+CREATE TABLE IF NOT EXISTS hitl_history (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  scope TEXT NOT NULL,
+  at REAL NOT NULL,
+  doc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hitl_history_scope ON hitl_history (scope, at, seq);
 CREATE TABLE IF NOT EXISTS hitl_receipts (
   seq INTEGER PRIMARY KEY,
   entry_digest TEXT NOT NULL,
@@ -351,6 +359,30 @@ class SqliteStore:
 
     async def usage(self, key: str, window_ms: float, now: float) -> float:
         return await self._run(lambda db: self._usage_in(db, key, window_ms, now))
+
+    # ---------------------------------------------------------------- history
+
+    async def append_history(
+        self, entry: HistoryEntry, *, now: float, retention_ms: float | None, max_entries: int
+    ) -> None:
+        def run(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT OR IGNORE INTO hitl_history (id, scope, at, doc) VALUES (?, ?, ?, ?)",
+                (entry.id, entry.scope, entry.at, json.dumps(entry.to_json(), separators=(",", ":"))),
+            )
+            if retention_ms is not None:
+                db.execute("DELETE FROM hitl_history WHERE scope = ? AND at <= ?", (entry.scope, now - retention_ms))
+            db.execute(
+                "DELETE FROM hitl_history WHERE scope = ? AND seq NOT IN "
+                "(SELECT seq FROM hitl_history WHERE scope = ? ORDER BY at DESC, seq DESC LIMIT ?)",
+                (entry.scope, entry.scope, max_entries),
+            )
+
+        await self._tx(run)
+
+    async def read_history(self, scope: str) -> builtins.list[HistoryEntry]:
+        rows = await self._all("SELECT doc FROM hitl_history WHERE scope = ? ORDER BY at, seq", (scope,))
+        return [HistoryEntry.from_json(json.loads(r[0])) for r in rows]
 
     # ---------------------------------------------------------------- grants
 
