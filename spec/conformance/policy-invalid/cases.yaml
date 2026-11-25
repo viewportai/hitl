@@ -27,3 +27,11 @@ cases:
   - name: unknown top-level key
     policy: { rule: { r1: { allow: x } } }
     issues: [{ path: rule, code: unknown_key }]
+  - name: followed_by is not enforceable before an action runs
+    policy: { rules: { r1: { allow: x } }, invariants: [{ name: receipt, each: { tool: charge }, followed_by: { tool: send_receipt, within: 1h } }] }
+    issues: [{ path: "invariants[0].followed_by", code: invariant_not_enforceable }]
+  - name: duplicate invariant names across files
+    policy:
+      - { invariants: [{ name: n, never: { tool: a } }] }
+      - { invariants: [{ name: n, never: { tool: b } }] }
+    issues: [{ path: invariants, code: duplicate_invariant }]

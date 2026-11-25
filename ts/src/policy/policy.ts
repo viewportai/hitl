@@ -1,9 +1,10 @@
 import { loadYaml } from "@viewportai/core/yaml";
 import { HitlError, PolicyError } from "../errors.js";
+import type { CompiledInvariant } from "../invariants/schema.js";
 import { type FileSystem, fileSystem } from "../runtime.js";
 import type { Action } from "../types.js";
 import { isPlainObject } from "../util.js";
-import { type Decision, type EvaluateOptions, evaluatePolicy, type Facts } from "./evaluate.js";
+import { applyInvariants, type Decision, type EvaluateOptions, evaluatePolicy, type Facts } from "./evaluate.js";
 import {
   type ApproverSpec,
   type MergedPolicy,
@@ -42,6 +43,7 @@ export class Policy {
   readonly approvers: ReadonlyMap<string, ApproverSpec>;
   readonly risk: readonly string[];
   readonly tests: readonly PolicyTest[];
+  readonly invariants: readonly CompiledInvariant[];
   readonly digest: string;
   readonly boundPaths: readonly string[];
   readonly files: readonly string[];
@@ -55,6 +57,7 @@ export class Policy {
     this.approvers = merged.approvers;
     this.risk = merged.risk;
     this.tests = merged.tests;
+    this.invariants = merged.invariants;
     this.digest = merged.digest;
     this.boundPaths = merged.boundPaths;
     this.files = merged.files;
@@ -117,6 +120,6 @@ export class Policy {
 
   /** Pure, synchronous evaluation with the facts given (no IO). */
   evaluate(action: Action, facts: Facts = {}, options: EvaluateOptions = {}): Decision {
-    return evaluatePolicy(this.merged, action, facts, options);
+    return applyInvariants(this.merged, action, evaluatePolicy(this.merged, action, facts, options), facts, options);
   }
 }

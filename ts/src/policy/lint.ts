@@ -104,6 +104,18 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
       });
     }
   }
+  for (const inv of policy.invariants) {
+    for (const w of inv.warnings) {
+      out.push({
+        level: "warning",
+        code: w.code,
+        path: w.path,
+        message: w.message,
+        ...(w.file !== undefined ? { file: w.file } : {}),
+        ...(w.line !== undefined ? { line: w.line, column: w.column ?? 1 } : {}),
+      });
+    }
+  }
   if (options.tools) {
     for (const t of options.tools) {
       if (!policy.rules.some((r) => r.toolMatcher.match(t.name).passed)) {

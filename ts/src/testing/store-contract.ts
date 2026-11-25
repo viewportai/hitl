@@ -239,6 +239,24 @@ export function storeContract(
       expect(read).toEqual([r1]);
     });
 
+    it("keeps per-scope history ordered and bounded by retention and count", async () => {
+      const scope = `-|thread:${Date.now()}:${Math.random()}`;
+      const other = `${scope}-other`;
+      const opts = { now: T0, retentionMs: null, maxEntries: 3 };
+      const ev = (i: number) => ({ type: "tool_call", tool_name: "send", call_id: `c${i}` });
+      for (let i = 0; i < 5; i++)
+        await store.appendHistory({ id: `h_${scope}_${i}`, scope, at: T0 + i, event: ev(i) }, { ...opts, now: T0 + i });
+      await store.appendHistory({ id: `h_${scope}_o`, scope: other, at: T0, event: ev(9) }, opts);
+      expect((await store.readHistory(scope)).map((e) => e.event.call_id)).toEqual(["c2", "c3", "c4"]);
+      expect((await store.readHistory(other)).map((e) => e.event.call_id)).toEqual(["c9"]);
+      await store.appendHistory(
+        { id: `h_${scope}_late`, scope, at: T0 + 10_000, event: ev(7) },
+        { now: T0 + 10_000, retentionMs: 5_000, maxEntries: 3 },
+      );
+      expect((await store.readHistory(scope)).map((e) => e.event.call_id)).toEqual(["c7"]);
+      expect(await store.readHistory("-|thread:none")).toEqual([]);
+    });
+
     it("pushes new versions to watchers when it supports watch", async () => {
       if (!store.watch) return;
       const a = (await store.createOrGet(sampleApproval())).approval;

@@ -12,6 +12,8 @@ import type {
   ApprovalQuery,
   Conflict,
   GrantQuery,
+  HistoryAppendOptions,
+  HistoryEntry,
   HitlStore,
   Page,
   ReceiptStore,
@@ -70,7 +72,7 @@ export class PostgresStore implements HitlStore {
   readonly receipts: ReceiptStore;
   private poolValue: PgPool | undefined;
   private ready: Promise<PgPool> | undefined;
-  private readonly t: { approvals: string; limits: string; grants: string; receipts: string };
+  private readonly t: { approvals: string; limits: string; grants: string; receipts: string; history: string };
   private readonly ownsPool: boolean;
 
   constructor(
@@ -85,6 +87,7 @@ export class PostgresStore implements HitlStore {
       limits: `${prefix}limits`,
       grants: `${prefix}grants`,
       receipts: `${prefix}receipts`,
+      history: `${prefix}history`,
     };
     this.ownsPool = typeof source === "string";
     this.receipts = {
@@ -98,7 +101,7 @@ export class PostgresStore implements HitlStore {
     if (this.poolValue) return Promise.resolve(this.poolValue);
     this.ready ??= (async () => {
       const pool = typeof this.source === "string" ? await makePool(this.source, this.options.max ?? 10) : this.source;
-      const { approvals, limits, grants, receipts } = this.t;
+      const { approvals, limits, grants, receipts, history } = this.t;
       await this.inTx(pool, async (c) => {
         await c.query("SELECT pg_advisory_xact_lock(hashtext('viewport_hitl_migrate'))");
         await c.query(`
@@ -116,6 +119,9 @@ export class PostgresStore implements HitlStore {
             revoked_at TEXT, doc JSONB NOT NULL);
           CREATE INDEX IF NOT EXISTS ${grants}_lookup ON ${grants} (tool, scope_key);
           CREATE TABLE IF NOT EXISTS ${receipts} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, doc JSONB NOT NULL);
+          CREATE TABLE IF NOT EXISTS ${history} (
+            seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, at DOUBLE PRECISION NOT NULL, doc JSONB NOT NULL);
+          CREATE INDEX IF NOT EXISTS ${history}_scope ON ${history} (scope, at, seq);
         `);
       });
       this.poolValue = pool;
@@ -335,6 +341,32 @@ export class PostgresStore implements HitlStore {
       [id, nowIso],
     );
     return (r.rowCount ?? 0) === 1;
+  }
+
+  // ---------------------------------------------------------------- history
+
+  async appendHistory(entry: HistoryEntry, o: HistoryAppendOptions): Promise<void> {
+    const h = this.t.history;
+    await this.tx(async (c) => {
+      await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`viewport_hitl_history:${h}:${entry.scope}`]);
+      await c.query(`INSERT INTO ${h} (id, scope, at, doc) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING`, [
+        entry.id,
+        entry.scope,
+        entry.at,
+        JSON.stringify(entry),
+      ]);
+      if (o.retentionMs !== null)
+        await c.query(`DELETE FROM ${h} WHERE scope = $1 AND at <= $2`, [entry.scope, o.now - o.retentionMs]);
+      await c.query(
+        `DELETE FROM ${h} WHERE scope = $1 AND seq NOT IN (SELECT seq FROM ${h} WHERE scope = $1 ORDER BY at DESC, seq DESC LIMIT $2)`,
+        [entry.scope, o.maxEntries],
+      );
+    });
+  }
+
+  async readHistory(scope: string): Promise<HistoryEntry[]> {
+    const r = await this.q(`SELECT doc FROM ${this.t.history} WHERE scope = $1 ORDER BY at, seq`, [scope]);
+    return r.rows.map((row) => doc<HistoryEntry>(row));
   }
 
   // ---------------------------------------------------------------- receipts

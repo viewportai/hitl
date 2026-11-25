@@ -5,6 +5,8 @@
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { SpecError } from "@viewportai/core";
+import { FakeClock, SequentialIds } from "@viewportai/core/testing";
 import { loadYaml } from "@viewportai/core/yaml";
 import { afterAll, describe, expect, it } from "vitest";
 import { applyReview, cancel, expireIfDue, type ReviewContext } from "../src/approval/lifecycle.js";
@@ -19,9 +21,13 @@ import {
 } from "../src/crypto/index.js";
 import { actionDigest, freezeArgs } from "../src/digest.js";
 import { PolicyError } from "../src/errors.js";
+import { Gate } from "../src/gate.js";
+import { recordApproval } from "../src/invariants/runtime.js";
+import { parseInvariants } from "../src/invariants/schema.js";
 import { normalizeDocument } from "../src/policy/normalize.js";
 import { Policy } from "../src/policy/policy.js";
 import { digestReceipt, type Receipt, seal, verifyReceipts } from "../src/receipts/chain.js";
+import { MemoryStore } from "../src/store/memory.js";
 import type { Action, Approval, Grant, Review } from "../src/types.js";
 
 type Doc = Record<string, unknown>;
@@ -296,6 +302,72 @@ describe("signatures vectors", () => {
           expect(code(r)).toBe(v.expect);
         });
       }
+    }
+  }
+});
+
+describe("invariants vectors", () => {
+  const T0 = Date.UTC(2026, 10, 25, 9, 0, 0);
+  for (const { file, doc } of read("invariants")) {
+    for (const c of list(doc.cases)) {
+      it(String(c.name), async () => {
+        const clock = new FakeClock(T0);
+        const store = new MemoryStore();
+        const ids = new SequentialIds();
+        const invariants = c.invariants as unknown[];
+        const gate = new Gate(
+          { rules: { everything: { allow: "*" } }, invariants },
+          { store, clock, ids, invariants: { ownApprovals: false } },
+        );
+        const first = new Map<string, number>();
+        let i = 0;
+        for (const e of list(c.trajectory_events)) {
+          clock.set(typeof e.started_at === "string" ? Date.parse(e.started_at) : T0 + i * 1000);
+          const action: Action = {
+            tool: String(e.tool_name),
+            args: e.args ?? {},
+            ...(typeof e.call_id === "string" ? { call_id: e.call_id } : {}),
+            context: { thread_id: "t" },
+          };
+          if (e.type === "approval") {
+            await recordApproval(store, gate.policy.invariants, action, e.status as "approved", clock.now(), ids, {
+              maxEntries: 10_000,
+              retentionMs: null,
+            });
+          } else if (e.type === "tool_call") {
+            const auth = await gate.authorize(action, { wait: false, key: `event-${i}` });
+            for (const rule of auth.decision.rules) {
+              const name = rule.startsWith("invariant:") ? rule.slice(10) : undefined;
+              if (name !== undefined && !first.has(name)) first.set(name, i);
+            }
+            if (auth.granted) await (e.error ? auth.failed(e.error) : auth.succeeded());
+          }
+          i++;
+        }
+        const verdicts = gate.policy.invariants.map((inv) => ({
+          name: inv.name,
+          status: first.has(inv.name) ? "fail" : "pass",
+          ...(first.has(inv.name) ? { first_violation: first.get(inv.name) } : {}),
+        }));
+        record(file, String(c.name), { verdicts });
+        expect(verdicts).toEqual(c.expect);
+      });
+    }
+  }
+  for (const { file, doc } of read("invariants/invalid")) {
+    for (const c of list(doc.cases)) {
+      it(`invalid: ${c.name}`, () => {
+        let err: unknown;
+        try {
+          parseInvariants(c.invariants, { at: ["invariants"] });
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(SpecError);
+        const issues = (err as SpecError).issues.map((x) => ({ path: x.path, code: x.code }));
+        record(file, `invalid: ${c.name}`, { issues });
+        for (const want of list(c.issues)) expect(issues).toContainEqual(want);
+      });
     }
   }
 });

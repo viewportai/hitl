@@ -59,6 +59,14 @@ import {
 import { actionFields, approvalEntry, decisionEntry, responseEntry } from "./gate/receipts.js";
 import { safeCall, type ToolArgs, validateArgs } from "./gate/tools.js";
 import { type WebhookOptions, webhookHandler } from "./gate/webhooks.js";
+import {
+  DEFAULT_HISTORY_MAX_ENTRIES,
+  type HistoryOptions,
+  loadInvariantFacts,
+  recordApproval,
+  recordToolCall,
+  reserveInvariants,
+} from "./invariants/runtime.js";
 import { initOtel, type SpanLike, startSpan, withSpan } from "./otel.js";
 import { Decision, type Facts, limitAmount, limitPartition, refusal, ruleScopeMatches } from "./policy/evaluate.js";
 import type { ApproverSpec, Rule } from "./policy/normalize.js";
@@ -346,8 +354,17 @@ export class Gate {
     return `${action.tenant ?? "-"}|${rule.id}|${limitPartition(rule, action)}`;
   }
 
-  private async facts(env: Env, action: Action, frozen: Frozen): Promise<Facts> {
+  private async facts(env: Env, action: Action, frozen: Frozen, self?: "approved"): Promise<Facts> {
     const now = env.clock.now();
+    const invariants = this.policyValue.invariants;
+    const invariantFacts =
+      invariants.length === 0
+        ? undefined
+        : {
+            ...(await this.io(() => loadInvariantFacts(env.store, invariants, action, now))),
+            ownOutcomes: this.options.invariants?.ownApprovals ?? true,
+            ...(self ? { self } : {}),
+          };
     const usage: Record<string, number> = {};
     for (const rule of this.policyValue.rules) {
       if (!rule.limit || !ruleScopeMatches(rule, action)) continue;
@@ -366,7 +383,12 @@ export class Gate {
               nowIso: isoTimestamp(now),
             }),
           );
-    return { usage, grants, actionDigest: matchDigest(action, frozen.argsDigest, frozen.boundPaths) };
+    return {
+      usage,
+      grants,
+      actionDigest: matchDigest(action, frozen.argsDigest, frozen.boundPaths),
+      ...(invariantFacts ? { invariants: invariantFacts } : {}),
+    };
   }
 
   private evaluateWith(action: Action, facts: Facts): Decision {
@@ -435,6 +457,12 @@ export class Gate {
       span.addEvent("viewport.hitl.approval.requested", { "viewport.hitl.approval_id": auth.approval?.id ?? "" });
     if (auth.code) span.recordError(auth.code);
     span.end();
+    if (auth.status !== "pending") {
+      const status = auth.status;
+      await this.remember((opts) =>
+        recordApproval(env.store, this.policyValue.invariants, auth.action, status, env.clock.now(), this.ids, opts),
+      );
+    }
     this.observe(env, auth, options, started);
     return auth;
   }
@@ -1077,7 +1105,7 @@ export class Gate {
     // 2. Re-evaluate the current policy on what will run.
     const fresh = this.evaluateWith(
       runAction,
-      await this.facts(env, runAction, this.freeze(runAction, approval.nonce)),
+      await this.facts(env, runAction, this.freeze(runAction, approval.nonce), "approved"),
     );
     await this.receipt(env, { ...decisionEntry(runAction, null, fresh, "consume"), approval_id: approval.id }, true);
     if (fresh.effect === "deny") {
@@ -1101,7 +1129,11 @@ export class Gate {
       }
     }
     // 3. Reserve limits. Limits that triggered this ask were approved by a human: record without checking.
-    const limited = new Set([...fresh.limited, ...approval.decision.rules]);
+    const limited = new Set([
+      ...fresh.limited,
+      ...approval.decision.rules,
+      ...approval.requirements.filter((r) => r.satisfied).map((r) => r.rule),
+    ]);
     const reserved = await this.reserve(env, runAction, fresh, limited);
     if (reserved === "exceeded") {
       if (depth > 2)
@@ -1196,7 +1228,41 @@ export class Gate {
       }
       ids.push(r.id);
     }
+    if (this.policyValue.invariants.length > 0) {
+      let inv: { ids: string[]; exceeded: boolean };
+      try {
+        inv = await reserveInvariants(
+          env.store,
+          this.policyValue.invariants,
+          action,
+          now,
+          this.reservationTtlMs,
+          approvedLimits,
+        );
+      } catch (e) {
+        await this.releaseAll(env, ids);
+        throw new StoreFailure(e);
+      }
+      ids.push(...inv.ids);
+      if (inv.exceeded) {
+        await this.releaseAll(env, ids);
+        return "exceeded";
+      }
+    }
     return ids;
+  }
+
+  /** Append invariant history; a failure is reported, never thrown (the outcome already happened). */
+  private async remember(write: (options: HistoryOptions) => Promise<void>): Promise<void> {
+    if (this.policyValue.invariants.length === 0) return;
+    try {
+      await write({
+        maxEntries: this.options.invariants?.maxEntries ?? DEFAULT_HISTORY_MAX_ENTRIES,
+        retentionMs: this.options.invariants?.retention ? parseDuration(this.options.invariants.retention) : null,
+      });
+    } catch (e) {
+      this.reportError(new HitlError("hitl.history_failed", "Could not record invariant history", { cause: e }));
+    }
   }
 
   private async releaseAll(env: Env, ids: readonly string[]): Promise<void> {
@@ -1236,6 +1302,9 @@ export class Gate {
           }
         }
         await this.executedReceipt(env, action, approval, ok, error);
+        await this.remember((opts) =>
+          recordToolCall(env.store, this.policyValue.invariants, action, ok, env.clock.now(), this.ids, opts),
+        );
       },
     });
   }

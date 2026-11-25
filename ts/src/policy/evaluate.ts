@@ -1,4 +1,5 @@
 import { type MatchResult, queryPath } from "@viewportai/core";
+import { checkInvariants, type InvariantFacts } from "../invariants/evaluate.js";
 import type { Action, Effect, Grant, Requirement } from "../types.js";
 import { effectRank, type MergedPolicy, type Rule } from "./normalize.js";
 
@@ -10,6 +11,11 @@ export interface Facts {
   grants?: readonly Grant[];
   /** The action digest, so `exact` grants can be checked. */
   actionDigest?: string;
+  /**
+   * Facts for `invariants:`. Without them, `after` and `limit` invariants that apply fail closed. `ownOutcomes`
+   * (default true): a policy allow counts as this call's `allowed` approval outcome for approval selectors.
+   */
+  invariants?: InvariantFacts & { ownOutcomes?: boolean };
 }
 
 export type RuleStatus = "match" | "no_match" | "unknown";
@@ -338,4 +344,88 @@ export function refusal(policyDigest: string, reason: string, risk = 0, rules: s
     },
     [],
   );
+}
+
+/**
+ * Apply invariants to a rule decision. A deny violation denies (`rules: ["invariant:<name>"]`); an ask violation
+ * asks the `default` approver (a human may approve). Grants never bypass invariants. Every invariant appears in the
+ * explain trace.
+ */
+export function applyInvariants(
+  policy: MergedPolicy,
+  action: Action,
+  decision: Decision,
+  facts: Facts,
+  options: EvaluateOptions = {},
+): Decision {
+  if (policy.invariants.length === 0) return decision;
+  const f = facts.invariants ?? {};
+  const self = f.self ?? ((f.ownOutcomes ?? true) && decision.effect === "allow" ? "allowed" : undefined);
+  const results = checkInvariants(policy.invariants, action, { ...f, ...(self ? { self } : {}) });
+  const trace: RuleTrace[] = [
+    ...decision.trace,
+    ...results.map((r) => ({
+      rule: `invariant:${r.name}`,
+      effect: r.effect,
+      status: (r.status === "violated" ? "match" : "no_match") as RuleStatus,
+      applied: r.status === "violated",
+      why: r.status === "violated" ? `violated: ${r.why}` : r.why,
+    })),
+  ];
+  const violated = results.filter((r) => r.status === "violated");
+  const denies = violated.filter((r) => r.effect === "deny");
+  const asks = violated.filter((r) => r.effect === "ask");
+  const ids = (rs: typeof violated) => rs.map((r) => `invariant:${r.name}`);
+  const reason = (r: (typeof violated)[number]) => `Invariant "${r.name}" would be violated: ${r.why}`;
+  const base = decision.toJSON();
+  if (denies.length > 0) {
+    const first = denies[0] as (typeof violated)[number];
+    return new Decision(
+      decision.effect === "deny"
+        ? { ...base, rules: [...base.rules, ...ids(denies)] }
+        : {
+            ...base,
+            effect: "deny",
+            rules: ids(denies),
+            reason: reason(first),
+            requirements: [],
+            edits: false,
+            timeout_ms: null,
+            on_timeout: "deny",
+            limited: [],
+          },
+      trace,
+    );
+  }
+  if (asks.length > 0 && decision.effect !== "deny") {
+    const first = asks[0] as (typeof violated)[number];
+    const requirements = asks.map((r) => ({
+      rule: `invariant:${r.name}`,
+      approver: "default",
+      quorum: 1,
+      satisfied: false,
+    }));
+    const fromAllow = decision.effect === "allow";
+    const timeout = policy.approvers.get("default")?.timeoutMs ?? options.defaultTimeoutMs ?? null;
+    return new Decision(
+      {
+        ...base,
+        effect: "ask",
+        rules: fromAllow ? ids(asks) : [...base.rules, ...ids(asks)],
+        reason: fromAllow ? reason(first) : base.reason,
+        requirements: fromAllow ? requirements : [...base.requirements, ...requirements],
+        edits: fromAllow ? false : base.edits,
+        timeout_ms: fromAllow
+          ? timeout
+          : base.timeout_ms === null
+            ? timeout
+            : timeout === null
+              ? base.timeout_ms
+              : Math.min(base.timeout_ms, timeout),
+        on_timeout: "deny",
+      },
+      trace,
+    );
+  }
+  return new Decision(base, trace);
 }

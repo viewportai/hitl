@@ -6,106 +6,418 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "$schema": { "type": "string" },
-    "version": { "const": 1 },
-    "default": { "$ref": "#/$defs/effect", "description": "Effect when no rule matches. Defaults to deny." },
+    "$schema": {
+      "type": "string"
+    },
+    "version": {
+      "const": 1
+    },
+    "default": {
+      "$ref": "#/$defs/effect",
+      "description": "Effect when no rule matches. Defaults to deny."
+    },
     "approvers": {
       "type": "object",
-      "propertyNames": { "$ref": "#/$defs/name" },
-      "additionalProperties": { "$ref": "#/$defs/approver" }
-    },
-    "risk": { "type": "array", "items": { "$ref": "#/$defs/name" }, "uniqueItems": true, "description": "Named risk scorers registered in code." },
-    "rules": {
-      "type": "object",
-      "propertyNames": { "$ref": "#/$defs/name" },
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
       "additionalProperties": {
-        "if": { "type": "string" },
-        "then": { "$ref": "#/$defs/effect" },
-        "else": { "$ref": "#/$defs/rule" }
+        "$ref": "#/$defs/approver"
       }
     },
-    "tests": { "type": "array", "items": { "$ref": "#/$defs/test" } }
+    "risk": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/name"
+      },
+      "uniqueItems": true,
+      "description": "Named risk scorers registered in code."
+    },
+    "rules": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "additionalProperties": {
+        "if": {
+          "type": "string"
+        },
+        "then": {
+          "$ref": "#/$defs/effect"
+        },
+        "else": {
+          "$ref": "#/$defs/rule"
+        }
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/test"
+      }
+    },
+    "invariants": {
+      "type": "array",
+      "description": "invariant/v1 documents enforced before each action (runtime). followed_by is rejected by HITL (hitl.invariant_not_enforceable). The shared schema moves to core (schemas/invariant/v1.json).",
+      "items": {
+        "$ref": "#/$defs/invariant"
+      }
+    }
   },
   "$defs": {
-    "name": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:*?-]*$", "maxLength": 128 },
-    "effect": { "enum": ["allow", "ask", "deny"] },
-    "duration": { "type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$" },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:*?-]*$",
+      "maxLength": 128
+    },
+    "effect": {
+      "enum": [
+        "allow",
+        "ask",
+        "deny"
+      ]
+    },
+    "duration": {
+      "type": "string",
+      "pattern": "^[0-9]+(ms|s|m|h|d)$"
+    },
     "toolPattern": {
-      "if": { "type": "array" },
-      "then": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
-      "else": { "type": "string", "minLength": 1 }
+      "if": {
+        "type": "array"
+      },
+      "then": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minItems": 1
+      },
+      "else": {
+        "type": "string",
+        "minLength": 1
+      }
     },
     "approverRef": {
-      "if": { "type": "array" },
-      "then": { "type": "array", "items": { "$ref": "#/$defs/name" }, "minItems": 1, "uniqueItems": true },
-      "else": { "$ref": "#/$defs/name" }
+      "if": {
+        "type": "array"
+      },
+      "then": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/name"
+        },
+        "minItems": 1,
+        "uniqueItems": true
+      },
+      "else": {
+        "$ref": "#/$defs/name"
+      }
     },
     "approver": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["channel"],
+      "required": [
+        "channel"
+      ],
       "properties": {
-        "channel": { "type": "string", "minLength": 1 },
-        "to": { "type": "string", "description": "Destination. A value starting with $ is a JSONPath over the action." },
-        "members": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
-        "quorum": { "type": "integer", "minimum": 1 },
-        "timeout": { "$ref": "#/$defs/duration" },
-        "on_timeout": { "enum": ["deny", "allow"] },
-        "self_approval": { "type": "boolean" },
-        "escalate": { "$ref": "#/$defs/name" }
+        "channel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "to": {
+          "type": "string",
+          "description": "Destination. A value starting with $ is a JSONPath over the action."
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "quorum": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "on_timeout": {
+          "enum": [
+            "deny",
+            "allow"
+          ]
+        },
+        "self_approval": {
+          "type": "boolean"
+        },
+        "escalate": {
+          "$ref": "#/$defs/name"
+        }
       }
     },
     "limit": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["max", "per"],
+      "required": [
+        "max",
+        "per"
+      ],
       "properties": {
-        "max": { "type": "number", "minimum": 0 },
-        "per": { "$ref": "#/$defs/duration" },
-        "sum": { "type": "string", "pattern": "^\\$" },
-        "by": { "type": "string", "pattern": "^\\$" },
-        "unit": { "enum": ["usd", "count", "units"] }
+        "max": {
+          "type": "number",
+          "minimum": 0
+        },
+        "per": {
+          "$ref": "#/$defs/duration"
+        },
+        "sum": {
+          "type": "string",
+          "pattern": "^\\$"
+        },
+        "by": {
+          "type": "string",
+          "pattern": "^\\$"
+        },
+        "unit": {
+          "enum": [
+            "usd",
+            "count",
+            "units"
+          ]
+        }
       }
     },
     "rule": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "allow": { "$ref": "#/$defs/toolPattern" },
-        "ask": { "$ref": "#/$defs/toolPattern" },
-        "deny": { "$ref": "#/$defs/toolPattern" },
-        "when": { "description": "Core matcher over {args, actor, resource, tenant, context, risk}." },
-        "unless": { "description": "Core matcher over the same document." },
-        "limit": { "$ref": "#/$defs/limit" },
-        "reason": { "type": "string" },
-        "approver": { "$ref": "#/$defs/approverRef" },
-        "quorum": { "type": "integer", "minimum": 1 },
-        "timeout": { "$ref": "#/$defs/duration" },
-        "on_timeout": { "enum": ["deny", "allow"] },
-        "edits": { "type": "boolean" }
+        "allow": {
+          "$ref": "#/$defs/toolPattern"
+        },
+        "ask": {
+          "$ref": "#/$defs/toolPattern"
+        },
+        "deny": {
+          "$ref": "#/$defs/toolPattern"
+        },
+        "when": {
+          "description": "Core matcher over {args, actor, resource, tenant, context, risk}."
+        },
+        "unless": {
+          "description": "Core matcher over the same document."
+        },
+        "limit": {
+          "$ref": "#/$defs/limit"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "approver": {
+          "$ref": "#/$defs/approverRef"
+        },
+        "quorum": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "on_timeout": {
+          "enum": [
+            "deny",
+            "allow"
+          ]
+        },
+        "edits": {
+          "type": "boolean"
+        }
       }
     },
     "test": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["action", "expect"],
+      "required": [
+        "action",
+        "expect"
+      ],
       "properties": {
-        "name": { "type": "string" },
-        "action": { "$ref": "https://getviewport.com/schemas/hitl/action/v1.json" },
-        "facts": { "type": "object" },
+        "name": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "https://getviewport.com/schemas/hitl/action/v1.json"
+        },
+        "facts": {
+          "type": "object"
+        },
         "expect": {
-          "if": { "type": "string" },
-          "then": { "$ref": "#/$defs/effect" },
+          "if": {
+            "type": "string"
+          },
+          "then": {
+            "$ref": "#/$defs/effect"
+          },
           "else": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["effect"],
+            "required": [
+              "effect"
+            ],
             "properties": {
-              "effect": { "$ref": "#/$defs/effect" },
-              "rules": { "type": "array", "items": { "type": "string" } },
-              "approvers": { "type": "array", "items": { "type": "string" } }
+              "effect": {
+                "$ref": "#/$defs/effect"
+              },
+              "rules": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "approvers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
             }
           }
+        }
+      }
+    },
+    "approvalStatus": {
+      "enum": [
+        "allowed",
+        "approved",
+        "denied",
+        "expired",
+        "cancelled"
+      ]
+    },
+    "selector": {
+      "type": "object",
+      "description": "{ tool, args?, ok? } | { approval: { tool?, status? } } | { event, where? }",
+      "properties": {
+        "tool": {
+          "$ref": "#/$defs/toolPattern"
+        },
+        "args": {},
+        "ok": {
+          "type": "boolean"
+        },
+        "approval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tool": {
+              "$ref": "#/$defs/toolPattern"
+            },
+            "status": {
+              "if": {
+                "type": "array"
+              },
+              "then": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/approvalStatus"
+                },
+                "minItems": 1
+              },
+              "else": {
+                "$ref": "#/$defs/approvalStatus"
+              }
+            }
+          }
+        },
+        "event": {
+          "type": "string",
+          "minLength": 1
+        },
+        "where": {}
+      },
+      "additionalProperties": false
+    },
+    "invariant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "each": {
+          "$ref": "#/$defs/selector"
+        },
+        "after": {
+          "$ref": "#/$defs/selector"
+        },
+        "not_after": {
+          "$ref": "#/$defs/selector"
+        },
+        "followed_by": {
+          "type": "object"
+        },
+        "never": {
+          "$ref": "#/$defs/selector"
+        },
+        "limit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "max"
+          ],
+          "properties": {
+            "max": {
+              "type": "number",
+              "minimum": 0
+            },
+            "by": {
+              "type": "string",
+              "pattern": "^\\$"
+            },
+            "sum": {
+              "type": "string",
+              "pattern": "^\\$"
+            },
+            "per": {
+              "$ref": "#/$defs/duration"
+            }
+          }
+        },
+        "same": {
+          "if": {
+            "type": "array"
+          },
+          "then": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\$"
+            },
+            "minItems": 1
+          },
+          "else": {
+            "type": "string",
+            "pattern": "^\\$"
+          }
+        },
+        "scope": {
+          "enum": [
+            "thread",
+            "session",
+            "actor",
+            "tenant"
+          ]
+        },
+        "effect": {
+          "enum": [
+            "deny",
+            "ask"
+          ]
         }
       }
     }

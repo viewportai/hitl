@@ -389,7 +389,7 @@ async def test_receipt_failures_fail_closed_before_execution() -> None:
 async def test_executed_receipt_loss_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     errors: list[str] = []
     store = hitl.MemoryStore()
-    gate, _ = gate_with({"x": "allow"}, receipts=store.receipts, on_error=lambda e: errors.append(e.code))
+    gate, clock = gate_with({"x": "allow"}, receipts=store.receipts, on_error=lambda e: errors.append(e.code))
     auth = await gate.authorize({"tool": "x"})
     assert auth.granted
 
@@ -397,13 +397,13 @@ async def test_executed_receipt_loss_is_reported(monkeypatch: pytest.MonkeyPatch
         raise OSError("disk full")
 
     monkeypatch.setattr(store.receipts, "append", fail)
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-    await auth.succeeded()
+    task = asyncio.ensure_future(auth.succeeded())
+    while not task.done():  # the retry backoff waits on the fake clock: drive it
+        if clock.pending:
+            clock.advance(10_000)
+        await asyncio.sleep(0)
+    await task
     assert "hitl.receipt_lost" in errors
-
-
-async def _no_sleep(*_: Any) -> None:
-    return None
 
 
 async def test_trusted_resume_is_recorded() -> None:

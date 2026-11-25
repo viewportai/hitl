@@ -70,6 +70,15 @@ export interface GateOptions {
   defaultTimeout?: string;
   /** How long a limit reservation lives if the process dies before commit. Default `15m`. */
   reservationTtl?: string;
+  /** Invariant enforcement: history bounds and whether the gate's own outcomes satisfy approval selectors. */
+  invariants?: {
+    /** Events kept per scope; the oldest are dropped. Default 10000. */
+    maxEntries?: number;
+    /** Drop history older than this Duration (`30d`). Default: keep by count only. */
+    retention?: string;
+    /** A policy allow counts as this call's `allowed` approval outcome. Default true. */
+    ownApprovals?: boolean;
+  };
   /** Wait-mode polling bounds when the store cannot push. */
   pollMs?: { min: number; max: number };
 }

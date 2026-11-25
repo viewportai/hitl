@@ -1235,6 +1235,34 @@ Recorded here because the build found better shapes than the design text; each k
       is not visible inside `toolApproval`). `responses()` answers only requests without a tool result, strips
       client-sent approval responses and writes the store's decision. `uiChannel()` moves to v0.2.
 
+12. **Invariants** (additive, packages lead approved; one document shared with Evals `expect.invariants`, schema
+    `invariant/v1` owned by core). Policies gain a top-level `invariants:` list of temporal rules enforced before
+    each side effect, at authorize and again at consume/redeem with fresh history:
+    ```yaml
+    invariants:
+      - name: one charge per booking
+        each: { tool: charge_card }
+        limit: { max: 1, by: $.args.booking_id }
+      - name: no sms without a grant
+        each: { tool: send_sms }
+        after: { tool: record_grant }
+        same: { $.args.customer_id: $.args.customer_id }
+        effect: ask                # default deny
+    ```
+    Operators `never`, `after`, `not_after`, `limit { max, by?, per?, sum? }`; `same` (string, list or map),
+    `scope` (`thread | session | actor | tenant`, default thread), `effect` (`deny | ask`). `followed_by` cannot be
+    enforced before the fact: a load error in HITL (`invariant_not_enforceable`), asserted after the run by Evals.
+    Decisions name `invariant:<name>`. Fail closed: missing scope key, unresolved `same`/`by` paths (also when both
+    sides lack the path), non-numeric `sum`, unavailable history. Limit invariants count through atomic limit
+    reservations; `after`/`not_after` read a `HistoryStore` that records only the paths invariants reference,
+    bounded per scope (`max_entries`, default 10,000, plus optional retention). Windows: `now - per <= at <= now`.
+    HITL counts its own allow and consumed approvals as `allowed`/`approved` approval events, exactly the events it
+    emits into trajectories, so Evals and HITL see the same facts. Shared conformance vectors in
+    `spec/conformance/invariants/` give the same verdict in both packages.
+13. `gate.redeem(action)` redeems an existing approval and never creates one (`hitl.not_approved`); execution
+    wrappers use it, so tampered args are refused without notifying approvers. One `approval` event per outcome
+    (deduplicated by adapter, scope, tool, call id and status); `tool_call_id` comes from core `currentSpanId()`.
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1244,8 +1272,10 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] DESIGN.md approved (api-designer reviewed)
 - [x] TS: policy engine, lifecycle, memory store, receipts chain on real @viewportai/core (45 tests)
 - [x] TS: Gate, consume, grants, edits, approvers, sqlite/postgres stores, channels (cli, slack, webhook, web), crypto, events, otel, testing, CLI, index (192 tests, 90.8% stmts; `who-can` deferred)
-- [ ] Python: full core surface (parity with TS)
-- [ ] Conformance vectors: policy-eval, policy-invalid, digest, lifecycle, receipts, signatures written; TS green (92); Python pending
+- [x] Python: full core surface (parity with TS; 205 tests, 94%)
+- [x] TS: invariants + HistoryStore (285 tests)
+- [ ] Python: invariants + HistoryStore
+- [ ] Conformance vectors: policy-eval, policy-invalid, digest, lifecycle, receipts, signatures written; TS and Python green (92 shared, 0 divergence); invariants vectors TS green
 - [x] Infra: Makefile, hygiene files, CI, release-please (scripts: conformance done; examples/docs runners in the docs phase)
 - [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk (53 tests, real SDKs, fakes)
 - [ ] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (if clean)

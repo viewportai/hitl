@@ -1,0 +1,124 @@
+/**
+ * Runtime enforcement of `invariant/v1` before an action runs. Pure: the gate loads the facts (scope history,
+ * limit usage) and this decides. Every unknown fails closed: a missing scope key, an unresolved `same` or `by` path,
+ * or unavailable usage is a violation.
+ */
+
+import { deepEqual, queryPath } from "@viewportai/core";
+import type { Action } from "../types.js";
+import type { CompiledInvariant, EventDoc, InvariantScope } from "./schema.js";
+
+export interface InvariantFacts {
+  /** Prior events per scope, oldest first. A scope that is absent means the action has no key for it. */
+  history?: Readonly<Partial<Record<InvariantScope, readonly EventDoc[]>>>;
+  /** Executed guarded events already counted for each `limit` invariant, in this action's partition and window. */
+  usage?: Readonly<Record<string, number>>;
+  /**
+   * HITL's own outcome for this call (`allowed` for a policy allow, `approved` at consume), which satisfies
+   * approval selectors for this call id.
+   */
+  self?: "allowed" | "approved";
+}
+
+export interface InvariantResult {
+  name: string;
+  kind: CompiledInvariant["kind"];
+  effect: "deny" | "ask";
+  status: "pass" | "violated" | "not_applicable";
+  why: string;
+}
+
+/** The event document an Action is matched as (a `tool_call` event). */
+export function actionEvent(action: Action): EventDoc {
+  return {
+    type: "tool_call",
+    tool_name: action.tool,
+    tool: action.tool,
+    args: action.args ?? {},
+    ok: true,
+    ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
+  };
+}
+
+/** One path resolved on an event; `undefined` when it selects nothing (or several nodes). */
+export function resolvePath(doc: EventDoc, path: string): unknown {
+  const nodes = queryPath(
+    doc.tool_name !== undefined && doc.tool === undefined ? { ...doc, tool: doc.tool_name } : doc,
+    path,
+  );
+  return nodes.length === 1 ? nodes[0] : undefined;
+}
+
+/** Check every invariant for one guarded action. */
+export function checkInvariants(
+  invariants: readonly CompiledInvariant[],
+  action: Action,
+  facts: InvariantFacts = {},
+): InvariantResult[] {
+  const guarded = actionEvent(action);
+  return invariants.map((inv) => {
+    const r = (status: InvariantResult["status"], why: string): InvariantResult => ({
+      name: inv.name,
+      kind: inv.kind,
+      effect: inv.effect,
+      status,
+      why,
+    });
+    if (inv.tenant !== undefined && action.tenant !== inv.tenant)
+      return r("not_applicable", `only for tenant ${inv.tenant}`);
+    if (inv.kind === "followed_by") return r("not_applicable", "followed_by is checked after the run (Viewport Evals)");
+    if (inv.kind === "never") {
+      const t = inv.target?.test(guarded) ?? "fail";
+      return t === "fail"
+        ? r("pass", "")
+        : r("violated", t === "unknown" ? "might match a never selector (undecidable)" : "matches a never selector");
+    }
+    if ((inv.each?.test(guarded) ?? "fail") === "fail") return r("not_applicable", "");
+    if (inv.kind === "limit") {
+      const l = inv.limit;
+      if (!l) return r("violated", "invalid limit");
+      if (l.by !== undefined && resolvePath(guarded, l.by) === undefined)
+        return r("violated", `${l.by} resolves nothing on this action`);
+      const amount = invariantAmount(inv, action);
+      if (amount === undefined) return r("violated", `${l.sum} is not a non-negative number on this action`);
+      const used = facts.usage?.[inv.name];
+      if (used === undefined) return r("violated", `no ${inv.scope} key for this action, or usage unavailable`);
+      return used + amount > l.max
+        ? r("violated", `would be ${used + amount} of at most ${l.max}${l.per ? ` per ${l.per}` : ""}`)
+        : r("pass", `${used + amount} of ${l.max}`);
+    }
+    // after / not_after
+    const history = facts.history?.[inv.scope];
+    if (history === undefined) return r("violated", `no ${inv.scope} key for this action`);
+    const want = inv.same.map((p) => resolvePath(guarded, p.guarded));
+    const missing = inv.same.find((_, i) => want[i] === undefined);
+    if (missing !== undefined) return r("violated", `${missing.guarded} resolves nothing on this action`);
+    const self: EventDoc[] = facts.self
+      ? [
+          {
+            type: "approval",
+            tool_name: action.tool,
+            ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
+            status: facts.self,
+          },
+        ]
+      : [];
+    const found = [...history, ...self].some(
+      (e) =>
+        inv.target?.test(e) === "pass" &&
+        inv.same.every((p, i) => {
+          const v = resolvePath(e, p.other);
+          return v !== undefined && deepEqual(v, want[i]);
+        }),
+    );
+    if (inv.kind === "not_after") return found ? r("violated", "a matching earlier event exists") : r("pass", "");
+    return found ? r("pass", "") : r("violated", "no matching earlier event");
+  });
+}
+
+/** What this action adds to a `limit` invariant: 1, or the `sum` path's value (undefined when not a number >= 0). */
+export function invariantAmount(inv: CompiledInvariant, action: Action): number | undefined {
+  if (!inv.limit?.sum) return 1;
+  const v = resolvePath(actionEvent(action), inv.limit.sum);
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+}

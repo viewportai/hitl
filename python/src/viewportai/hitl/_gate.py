@@ -32,6 +32,7 @@ from viewportai.core import (
     UlidIds,
     ViewportError,
     compile_matcher,
+    current_span_id,
     iso_timestamp,
     parse_duration,
     tool_middleware,
@@ -40,6 +41,7 @@ from viewportai.core import (
 from viewportai.core import tool as core_tool
 
 from ._authorization import Authorization
+from ._clock import ClockTimeout, sleep_on, within
 from ._conflict import Conflict
 from ._digest import FrozenArgs, action_digest, freeze_args, match_digest
 from ._errors import HitlError
@@ -252,7 +254,7 @@ class Gate:
         self._receipts_required = receipts_required
         self._mode: GateMode = mode
         self._identities = identities
-        self._scorer_timeout_s = scorer_timeout_ms / 1000
+        self._scorer_timeout_ms = scorer_timeout_ms
         self._redact = redact
         self._deny_message = deny_message
         self._on_error = on_error
@@ -266,6 +268,7 @@ class Gate:
         self._fake = _fake
         self._decided_hooks: list[Callable[[Approval], object]] = [on_decided] if on_decided else []
         self._warned: set[str] = set()
+        self._observed: dict[tuple[str, ...], None] = {}
         self._terminal: Channel | bool | None = False
         self._receipt_log = self._make_receipts(receipts)
         self._policy = self._load_policy()
@@ -404,7 +407,7 @@ class Gate:
             }
         )
 
-    async def _score(self, action: Action) -> int:
+    async def _score(self, action: Action, clock: Clock) -> int:
         total: float = action.risk if action.risk is not None else 0
         for name in self._policy.risk:
             fn = self._scorers.get(name)
@@ -415,11 +418,12 @@ class Gate:
                 total += 100
                 continue
             try:
-                if inspect.iscoroutinefunction(fn):
-                    v = await asyncio.wait_for(cast("Awaitable[object]", fn(action)), self._scorer_timeout_s)
-                else:
-                    v = await asyncio.wait_for(asyncio.to_thread(fn, action), self._scorer_timeout_s)
-                    v = await _maybe(v)
+                work: Awaitable[object] = (
+                    cast("Awaitable[object]", fn(action))
+                    if inspect.iscoroutinefunction(fn)
+                    else asyncio.to_thread(fn, action)
+                )
+                v = await _maybe(await within(clock, self._scorer_timeout_ms, work))
                 ok = isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
                 total += cast("float", v) if ok else 100
             except (asyncio.CancelledError, KeyboardInterrupt):
@@ -469,7 +473,7 @@ class Gate:
         """Policy only: loads facts (limit usage, grants), then runs the pure engine. Store failures deny."""
         env = self._env()
         a = self._normalize(action)
-        a = a.model_copy(update={"risk": await self._score(a)})
+        a = a.model_copy(update={"risk": await self._score(a, env.clock)})
         try:
             frozen = self._freeze(a, None)
         except ViewportError as e:
@@ -480,6 +484,34 @@ class Gate:
             return refusal(self._policy.digest, "The approval store is unavailable", a.risk or 0)
 
     # ---------------------------------------------------------------- authorize
+
+    async def redeem(
+        self,
+        action: Action | Mapping[str, Any],
+        *,
+        key: str | None = None,
+        adapter: str | None = None,
+        scope: str | None = None,
+        input_schema: Mapping[str, Any] | None = None,
+        sink: SinkLike | None = None,
+        tool_call_id: str | None = None,
+    ) -> Authorization:
+        """The execution-time check for adapters with a native approval step: like ``authorize`` with
+        ``consume=True``, but it only redeems an approval that already exists for this exact action and never creates
+        one. Args tampered with after approval are refused (``hitl.not_approved``) without a new pending approval or
+        a channel notification. Allowed actions still pass (and reserve limits); denied ones are refused."""
+        return await self.authorize(
+            action,
+            wait=False,
+            key=key,
+            adapter=adapter,
+            scope=scope,
+            consume=True,
+            create=False,
+            input_schema=input_schema,
+            sink=sink,
+            tool_call_id=tool_call_id,
+        )
 
     async def authorize(
         self,
@@ -494,6 +526,8 @@ class Gate:
         trace: Mapping[str, Any] | None = None,
         input_schema: Mapping[str, Any] | None = None,
         sink: SinkLike | None = None,
+        create: bool = True,
+        tool_call_id: str | None = None,
     ) -> Authorization:
         """The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never
         raises for denied, expired or pending outcomes. Raises ``HitlError("hitl.key_required")`` in suspend mode
@@ -515,6 +549,7 @@ class Gate:
             resume=dict(resume) if resume is not None else None,
             trace=dict(trace) if trace is not None else None,
             input_schema=input_schema,
+            create=create,
         )
         attrs: dict[str, Any] = {"gen_ai.tool.name": a0.tool, "viewport.hitl.policy_digest": self._policy.digest}
         if a0.call_id is not None:
@@ -539,13 +574,24 @@ class Gate:
                 )
             if auth.code:
                 sp.record_error(auth.code)
-        self._observe(env, auth, consume=consume, sink=sink)
+        self._observe(env, auth, opts, sink=sink, tool_call_id=tool_call_id or current_span_id())
         return auth
 
-    def _observe(self, env: _Env, auth: Authorization, *, consume: bool, sink: SinkLike | None) -> None:
+    def _observe(
+        self, env: _Env, auth: Authorization, opts: _Opts, *, sink: SinkLike | None, tool_call_id: str | None
+    ) -> None:
         """One event per gated action at its outcome; the execution point owns it when a hook only checked."""
-        if auth.status == "pending" or (not consume and auth.granted):
+        if auth.status == "pending" or (not opts.consume and auth.granted):
             return
+        # A hook and an execution wrapper can both reach the same outcome for one call: report it once. Keyed by
+        # status too, so a later grant is never hidden behind an earlier refusal.
+        if auth.action.call_id is not None:
+            seen = (opts.adapter or "gate", opts.scope or "-", auth.action.tool, auth.action.call_id, auth.status)
+            if seen in self._observed:
+                return
+            self._observed[seen] = None
+            if len(self._observed) > 4096:
+                del self._observed[next(iter(self._observed))]
         approval = auth.approval
         wait_ms = (
             max(0.0, parse_iso(approval.decided_at) - parse_iso(approval.requested_at))
@@ -556,6 +602,7 @@ class Gate:
             emit_approval(
                 tool=auth.action.tool,
                 call_id=auth.action.call_id,
+                tool_call_id=tool_call_id,
                 status=auth.status,
                 decision=auth.decision,
                 approval=approval,
@@ -626,7 +673,7 @@ class Gate:
                     env, self._decision_entry(a0, None, d, "authorize", "hitl.invalid_args"), required=False
                 )
                 return self._refuse(a0, d, "hitl.invalid_args", d.reason)
-        a0 = a0.model_copy(update={"risk": await self._score(a0)})
+        a0 = a0.model_copy(update={"risk": await self._score(a0, env.clock)})
         discriminator = (
             None if a0.call_id is not None else f"key:{opts.key}" if opts.key is not None else self._ids.next("nonce")
         )
@@ -660,6 +707,13 @@ class Gate:
             )
             key = f"{base_key}:{frozen.digest}"
             approval = await self._find_current(env, key)
+            if approval is None and not opts.create:
+                return self._refuse(
+                    action,
+                    decision,
+                    "hitl.not_approved",
+                    "Not approved: no approval exists for this exact action (were the args changed after approval?)",
+                )
             if approval is None:
                 created = await self._io(
                     env.store.create_or_get(self._new_approval(env, action, frozen, decision, key, opts))
@@ -815,7 +869,14 @@ class Gate:
             if env.fake is None and approver.kind == "human":
                 request = await self._with_links(request)
             try:
-                result = await approver.review(request, ApproverContext(current, wait, self._channels))
+                # An approver (a terminal prompt, a slow code check) never outlives the approval: past expiry the
+                # request is deferred and lazy expiry decides.
+                until_expiry = parse_iso(current.expires_at) - env.clock.now()
+                result = await within(
+                    env.clock, until_expiry, approver.review(request, ApproverContext(current, wait, self._channels))
+                )
+            except ClockTimeout:
+                result = Deferred()
             except (asyncio.CancelledError, KeyboardInterrupt):
                 raise
             except Exception as e:
@@ -925,7 +986,7 @@ class Gate:
                     ms = max(1.0, min(delay, until_expiry + 1 if until_expiry > 0 else 1))
                     if watcher is not None and pending_next is None:
                         pending_next = asyncio.ensure_future(anext(watcher))
-                    waits: set[asyncio.Future[Any]] = {asyncio.ensure_future(asyncio.sleep(ms / 1000))}
+                    waits: set[asyncio.Future[Any]] = {asyncio.ensure_future(sleep_on(env.clock, ms))}
                     if pending_next is not None:
                         waits.add(pending_next)
                     done, rest = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
@@ -1203,7 +1264,7 @@ class Gate:
                     err.__cause__ = e
                     self._report(err)
                     return
-                await asyncio.sleep(0.025 * 4**attempt)
+                await sleep_on(env.clock, 25 * 4**attempt)
 
     # ---------------------------------------------------------------- receipts
 
@@ -1662,6 +1723,7 @@ class _Opts:
     resume: dict[str, Any] | None
     trace: dict[str, Any] | None
     input_schema: Mapping[str, Any] | None
+    create: bool = True
     span: SpanLike = NOOP
     limit_tries: int = 0
 

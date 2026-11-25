@@ -1,3 +1,4 @@
+import type { EventDoc } from "../invariants/schema.js";
 import type { Receipt } from "../receipts/chain.js";
 import type { Approval, ApprovalStatus, Grant } from "../types.js";
 
@@ -80,8 +81,34 @@ export interface ReceiptStore {
   read(fromSeq?: number): AsyncIterable<Receipt>;
 }
 
+/** One remembered event for invariant enforcement: only the projection of the paths invariants reference. */
+export interface HistoryEntry {
+  id: string;
+  /** `<tenant or ->|<scope kind>:<key>`, e.g. `acme|thread:t-9`. */
+  scope: string;
+  /** Epoch ms from the gate's clock. */
+  at: number;
+  /** A `tool_call` or `approval` event projection: type, tool_name, call_id, status, referenced args. */
+  event: EventDoc;
+}
+
+export interface HistoryAppendOptions {
+  now: number;
+  /** Drop entries older than this many ms (null: keep by count only). */
+  retentionMs: number | null;
+  /** Keep at most this many entries per scope; the oldest are dropped. */
+  maxEntries: number;
+}
+
+/** Per-scope event history for `after` invariants. Bounded by retention and a per-scope cap. */
+export interface HistoryStore {
+  appendHistory(entry: HistoryEntry, options: HistoryAppendOptions): Promise<void>;
+  /** Entries of one scope, oldest first (by `at`, then insertion). */
+  readHistory(scope: string): Promise<HistoryEntry[]>;
+}
+
 /** What `Gate({ store })` takes. `hitl.sqlite()`, `postgres()` and `memory()` implement all of it. */
-export interface HitlStore extends ApprovalStore, LimitStore, GrantStore {
+export interface HitlStore extends ApprovalStore, LimitStore, GrantStore, HistoryStore {
   readonly name: string;
   /** Receipts in the same database, when the store offers it. */
   readonly receipts?: ReceiptStore;

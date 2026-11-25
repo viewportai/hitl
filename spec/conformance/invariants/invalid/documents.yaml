@@ -1,0 +1,34 @@
+name: invalid invariant documents
+# invariant/v1 load errors (shared). HITL-only errors (followed_by) live in policy-invalid.
+cases:
+  - name: two operators
+    invariants: [{ name: x, each: { tool: a }, after: { tool: b }, never: { tool: c } }]
+    issues: [{ path: "invariants[0]", code: operator_ambiguous }]
+  - name: no operator
+    invariants: [{ name: x, each: { tool: a } }]
+    issues: [{ path: "invariants[0]", code: operator_missing }]
+  - name: duplicate names
+    invariants: [{ name: x, never: { tool: a } }, { name: x, never: { tool: b } }]
+    issues: [{ path: "invariants[1].name", code: duplicate_name }]
+  - name: after without each
+    invariants: [{ name: x, after: { tool: b } }]
+    issues: [{ path: "invariants[0].each", code: required }]
+  - name: ok on an approval selector
+    invariants: [{ name: x, each: { tool: a }, after: { approval: { status: approved }, ok: true } }]
+    issues: [{ path: "invariants[0].after.ok", code: ok_not_allowed }]
+  - name: bad status, path and duration
+    invariants:
+      - { name: x, each: { tool: a }, after: { approval: { status: maybe } } }
+      - { name: y, each: { tool: a }, limit: { max: 1, by: args.id, per: 1 hour } }
+    issues:
+      - { path: "invariants[0].after.approval.status", code: enum }
+      - { path: "invariants[1].limit.by", code: path_invalid }
+      - { path: "invariants[1].limit.per", code: duration_invalid }
+  - name: unknown keys
+    invariants: [{ name: x, never: { tool: a, argz: {} }, scope: galaxy }]
+    issues:
+      - { path: "invariants[0].never.argz", code: unknown_key }
+      - { path: "invariants[0].scope", code: enum }
+  - name: same map with bad paths
+    invariants: [{ name: x, each: { tool: a }, after: { tool: b }, same: { args.id: $.args.id } }]
+    issues: [{ path: "invariants[0].same[\"args.id\"]", code: path_invalid }]

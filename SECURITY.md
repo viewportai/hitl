@@ -1,22 +1,28 @@
 # Security policy
 
-Please report vulnerabilities privately through GitHub security advisories on `viewportai/hitl`, not in public
-issues. We aim to acknowledge reports within three working days.
+`@viewportai/hitl` and `viewport-hitl` put policy and human approval between an agent and its side effects. We
+treat anything that lets an action run without a valid approval as a security issue: approval bypasses, replay of
+approvals, a mismatch between approved and executed arguments, races on decisions, spoofed Slack or webhook
+callbacks, and any path that fails open (errors, timeouts or unknown results that allow).
 
-This package exists to stop agent side effects that nobody approved, so anything that lets an action run without a
-valid approval is a vulnerability.
+## Reporting a vulnerability
 
-In scope:
+Please do not open a public issue.
 
-- Approval bypass: an action executes without an approval, or after a denial, expiry or revocation.
-- Replay of approvals: an approval or link token used more than once, or on a different action, tenant or call.
-- Digest mismatch between the arguments that were approved and the arguments that were executed.
-- Races in decide and consume: double consume, lost updates, or a decision that survives a competing transition.
-- Self-approval, non-member approval or quorum miscounting.
-- Webhook or Slack signature spoofing: signature checks that are not over the raw body, are not constant-time,
-  skip the timestamp window, or accept replays.
-- Signed link forgery or tampering.
-- Anything that fails open: errors, timeouts, unknown results, store failures or missing approvers that allow
-  instead of deny.
-- Tampering with receipts that `verify` does not detect.
-- Secrets leaking into receipts, logs or channel messages.
+Report it privately through GitHub: open the **Security** tab of
+[github.com/viewportai/hitl](https://github.com/viewportai/hitl/security) and choose **Report a vulnerability**.
+If you can't use GitHub, email **hello@getviewport.com** with "security" in the subject.
+
+Include what you can: the affected version or commit, a description, steps or a proof of concept, and the impact
+you see. We acknowledge reports within 3 business days and keep you updated until a fix ships. We credit
+reporters in the release notes unless you prefer otherwise.
+
+## Supported versions
+
+Security fixes land on the latest minor release.
+
+## Scope
+
+In scope: both packages (policy engine, gate, approval lifecycle, stores, channels and their signature
+verification, receipts, adapters, CLI) and the schemas in `spec/`. Out of scope: vulnerabilities in the agent
+frameworks themselves, and deployments that disable verification on purpose (for example `trust_resume`).

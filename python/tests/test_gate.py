@@ -663,3 +663,51 @@ def test_fake_gate_records() -> None:
     gate = fake_gate({"x": "ask"}, answer="deny")
     assert gate.sync.authorize({"tool": "x"}).status == "denied"
     assert gate.approvals.denied("x")
+
+
+async def test_redeem_never_creates_and_reports_once() -> None:
+    inbox = Inbox()
+    sink = collect()
+    policy = {
+        "approvers": {"finance": {"channel": "inbox"}},
+        "rules": {"close": {"ask": "close_account", "approver": "finance"}, "get": {"allow": "get_x"}},
+    }
+    gate, _ = gate_with(policy, channels=[inbox], sink=sink)
+    action = {"tool": "close_account", "call_id": "r1", "args": {"id": "A"}}
+    hook = await gate.authorize(action, wait=False, consume=False)
+    assert hook.approval is not None
+    await gate.respond(hook.approval.id, hitl.approve(by="inbox:u"))
+    tampered = await gate.redeem({**action, "args": {"id": "B"}})
+    assert tampered.status == "denied" and tampered.code == "hitl.not_approved"
+    assert len(inbox.requests) == 1
+    assert len((await gate.store.list()).items) == 1
+    assert (await gate.redeem(action)).status == "approved"
+    assert (await gate.redeem({"tool": "get_x", "call_id": "r2"})).status == "allowed"
+    assert (await gate.redeem({"tool": "nope", "call_id": "r3"})).status == "denied"
+    statuses = [e.model_dump()["status"] for e in sink.events if e.model_dump().get("call_id") == "r1"]
+    assert statuses == ["denied", "approved"]
+
+
+async def test_a_refusal_is_reported_once_across_hook_and_wrapper() -> None:
+    sink = collect()
+    gate, _ = gate_with({"x": "allow"}, sink=sink)
+    await gate.authorize({"tool": "nope", "call_id": "x1"}, consume=False, adapter="a", scope="s")
+    await gate.redeem({"tool": "nope", "call_id": "x1"}, adapter="a", scope="s")
+    assert len(sink.events) == 1
+
+
+async def test_approval_events_carry_the_tool_call_id() -> None:
+    from viewportai.core import trace
+
+    @tool
+    async def lookup(n: int) -> int:
+        return n
+
+    gate, _ = gate_with({"lookup": "allow"})
+    gated = gate.wrap(lookup)
+    async with trace() as t:
+        await gated.execute({"n": 1}, ToolContext(call_id="c1"))
+    events = t.trajectory.events
+    call = next(e for e in events if e.type == "tool_call")
+    approval = next(e for e in events if e.type == "approval")
+    assert approval.model_dump()["tool_call_id"] == call.id

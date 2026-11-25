@@ -18,6 +18,7 @@ def emit_approval(
     decision: Decision,
     approval: Approval | None,
     call_id: str | None = None,
+    tool_call_id: str | None = None,
     wait_ms: float | None = None,
     sink: SinkLike | None = None,
 ) -> None:
@@ -35,6 +36,8 @@ def emit_approval(
     }
     if call_id is not None:
         event["call_id"] = call_id
+    if tool_call_id is not None:
+        event["tool_call_id"] = tool_call_id
     if approval is not None:
         event["approval_id"] = approval.id
     if wait_ms is not None:

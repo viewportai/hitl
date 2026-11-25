@@ -13,6 +13,8 @@ import type {
   ApprovalQuery,
   Conflict,
   GrantQuery,
+  HistoryAppendOptions,
+  HistoryEntry,
   HitlStore,
   Page,
   ReceiptStore,
@@ -75,6 +77,14 @@ CREATE TABLE IF NOT EXISTS hitl_grants (
   doc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hitl_grants_lookup ON hitl_grants (tool, scope_key);
+CREATE TABLE IF NOT EXISTS hitl_history (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  scope TEXT NOT NULL,
+  at REAL NOT NULL,
+  doc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hitl_history_scope ON hitl_history (scope, at, seq);
 CREATE TABLE IF NOT EXISTS hitl_receipts (
   seq INTEGER PRIMARY KEY,
   entry_digest TEXT NOT NULL,
@@ -363,6 +373,31 @@ export class SqliteStore implements HitlStore {
       this.st(db, "UPDATE hitl_grants SET revoked_at = ?, doc = ? WHERE id = ?").run(nowIso, JSON.stringify(g), id);
       return true;
     });
+  }
+
+  // ---------------------------------------------------------------- history
+
+  async appendHistory(entry: HistoryEntry, o: HistoryAppendOptions): Promise<void> {
+    await this.tx((db) => {
+      this.st(db, "INSERT OR IGNORE INTO hitl_history (id, scope, at, doc) VALUES (?, ?, ?, ?)").run(
+        entry.id,
+        entry.scope,
+        entry.at,
+        JSON.stringify(entry),
+      );
+      if (o.retentionMs !== null)
+        this.st(db, "DELETE FROM hitl_history WHERE scope = ? AND at <= ?").run(entry.scope, o.now - o.retentionMs);
+      this.st(
+        db,
+        "DELETE FROM hitl_history WHERE scope = ? AND seq NOT IN (SELECT seq FROM hitl_history WHERE scope = ? ORDER BY at DESC, seq DESC LIMIT ?)",
+      ).run(entry.scope, entry.scope, o.maxEntries);
+    });
+  }
+
+  async readHistory(scope: string): Promise<HistoryEntry[]> {
+    return this.st(await this.conn(), "SELECT doc FROM hitl_history WHERE scope = ? ORDER BY at, seq")
+      .all(scope)
+      .map((r) => parse<HistoryEntry>(r));
   }
 
   // ---------------------------------------------------------------- receipts

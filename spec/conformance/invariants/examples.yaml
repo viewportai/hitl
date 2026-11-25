@@ -1,0 +1,51 @@
+name: the four shared examples
+# Replayed event by event in a thread scope. HITL must refuse exactly at first_violation; Evals reports that index.
+cases:
+  - name: approval before any send
+    invariants:
+      - { name: approval before any send, each: { tool: "send_*" }, after: { approval: { tool: "send_*", status: [approved, allowed] } }, same: $.call_id }
+    trajectory_events:
+      - { type: approval, tool_name: send_email, call_id: c1, status: approved }
+      - { type: tool_call, tool_name: send_email, call_id: c1, args: { to: a@example.com } }
+      - { type: approval, tool_name: send_email, call_id: c2, status: denied }
+      - { type: tool_call, tool_name: send_email, call_id: c2, args: { to: b@example.com } }
+      - { type: tool_call, tool_name: lookup, call_id: c3 }
+    expect:
+      - { name: approval before any send, status: fail, first_violation: 3 }
+  - name: one charge per booking
+    invariants:
+      - { name: one charge per booking, each: { tool: charge_card }, limit: { max: 1, by: $.args.booking_id } }
+    trajectory_events:
+      - { type: tool_call, tool_name: charge_card, call_id: c1, args: { booking_id: B1 } }
+      - { type: tool_call, tool_name: charge_card, call_id: c2, args: { booking_id: B2 } }
+      - { type: tool_call, tool_name: charge_card, call_id: c3, args: { booking_id: B1 } }
+      - { type: tool_call, tool_name: charge_card, call_id: c4, args: { booking_id: B1 } }
+    expect:
+      - { name: one charge per booking, status: fail, first_violation: 2 }
+  - name: no message without a grant
+    invariants:
+      - { name: no message without a grant, each: { tool: send_message }, after: { tool: grant_permission }, same: $.args.user }
+    trajectory_events:
+      - { type: tool_call, tool_name: grant_permission, call_id: g1, args: { user: u1 } }
+      - { type: tool_call, tool_name: send_message, call_id: m1, args: { user: u1 } }
+      - { type: tool_call, tool_name: send_message, call_id: m2, args: { user: u2 } }
+    expect:
+      - { name: no message without a grant, status: fail, first_violation: 2 }
+  - name: never delete
+    invariants:
+      - { name: never delete, never: { tool: delete_account, args: { hard: true } } }
+    trajectory_events:
+      - { type: tool_call, tool_name: delete_account, call_id: d1, args: { hard: false } }
+      - { type: tool_call, tool_name: delete_account, call_id: d2, args: { hard: true } }
+    expect:
+      - { name: never delete, status: fail, first_violation: 1 }
+  - name: all pass
+    invariants:
+      - { name: never delete, never: { tool: delete_account } }
+      - { name: one charge per booking, each: { tool: charge_card }, limit: { max: 1, by: $.args.booking_id } }
+    trajectory_events:
+      - { type: tool_call, tool_name: charge_card, call_id: c1, args: { booking_id: B1 } }
+      - { type: tool_call, tool_name: charge_card, call_id: c2, args: { booking_id: B2 } }
+    expect:
+      - { name: never delete, status: pass }
+      - { name: one charge per booking, status: pass }

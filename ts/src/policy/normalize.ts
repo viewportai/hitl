@@ -11,6 +11,7 @@ import {
   type SpecIssue,
 } from "@viewportai/core";
 import { PolicyError } from "../errors.js";
+import { type CompiledInvariant, parseInvariants } from "../invariants/schema.js";
 import type { Effect } from "../types.js";
 import { isPlainObject } from "../util.js";
 
@@ -22,7 +23,7 @@ const RANK: Readonly<Record<Effect, number>> = { allow: 0, ask: 1, deny: 2 };
 export const mostRestrictive = (a: Effect, b: Effect): Effect => (RANK[a] >= RANK[b] ? a : b);
 export const effectRank = (e: Effect): number => RANK[e];
 
-const TOP_KEYS = ["$schema", "version", "default", "approvers", "risk", "rules", "tests"] as const;
+const TOP_KEYS = ["$schema", "version", "default", "approvers", "risk", "rules", "invariants", "tests"] as const;
 const RULE_KEYS = [
   "allow",
   "ask",
@@ -110,6 +111,8 @@ export interface PolicyTest {
 }
 
 export interface PolicyDocument {
+  /** `invariant/v1` documents enforced before each action (tenant overlays may add them too). */
+  invariants?: CompiledInvariant[];
   default?: Effect;
   rules: Rule[];
   approvers: ApproverSpec[];
@@ -535,10 +538,34 @@ export function normalizeDocument(raw: unknown, options: NormalizeOptions = {}):
         if (test) tests.push(test);
       });
   }
+  let invariants: CompiledInvariant[] = [];
+  if (raw.invariants !== undefined) {
+    try {
+      invariants = parseInvariants(raw.invariants, {
+        at: ["invariants"],
+        ...(file !== undefined ? { file } : {}),
+        ...(options.locate ? { locate: options.locate } : {}),
+      });
+      invariants.forEach((inv, i) => {
+        if (inv.kind === "followed_by") {
+          issues.add(
+            ["invariants", i, "followed_by"],
+            "invariant_not_enforceable",
+            "followed_by needs the rest of the run; HITL enforces before each action. Check it with Viewport Evals",
+          );
+        }
+      });
+      if (options.tenant !== undefined) invariants = invariants.map((inv) => ({ ...inv, tenant: options.tenant }));
+    } catch (e) {
+      if (!(e instanceof SpecError)) throw e;
+      issues.list.push(...e.issues);
+    }
+  }
   if (issues.list.length > 0) throw new PolicyError(issues.list, file);
   return {
     ...(isEffect(raw.default) ? { default: raw.default } : {}),
     rules,
+    invariants,
     approvers,
     risk,
     tests,
@@ -552,6 +579,7 @@ export interface MergedPolicy {
   approvers: Map<string, ApproverSpec>;
   risk: string[];
   tests: PolicyTest[];
+  invariants: CompiledInvariant[];
   digest: string;
   /** Context and actor paths that any rule reads; they become part of the action digest. */
   boundPaths: string[];
@@ -575,6 +603,7 @@ export function mergeDocuments(docs: readonly PolicyDocument[], options: MergeOp
   const approvers = new Map<string, ApproverSpec>();
   const risk: string[] = [];
   const tests: PolicyTest[] = [];
+  const invariants: CompiledInvariant[] = [];
   let def: Effect | undefined;
   for (const doc of docs) {
     for (const r of doc.rules) {
@@ -604,6 +633,18 @@ export function mergeDocuments(docs: readonly PolicyDocument[], options: MergeOp
     }
     for (const s of doc.risk) if (!risk.includes(s)) risk.push(s);
     tests.push(...doc.tests);
+    for (const inv of doc.invariants ?? []) {
+      if (invariants.some((x) => x.name === inv.name)) {
+        issues.push({
+          path: "invariants",
+          code: "duplicate_invariant",
+          message: `invariant "${inv.name}" is defined in more than one policy file`,
+          ...(inv.source ?? {}),
+        });
+        continue;
+      }
+      invariants.push(inv);
+    }
     if (doc.default) def = def === undefined ? doc.default : mostRestrictive(def, doc.default);
   }
   const known = new Set(options.knownApprovers ?? []);
@@ -655,6 +696,7 @@ export function mergeDocuments(docs: readonly PolicyDocument[], options: MergeOp
       [...approvers.values()].sort((a, b) => (a.name < b.name ? -1 : 1)).map(({ source: _s, ...a }) => [a.name, a]),
     ),
     risk: [...risk].sort(),
+    ...(invariants.length > 0 ? { invariants: invariants.map((i) => i.doc) } : {}),
   };
   return {
     default: effective,
@@ -662,6 +704,7 @@ export function mergeDocuments(docs: readonly PolicyDocument[], options: MergeOp
     approvers,
     risk,
     tests,
+    invariants,
     digest: jcsDigest(digestDoc),
     boundPaths: collectBoundPaths(rules),
     files: docs.map((d) => d.file).filter((f): f is string => f !== undefined),

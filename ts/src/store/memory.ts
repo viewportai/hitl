@@ -5,6 +5,8 @@ import type {
   ApprovalQuery,
   Conflict,
   GrantQuery,
+  HistoryAppendOptions,
+  HistoryEntry,
   HitlStore,
   Page,
   ReceiptStore,
@@ -159,6 +161,20 @@ export class MemoryStore implements HitlStore {
 
   async usage(key: string, windowMs: number, now: number): Promise<number> {
     return this.live(key, windowMs, now);
+  }
+
+  private readonly history = new Map<string, HistoryEntry[]>();
+
+  async appendHistory(entry: HistoryEntry, o: HistoryAppendOptions): Promise<void> {
+    const list = this.history.get(entry.scope) ?? [];
+    list.push(clone(entry));
+    list.sort((a, b) => a.at - b.at);
+    const fresh = o.retentionMs === null ? list : list.filter((e) => e.at > o.now - (o.retentionMs as number));
+    this.history.set(entry.scope, fresh.slice(Math.max(0, fresh.length - o.maxEntries)));
+  }
+
+  async readHistory(scope: string): Promise<HistoryEntry[]> {
+    return (this.history.get(scope) ?? []).map(clone);
   }
 
   async putGrant(grant: Grant): Promise<void> {
