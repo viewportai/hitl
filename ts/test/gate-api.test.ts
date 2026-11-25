@@ -216,7 +216,7 @@ describe("redeem", () => {
     // The tampered attempt and the real execution of r1 are different outcomes: both are reported, each once.
     expect(
       events.filter((e) => (e as { call_id?: string }).call_id === "r1").map((e) => (e as { status: string }).status),
-    ).toEqual(["denied", "approved"]);
+    ).toEqual(["pending", "denied", "approved"]);
   });
 
   it("reports a refusal once when a hook and a wrapper both refuse the same call", async () => {
@@ -225,5 +225,23 @@ describe("redeem", () => {
     await gate.authorize({ tool: "nope", call_id: "x1" }, { consume: false, adapter: "a", scope: "s" });
     await gate.redeem({ tool: "nope", call_id: "x1" }, { adapter: "a", scope: "s" });
     expect(events).toHaveLength(1);
+  });
+});
+
+describe("pending events (D2)", () => {
+  it("emit once at suspension and link the terminal event by approval_id", async () => {
+    const events: Record<string, unknown>[] = [];
+    const ch = inbox();
+    const { gate } = testGate(policy, { channels: [ch], sink: (e) => void events.push(e as never) });
+    const action = { tool: "close_account", call_id: "p1" };
+    const a = await gate.authorize(action, { wait: false });
+    await gate.authorize(action, { wait: false });
+    await gate.respond(a.approval?.id as string, approve({ by: "inbox:u" }));
+    await gate.authorize(action, { wait: false });
+    expect(events.map((e) => [e.status, e.approval_id, e.decision])).toEqual([
+      ["pending", a.approval?.id, "ask"],
+      ["approved", a.approval?.id, "ask"],
+    ]);
+    expect(events[0]?.decided_by).toBeUndefined();
   });
 });

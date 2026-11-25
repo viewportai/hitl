@@ -16,6 +16,8 @@ from ._evaluate import InvariantFacts, InvariantResult, action_event, check_inva
 from ._runtime import (
     DEFAULT_HISTORY_MAX_ENTRIES,
     HistoryOptions,
+    append_history_event,
+    history_for,
     invariant_limit_key,
     load_invariant_facts,
     record_approval,
@@ -39,7 +41,9 @@ __all__ = [
     "LimitSpec",
     "SamePair",
     "action_event",
+    "append_history_event",
     "check_invariants",
+    "history_for",
     "invariant_amount",
     "invariant_limit_key",
     "load_invariant_facts",

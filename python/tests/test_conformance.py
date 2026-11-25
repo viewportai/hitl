@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from viewportai.core import SpecError
+from viewportai.core import SpecError, parse_duration
 from viewportai.core.testing import FakeClock, SequentialIds
 from viewportai.core.yaml import load_yaml
 
@@ -363,3 +363,80 @@ def test_invariants_invalid(file: str, doc: Doc, case: Doc) -> None:
     _record(file, f"invalid: {case['name']}", {"issues": issues})
     for want in case.get("issues") or []:
         assert want in issues
+
+
+# ---------------------------------------------------------------- durable
+
+
+class _Durable:
+    name = "durable"
+
+    async def deliver(self, request: object) -> str | None:
+        return None
+
+
+@pytest.mark.parametrize(("file", "doc", "case"), _cases("durable"))
+async def test_durable(file: str, doc: Doc, case: Doc) -> None:
+    clock = FakeClock("2026-11-25T10:00:00.000Z")
+    store = hitl.MemoryStore()
+    gates: dict[str, hitl.Gate] = {}
+
+    def gate(name: str) -> hitl.Gate:
+        if name not in gates:
+            gates[name] = hitl.Gate(doc["policy"], store=store, clock=clock, receipts=True, channels=[_Durable()])
+        return gates[name]
+
+    outcomes: list[Doc] = []
+    for step in case["steps"]:
+        out: Doc = {}
+        if step["do"] == "advance":
+            clock.advance(parse_duration(str(step["by"])))
+        elif step["do"] == "authorize":
+            key = step.get("key")
+            a = await gate(step["gate"]).authorize(
+                step["action"], wait=False, execution_key=key if isinstance(key, str) else None
+            )
+            out = {"status": a.status, "consumed": a.consumed}
+            if a.code:
+                out["code"] = a.code
+            if a.approval is not None:
+                out["approval_id"] = a.approval.id
+        elif step["do"] == "respond":
+            aid = str(outcomes[step["approval_from"]].get("approval_id"))
+            r = await gate(step["gate"]).respond(aid, step["review"])
+            out = {"status": r.status}
+        elif step["do"] == "settle":
+            try:
+                s = await gate(step["gate"]).settle(
+                    str(step["key"]),
+                    ok=step.get("ok") is True,
+                    error_type=step["error_type"] if isinstance(step.get("error_type"), str) else None,
+                )
+                out = {"changed": s.changed}
+            except hitl.HitlError as e:
+                out = {"error": e.code}
+        elif step["do"] == "sweep":
+            out = {"count": await gate(step["gate"]).sweep()}
+        outcomes.append(out)
+        visible = {k: v for k, v in out.items() if k != "approval_id"}
+        for k, v in (step.get("expect") or {}).items():
+            assert visible.get(k) == v, f"{case['name']} step {len(outcomes) - 1} {k}"
+    policy = gate("A").policy
+    usage: Doc = {}
+    for r in policy.rules:
+        if r.limit is not None:
+            usage[r.id] = await store.usage(f"-|{r.id}|*", r.limit.per_ms, clock.now())
+    executed: list[Doc] = []
+    async for rc in store.receipts.read():
+        if rc["kind"] == "executed":
+            entry: Doc = {"ok": rc["ok"], "execution_key": rc.get("execution_key")}
+            if rc.get("error_type"):
+                entry["error_type"] = rc["error_type"]
+            executed.append(entry)
+    steps = [{k: v for k, v in o.items() if k != "approval_id"} for o in outcomes]
+    _record(file, case["name"], {"steps": steps, "usage": usage, "executed": executed})
+    want: Doc = case["expect"]
+    assert usage == want["usage"]
+    assert len(executed) == len(want["executed"])
+    for got, w in zip(executed, want["executed"], strict=True):
+        assert {k: got.get(k) for k in w} == w

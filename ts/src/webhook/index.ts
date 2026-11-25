@@ -4,7 +4,8 @@
  * duplicate and never a second transition; the timestamp must be inside a 5 minute window.
  *
  * Inbound body: `{ "approval_id": "apr_...", "answer": "approve" | "deny", "by": "...", "digest": "sha256:...",
- * "reason"?, "message"?, "edited_args"? }`.
+ * "reason"?, "message"?, "edited_args"? }`. The reviewer is recorded as `webhook:<channel name>:<by>`: the signature
+ * authenticates the channel, never a person on another channel.
  */
 
 import { newId } from "@viewportai/core";
@@ -20,8 +21,13 @@ import { isPlainObject } from "../util.js";
 export interface WebhookOptions {
   /** Where requests are POSTed. Omit for a receive-only channel. */
   url?: string;
-  /** Standard Webhooks secret (`whsec_...` or raw text). Default `VIEWPORT_HITL_WEBHOOK_SECRET`. */
+  /** Standard Webhooks secret for outbound requests (`whsec_...` or raw text). Default `VIEWPORT_HITL_WEBHOOK_SECRET`. */
   secret?: string;
+  /**
+   * Secret that inbound reviews must be signed with. Default: `secret` (or `VIEWPORT_HITL_WEBHOOK_INBOUND_SECRET`).
+   * Separate it so a receiver of your outbound requests cannot sign answers.
+   */
+  inboundSecret?: string;
   /** Channel name used by YAML `channel:`. Default `webhook`. */
   name?: string;
   fetch?: FetchLike;
@@ -36,6 +42,7 @@ export function webhook(options: WebhookOptions = {}): Channel {
   const secret = () =>
     required(options.secret ?? env("VIEWPORT_HITL_WEBHOOK_SECRET"), "Webhook secret", "VIEWPORT_HITL_WEBHOOK_SECRET");
   const now = options.now ?? (() => Date.now());
+  const inboundSecret = () => options.inboundSecret ?? env("VIEWPORT_HITL_WEBHOOK_INBOUND_SECRET") ?? secret();
 
   async function post(type: string, data: unknown, signal?: AbortSignal): Promise<string> {
     if (!options.url) throw new HitlError("hitl.channel_failed", `webhook channel "${name}" has no url to deliver to`);
@@ -57,7 +64,7 @@ export function webhook(options: WebhookOptions = {}): Channel {
       if (req.method !== "POST")
         return { ok: false, status: 405, code: "hitl.method_not_allowed", reason: "POST only" };
       const check = await verifyStandardWebhook(
-        secret(),
+        inboundSecret(),
         req.headers,
         req.body,
         at,
@@ -84,7 +91,9 @@ export function webhook(options: WebhookOptions = {}): Channel {
         review: {
           id: `${name}:${verified.request.headers.get("webhook-id") as string}`,
           answer: b.answer,
-          by: b.by,
+          // The secret authenticates this channel, not a person: the sender's `by` is namespaced under it, so a holder
+          // of the webhook secret can never answer as a `slack:` (or any other channel's) member.
+          by: `webhook:${name}:${b.by}`,
           digest: b.digest,
           decided_via: "channel",
           ...(typeof b.reason === "string" ? { reason: b.reason } : {}),

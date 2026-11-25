@@ -110,7 +110,7 @@ class GrantSpec(Wire):
 
 
 _REVIEW_OPTIONAL: Final = frozenset(
-    {"at", "reason", "message", "edited_args", "remember", "decided_via", "edit_digest"}
+    {"at", "reason", "message", "edited_args", "remember", "decided_via", "edit_digest", "eligible_for"}
 )
 
 
@@ -132,6 +132,7 @@ class ReviewInput(Wire):
     remember: GrantSpec | None = None
     decided_via: DecidedVia | None = None
     edit_digest: str | None = None
+    eligible_for: tuple[str, ...] | None = None
 
 
 class Review(Wire):
@@ -154,6 +155,8 @@ class Review(Wire):
     decided_via: DecidedVia | None = None
     edit_digest: str | None = None
     """Set by the gate on an approve with edits: the digest of the edited action this review produced."""
+    eligible_for: tuple[str, ...] | None = None
+    """Set by the gate when a host reviewer decided membership: the approvers this review counts for."""
 
 
 class Delivered(Wire):
@@ -256,6 +259,47 @@ class Grant(Wire):
     revoked_at: str | None = None
 
 
+class ExecutionAction(Wire):
+    """What the ``executed`` receipt records for an execution."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"call_id", "actor_id", "tenant"})
+
+    tool: str
+    args_digest: str
+    call_id: str | None = None
+    actor_id: str | None = None
+    tenant: str | None = None
+
+
+class ExecutionHistory(Wire):
+    """Invariant history to append at settle: the scopes and the projected event (``ok`` is added then)."""
+
+    scopes: tuple[str, ...]
+    event: dict[str, Any]
+
+
+class Execution(Wire):
+    """One consumed execution (DESIGN D1): what was granted under an execution key and how it settled."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"ok", "error_type", "settled_at"})
+
+    key: str
+    approval_id: str | None = None
+    action_digest: str
+    """Digest of the action granted under this key (a re-entry must present the same)."""
+    reservations: tuple[str, ...] = ()
+    """Limit reservations to commit (ok) or release (failed) at settle."""
+    status: Literal["consumed", "settled"]
+    ok: bool | None = None
+    error_type: str | None = None
+    consumed_at: str
+    settled_at: str | None = None
+    decision: DecisionRecord
+    """The decision that granted it, so a re-entry returns the same Authorization without re-evaluating."""
+    action: ExecutionAction
+    history: ExecutionHistory | None = None
+
+
 def _plain(v: object) -> object:
     if isinstance(v, BaseModel):
         return v.model_dump(mode="json")
@@ -284,6 +328,9 @@ __all__ = [
     "Delivered",
     "Delivery",
     "Effect",
+    "Execution",
+    "ExecutionAction",
+    "ExecutionHistory",
     "Grant",
     "GrantMatch",
     "GrantScope",

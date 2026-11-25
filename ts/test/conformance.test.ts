@@ -5,7 +5,7 @@
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { SpecError } from "@viewportai/core";
+import { parseDuration, SpecError } from "@viewportai/core";
 import { FakeClock, SequentialIds } from "@viewportai/core/testing";
 import { loadYaml } from "@viewportai/core/yaml";
 import { afterAll, describe, expect, it } from "vitest";
@@ -367,6 +367,86 @@ describe("invariants vectors", () => {
         const issues = (err as SpecError).issues.map((x) => ({ path: x.path, code: x.code }));
         record(file, `invalid: ${c.name}`, { issues });
         for (const want of list(c.issues)) expect(issues).toContainEqual(want);
+      });
+    }
+  }
+});
+
+describe("durable vectors", () => {
+  for (const { file, doc } of read("durable")) {
+    for (const c of list(doc.cases)) {
+      it(String(c.name), async () => {
+        const clock = new FakeClock(Date.UTC(2026, 10, 25, 10));
+        const store = new MemoryStore();
+        const gates = new Map<string, Gate>();
+        const gate = (name: string) => {
+          let g = gates.get(name);
+          if (!g) {
+            g = new Gate(doc.policy as Record<string, unknown>, {
+              store,
+              clock,
+              receipts: true,
+              channels: [{ name: "durable", deliver: async () => undefined }],
+            });
+            gates.set(name, g);
+          }
+          return g;
+        };
+        const outcomes: Doc[] = [];
+        for (const step of list(c.steps)) {
+          let out: Doc = {};
+          if (step.do === "advance") clock.advance(parseDuration(String(step.by)));
+          else if (step.do === "authorize") {
+            const a = await gate(String(step.gate)).authorize(step.action as Action, {
+              wait: false,
+              ...(typeof step.key === "string" ? { executionKey: step.key } : {}),
+            });
+            out = {
+              status: a.status,
+              consumed: a.consumed,
+              ...(a.code ? { code: a.code } : {}),
+              ...(a.approval ? { approval_id: a.approval.id } : {}),
+            };
+          } else if (step.do === "respond") {
+            const id = String(outcomes[step.approval_from as number]?.approval_id);
+            const r = await gate(String(step.gate)).respond(id, step.review as Review);
+            out = { status: r.status };
+          } else if (step.do === "settle") {
+            try {
+              const r = await gate(String(step.gate)).settle(String(step.key), {
+                ok: step.ok === true,
+                ...(typeof step.error_type === "string" ? { errorType: step.error_type } : {}),
+              });
+              out = { changed: r.changed };
+            } catch (e) {
+              out = { error: (e as { code?: string }).code };
+            }
+          } else if (step.do === "sweep") out = { count: await gate(String(step.gate)).sweep() };
+          outcomes.push(out);
+          const { approval_id: _a, ...visible } = out;
+          for (const [k, v] of Object.entries((step.expect ?? {}) as Doc))
+            expect(visible[k], `${c.name} step ${outcomes.length - 1} ${k}`).toEqual(v);
+        }
+        const policy = gate("A").policy;
+        const usage: Doc = {};
+        for (const r of policy.rules)
+          if (r.limit) usage[r.id] = await store.usage(`-|${r.id}|*`, r.limit.perMs, clock.now());
+        const executed: Doc[] = [];
+        for await (const r of store.receipts.read()) {
+          if (r.kind === "executed") {
+            executed.push({
+              ok: r.ok,
+              execution_key: r.execution_key,
+              ...(r.error_type ? { error_type: r.error_type } : {}),
+            });
+          }
+        }
+        const steps = outcomes.map(({ approval_id: _a, ...o }) => o);
+        record(file, String(c.name), { steps, usage, executed });
+        const want = c.expect as { usage: Doc; executed: Doc[] };
+        expect(usage).toEqual(want.usage);
+        expect(executed).toHaveLength(want.executed.length);
+        for (const [i, w] of want.executed.entries()) expect(executed[i]).toMatchObject(w);
       });
     }
   }

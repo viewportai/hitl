@@ -1,0 +1,51 @@
+name: durable execution scenarios (DESIGN D1)
+# Gates named by a letter share one store and one fake clock; a new letter is a new process (a crash before it).
+policy:
+  approvers: { ops: { channel: durable } }
+  rules:
+    sends: { allow: send }
+    send-budget: { ask: send, limit: { max: 2, per: 24h } }
+    deploys: { ask: deploy, approver: ops }
+cases:
+  - name: crash after consume, recovery in a new process settles once
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1, args: { to: a } }, key: k1, expect: { status: allowed, consumed: true } }
+      - { gate: B, do: authorize, action: { tool: send, call_id: c1, args: { to: a } }, key: k1, expect: { status: allowed, consumed: true } }
+      - { gate: B, do: settle, key: k1, ok: true, expect: { changed: true } }
+      - { gate: C, do: settle, key: k1, ok: true, expect: { changed: false } }
+    expect: { usage: { send-budget: 1 }, executed: [{ ok: true, execution_key: k1 }] }
+  - name: crash after the effect, another process settles by key
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: k1, expect: { status: allowed } }
+      - { gate: B, do: settle, key: k1, ok: false, error_type: Timeout, expect: { changed: true } }
+    expect: { usage: { send-budget: 0 }, executed: [{ ok: false, error_type: Timeout, execution_key: k1 }] }
+  - name: a settled execution is not granted again
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: k1, expect: { status: allowed } }
+      - { gate: A, do: settle, key: k1, ok: true, expect: { changed: true } }
+      - { gate: B, do: authorize, action: { tool: send, call_id: c1 }, key: k1, expect: { status: denied, code: hitl.already_used } }
+    expect: { usage: { send-budget: 1 }, executed: [{ ok: true }] }
+  - name: same key, different action
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1, args: { to: a } }, key: k1, expect: { status: allowed } }
+      - { gate: B, do: authorize, action: { tool: send, call_id: c1, args: { to: b } }, key: k1, expect: { status: denied, code: hitl.execution_key_mismatch } }
+      - { gate: B, do: settle, key: unknown, ok: true, expect: { error: hitl.unknown_execution } }
+    expect: { usage: { send-budget: 1 }, executed: [] }
+  - name: an approval is used by one execution key only
+    steps:
+      - { gate: A, do: authorize, action: { tool: deploy, call_id: d1 }, wait: false, expect: { status: pending } }
+      - { gate: B, do: respond, approval_from: 0, review: { answer: approve, by: "durable:ops" }, expect: { status: accepted } }
+      - { gate: C, do: authorize, action: { tool: deploy, call_id: d1 }, key: k1, expect: { status: approved, consumed: true } }
+      - { gate: D, do: authorize, action: { tool: deploy, call_id: d1 }, key: k1, expect: { status: approved, consumed: true } }
+      - { gate: D, do: authorize, action: { tool: deploy, call_id: d1 }, key: k2, expect: { status: denied, code: hitl.already_used } }
+      - { gate: D, do: settle, key: k1, ok: true, expect: { changed: true } }
+    expect: { usage: { send-budget: 0 }, executed: [{ ok: true, execution_key: k1 }] }
+  - name: unsettled executions are released by sweep after the reservation TTL
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: k1, expect: { status: allowed } }
+      - { do: advance, by: 899999ms }
+      - { gate: B, do: sweep, expect: { count: 0 } }
+      - { do: advance, by: 1ms }
+      - { gate: B, do: sweep, expect: { count: 1 } }
+      - { gate: C, do: settle, key: k1, ok: true, expect: { changed: false } }
+    expect: { usage: { send-budget: 0 }, executed: [{ ok: false, error_type: hitl.unsettled, execution_key: k1 }] }

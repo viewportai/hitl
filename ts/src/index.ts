@@ -48,6 +48,7 @@ export type {
 export { actionDigest, boundContext, freezeArgs, matchDigest, shortDigest } from "./digest.js";
 export { ActionDenied, ApprovalPending, type AuthorizationLike, HitlError, PolicyError } from "./errors.js";
 export {
+  type ApproverRef,
   type AuthorizeOptions,
   Gate,
   type GatedTool,
@@ -59,6 +60,7 @@ export {
   type Logger,
   type PolicyInfo,
   type RespondOptions,
+  type Reviewer,
   type Scorer,
   type ToolCallOptions,
 } from "./gate.js";

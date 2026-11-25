@@ -145,3 +145,26 @@ describe("viewport-hitl", () => {
     expect(a.err[0]).toMatch(/BROKEN at seq 1/);
   });
 });
+
+describe("CR-HITL-4: limits are testable offline", () => {
+  it("explain --usage and facts in tests: blocks", () => {
+    const dir = workspace(`
+rules:
+  sends: { allow: send }
+  budget: { ask: send, limit: { max: 5, per: 1h } }
+tests:
+  - { name: under budget, action: { tool: send }, facts: { usage: { budget: 2 } }, expect: allow }
+  - { name: over budget, action: { tool: send }, facts: { usage: { budget: 5 } }, expect: { effect: ask, rules: [budget] } }
+`);
+    const a = io();
+    expect(explain([join(dir, "policies")], { tool: "send", usage: ["budget=5"] }, a.io)).toBe(0);
+    expect(a.out[0]).toMatch(/^ASK by budget/);
+    const b = io();
+    expect(explain([join(dir, "policies")], { tool: "send" }, b.io)).toBe(0);
+    expect(b.out[0]).toMatch(/^ALLOW/);
+    expect(explain([join(dir, "policies")], { tool: "send", usage: ["nope"] }, io().io)).toBe(2);
+    const c = io();
+    expect(test([join(dir, "policies")], c.io)).toBe(0);
+    expect(c.out).toContain("pass over budget");
+  });
+});

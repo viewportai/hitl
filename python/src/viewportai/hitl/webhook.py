@@ -3,7 +3,8 @@ to ``gate.webhooks()`` signed the same way (DESIGN 6). ``webhook-id`` is the rev
 duplicate and never a second transition; the timestamp must be inside a 5 minute window.
 
 Inbound body: ``{"approval_id", "answer": "approve" | "deny", "by", "digest", "reason"?, "message"?, "edited_args"?}``
-(optionally wrapped in ``{"data": ...}``)."""
+(optionally wrapped in ``{"data": ...}``). The reviewer is recorded as ``webhook:<channel name>:<by>``: the
+signature authenticates the channel, never a person on another channel."""
 
 from __future__ import annotations
 
@@ -34,7 +35,9 @@ class WebhookReceiver:
     async def verify(self, request: InboundRequest, now: float) -> Verified | Rejected:
         if request.method != "POST":
             return Rejected(405, "hitl.method_not_allowed", "POST only")
-        check = verify_standard_webhook(self._c.secret(), request.headers, request.body, now, self._c.tolerance_s)
+        check = verify_standard_webhook(
+            self._c.inbound_secret(), request.headers, request.body, now, self._c.tolerance_s
+        )
         if not check.ok:
             return Rejected(401, check.code or "hitl.signature_invalid", check.reason or "")
         return Verified(request)
@@ -59,7 +62,9 @@ class WebhookReceiver:
             review=ReviewInput(
                 id=f"{self._c.name}:{verified.request.header('webhook-id')}",
                 answer=d["answer"],
-                by=d["by"],
+                # The secret authenticates this channel, not a person: the sender's ``by`` is namespaced under it, so
+                # a holder of the webhook secret can never answer as a ``slack:`` (or any other channel's) member.
+                by=f"webhook:{self._c.name}:{d['by']}",
                 digest=d["digest"],
                 decided_via="channel",
                 reason=d["reason"] if isinstance(d.get("reason"), str) else None,
@@ -82,7 +87,9 @@ class WebhookChannel:
         transport: Transport | None = None,
         now: Callable[[], float] | None = None,
         tolerance_s: float = DEFAULT_TOLERANCE_S,
+        inbound_secret: str | None = None,
     ) -> None:
+        self._inbound_secret = inbound_secret
         self.url = url
         self._secret = secret
         self._name = name
@@ -94,6 +101,12 @@ class WebhookChannel:
     @property
     def name(self) -> str:
         return self._name
+
+    def inbound_secret(self) -> str:
+        """The secret inbound reviews must be signed with. Default: ``secret`` (or
+        ``VIEWPORT_HITL_WEBHOOK_INBOUND_SECRET``). Separate it so a receiver of your outbound requests cannot sign
+        answers."""
+        return self._inbound_secret or env("VIEWPORT_HITL_WEBHOOK_INBOUND_SECRET") or self.secret()
 
     def secret(self) -> str:
         return required(
@@ -143,10 +156,19 @@ def webhook(
     transport: Transport | None = None,
     now: Callable[[], float] | None = None,
     tolerance_s: float = DEFAULT_TOLERANCE_S,
+    inbound_secret: str | None = None,
 ) -> WebhookChannel | WebhookSender:
     """``hitl.webhook(url=..., secret=...)``. The secret defaults to ``VIEWPORT_HITL_WEBHOOK_SECRET``."""
     cls = WebhookSender if url else WebhookChannel
-    return cls(url=url, secret=secret, name=name, transport=transport, now=now, tolerance_s=tolerance_s)
+    return cls(
+        url=url,
+        secret=secret,
+        name=name,
+        transport=transport,
+        now=now,
+        tolerance_s=tolerance_s,
+        inbound_secret=inbound_secret,
+    )
 
 
 callable_module(__name__, webhook)

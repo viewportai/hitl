@@ -82,7 +82,7 @@ export function check(
 /** `explain --tool t --args '{...}' [--context k=v] [--actor id] [--tenant t]`. */
 export function explain(
   paths: readonly string[],
-  options: { tool: string; args?: string; context?: string[]; actor?: string; tenant?: string },
+  options: { tool: string; args?: string; context?: string[]; actor?: string; tenant?: string; usage?: string[] },
   io: Io = consoleIo,
 ): number {
   const policy = load(paths, io);
@@ -110,7 +110,19 @@ export function explain(
     ...(options.tenant ? { tenant: options.tenant } : {}),
     ...(Object.keys(context).length > 0 ? { context } : {}),
   };
-  io.out(policy.evaluate(action, { usage: {}, grants: [] }).explain());
+  const usage: Record<string, number> = {};
+  for (const kv of options.usage ?? []) {
+    const i = kv.lastIndexOf("=");
+    const n = Number(kv.slice(i + 1));
+    if (i <= 0 || !Number.isFinite(n)) {
+      io.err(`--usage expects <rule>=<number>, got ${kv}`);
+      return 2;
+    }
+    usage[kv.slice(0, i)] = n;
+  }
+  // Limit rules without --usage start from zero usage, so they are decidable offline.
+  for (const r of policy.rules) if (r.limit && usage[r.id] === undefined) usage[r.id] = 0;
+  io.out(policy.evaluate(action, { usage, grants: [] }).explain());
   return 0;
 }
 

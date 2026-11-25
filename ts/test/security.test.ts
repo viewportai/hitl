@@ -370,3 +370,66 @@ describe("events", () => {
     expect(events[0]).toMatchObject({ decided_by: "policy" });
   });
 });
+
+describe("host reviewer (D3)", () => {
+  const permPolicy = {
+    approvers: {
+      finance: { channel: "inbox", members: { permission: "refunds.approve" } },
+      ops: { channel: "inbox", members: ["inbox:dana", "inbox:bob"] },
+    },
+    rules: { r: { ask: "issue_refund", approver: "finance" }, d: { ask: "deploy", approver: "ops" } },
+  };
+
+  it("a permission without a reviewer is a PolicyError", () => {
+    expect(() => new Gate(permPolicy)).toThrow(/needs a reviewer/);
+  });
+
+  it("the reviewer decides permissions; lists need membership and the reviewer's yes; errors reject", async () => {
+    const asked: string[] = [];
+    const { gate } = testGate(permPolicy, {
+      channels: [inbox()],
+      reviewer: (approver, identity) => {
+        asked.push(`${approver.name}:${approver.permission ?? "list"}:${identity}`);
+        if (identity === "inbox:boom") throw new Error("auth service down");
+        return identity === "inbox:dana";
+      },
+    });
+    const p = await gate.authorize(refund(900), { wait: false });
+    const id = p.approval?.id as string;
+    expect(await gate.respond(id, approve({ by: "inbox:eve" }))).toMatchObject({
+      status: "rejected",
+      code: "hitl.not_a_member",
+    });
+    expect(await gate.respond(id, approve({ by: "inbox:boom" }))).toMatchObject({
+      status: "rejected",
+      code: "hitl.not_a_member",
+    });
+    // Digest and self-approval run before the reviewer is asked.
+    const before = asked.length;
+    expect((await gate.respond(id, approve({ by: "inbox:dana", digest: D("0") }))).status).toBe("rejected");
+    expect(asked.length).toBe(before);
+    expect(await gate.respond(id, approve({ by: "inbox:dana" }))).toMatchObject({
+      status: "accepted",
+      approval: { status: "approved" },
+    });
+    expect(asked).toContain("finance:refunds.approve:inbox:dana");
+    const d = await gate.authorize({ tool: "deploy", call_id: "d1" }, { wait: false });
+    expect((await gate.respond(d.approval?.id as string, approve({ by: "inbox:bob" }))).status).toBe("rejected");
+    expect((await gate.respond(d.approval?.id as string, approve({ by: "inbox:dana" }))).status).toBe("accepted");
+  });
+
+  it("a reviewer that times out rejects", async () => {
+    const clock = new FakeClock();
+    const gate = new Gate(permPolicy, {
+      clock,
+      channels: [inbox()],
+      reviewerTimeoutMs: 1000,
+      reviewer: () => new Promise<boolean>(() => {}),
+    });
+    const p = await gate.authorize(refund(900), { wait: false });
+    const pending = gate.respond(p.approval?.id as string, approve({ by: "inbox:dana" }));
+    for (let i = 0; i < 100 && clock.pending === 0; i++) await new Promise((r) => setImmediate(r));
+    clock.advance(1000);
+    expect(await pending).toMatchObject({ status: "rejected", code: "hitl.not_a_member" });
+  });
+});

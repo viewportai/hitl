@@ -11,6 +11,7 @@ import type { Receipt } from "../receipts/chain.js";
 import type {
   ApprovalQuery,
   Conflict,
+  Execution,
   GrantQuery,
   HistoryAppendOptions,
   HistoryEntry,
@@ -72,7 +73,14 @@ export class PostgresStore implements HitlStore {
   readonly receipts: ReceiptStore;
   private poolValue: PgPool | undefined;
   private ready: Promise<PgPool> | undefined;
-  private readonly t: { approvals: string; limits: string; grants: string; receipts: string; history: string };
+  private readonly t: {
+    approvals: string;
+    limits: string;
+    grants: string;
+    receipts: string;
+    history: string;
+    executions: string;
+  };
   private readonly ownsPool: boolean;
 
   constructor(
@@ -88,6 +96,7 @@ export class PostgresStore implements HitlStore {
       grants: `${prefix}grants`,
       receipts: `${prefix}receipts`,
       history: `${prefix}history`,
+      executions: `${prefix}executions`,
     };
     this.ownsPool = typeof source === "string";
     this.receipts = {
@@ -101,7 +110,7 @@ export class PostgresStore implements HitlStore {
     if (this.poolValue) return Promise.resolve(this.poolValue);
     this.ready ??= (async () => {
       const pool = typeof this.source === "string" ? await makePool(this.source, this.options.max ?? 10) : this.source;
-      const { approvals, limits, grants, receipts, history } = this.t;
+      const { approvals, limits, grants, receipts, history, executions } = this.t;
       await this.inTx(pool, async (c) => {
         await c.query("SELECT pg_advisory_xact_lock(hashtext('viewport_hitl_migrate'))");
         await c.query(`
@@ -122,6 +131,9 @@ export class PostgresStore implements HitlStore {
           CREATE TABLE IF NOT EXISTS ${history} (
             seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, at DOUBLE PRECISION NOT NULL, doc JSONB NOT NULL);
           CREATE INDEX IF NOT EXISTS ${history}_scope ON ${history} (scope, at, seq);
+          CREATE TABLE IF NOT EXISTS ${executions} (
+            key TEXT PRIMARY KEY, status TEXT NOT NULL, consumed_at TEXT NOT NULL, doc JSONB NOT NULL);
+          CREATE INDEX IF NOT EXISTS ${executions}_due ON ${executions} (status, consumed_at);
         `);
       });
       this.poolValue = pool;
@@ -341,6 +353,56 @@ export class PostgresStore implements HitlStore {
       [id, nowIso],
     );
     return (r.rowCount ?? 0) === 1;
+  }
+
+  // ---------------------------------------------------------------- executions
+
+  async putExecution(e: Execution): Promise<{ execution: Execution; created: boolean }> {
+    const x = this.t.executions;
+    const r = await this.q(
+      `INSERT INTO ${x} (key, status, consumed_at, doc) VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO NOTHING RETURNING doc`,
+      [e.key, e.status, e.consumed_at, JSON.stringify(e)],
+    );
+    if (r.rows.length === 1) return { execution: doc<Execution>(r.rows[0]), created: true };
+    const cur = await this.getExecution(e.key);
+    if (!cur) throw new HitlError("hitl.store_unavailable", "execution vanished between insert and read");
+    return { execution: cur, created: false };
+  }
+
+  async getExecution(key: string): Promise<Execution | null> {
+    const r = await this.q(`SELECT doc FROM ${this.t.executions} WHERE key = $1`, [key]);
+    return r.rows[0] ? doc<Execution>(r.rows[0]) : null;
+  }
+
+  async settleExecution(
+    key: string,
+    o: { ok: boolean; error_type?: string; settled_at: string },
+  ): Promise<{ execution: Execution; changed: boolean } | null> {
+    const patch = {
+      status: "settled",
+      ok: o.ok,
+      settled_at: o.settled_at,
+      ...(o.error_type !== undefined ? { error_type: o.error_type } : {}),
+    };
+    const r = await this.q(
+      `UPDATE ${this.t.executions} SET status = 'settled', doc = doc || $2::jsonb WHERE key = $1 AND status = 'consumed' RETURNING doc`,
+      [key, JSON.stringify(patch)],
+    );
+    if (r.rows.length === 1) return { execution: doc<Execution>(r.rows[0]), changed: true };
+    const cur = await this.getExecution(key);
+    return cur ? { execution: cur, changed: false } : null;
+  }
+
+  async deleteExecution(key: string): Promise<void> {
+    await this.q(`DELETE FROM ${this.t.executions} WHERE key = $1 AND status = 'consumed'`, [key]);
+  }
+
+  async dueExecutions(beforeIso: string, limit: number): Promise<Execution[]> {
+    const r = await this.q(
+      `SELECT doc FROM ${this.t.executions} WHERE status = 'consumed' AND consumed_at <= $1 ORDER BY consumed_at LIMIT $2`,
+      [beforeIso, limit],
+    );
+    return r.rows.map((row) => doc<Execution>(row));
   }
 
   // ---------------------------------------------------------------- history

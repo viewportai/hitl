@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import math
 import re
 import socket
 import sys
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
 HELP = """viewport-hitl <command>
 
   check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
-  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T]
+  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
   test [paths]                                               run tests: blocks and *.test.yaml
   receipts verify <file.jsonl|store.sqlite|postgres://...> [--anchor sha256:...]
   pending --store <path|dsn> [paths]
@@ -107,9 +108,11 @@ def explain(
     context: Sequence[str] = (),
     actor: str | None = None,
     tenant: str | None = None,
+    usage: Sequence[str] = (),
     io: Io = CONSOLE,
 ) -> int:
-    """Print the decision trace for one action."""
+    """Print the decision trace for one action. Limit rules without ``--usage`` start from zero usage, so they are
+    decidable offline."""
     policy = _load(paths, io)
     if policy is None:
         return 1
@@ -130,7 +133,21 @@ def explain(
         action["tenant"] = tenant
     if ctx:
         action["context"] = ctx
-    io.out(policy.evaluate(action, {"usage": {}, "grants": []}).explain())
+    used: dict[str, float] = {}
+    for kv in usage:
+        rule, sep, raw_n = kv.rpartition("=")
+        try:
+            n = float(raw_n) if raw_n.strip() else 0.0  # Number("") is 0, as in the TypeScript CLI
+        except ValueError:
+            n = math.nan
+        if not sep or not rule or not math.isfinite(n):
+            io.err(f"--usage expects <rule>=<number>, got {kv}")
+            return 2
+        used[rule] = int(n) if n.is_integer() else n
+    for r in policy.rules:
+        if r.limit is not None and r.id not in used:
+            used[r.id] = 0
+    io.out(policy.evaluate(action, {"usage": used, "grants": []}).explain())
     return 0
 
 
@@ -335,6 +352,7 @@ def _parser() -> argparse.ArgumentParser:
     ):
         p.add_argument(flag)
     p.add_argument("--context", action="append", default=[])
+    p.add_argument("--usage", action="append", default=[])
     p.add_argument("--force", action="store_true")
     p.add_argument("-h", "--help", action="store_true")
     return p
@@ -357,7 +375,14 @@ def run(argv: Sequence[str], io: Io = CONSOLE) -> int:
         return check(pos, tools=ns.tools, channels=ns.channels.split(",") if ns.channels else None, io=io)
     if cmd == "explain":
         return explain(
-            pos, tool=need(ns.tool, "--tool"), args=ns.args, context=ns.context, actor=ns.actor, tenant=ns.tenant, io=io
+            pos,
+            tool=need(ns.tool, "--tool"),
+            args=ns.args,
+            context=ns.context,
+            actor=ns.actor,
+            tenant=ns.tenant,
+            usage=ns.usage,
+            io=io,
         )
     if cmd == "test":
         return test(pos, io=io)

@@ -29,6 +29,7 @@ class Authorization:
         "code",
         "consumed",
         "decision",
+        "execution_key",
         "message",
         "status",
     )
@@ -45,6 +46,7 @@ class Authorization:
         code: str | None = None,
         consumed: bool = False,
         settle: Settle | None = None,
+        execution_key: str | None = None,
     ) -> None:
         self.status: AuthorizationStatus = status
         self.action = action
@@ -57,6 +59,8 @@ class Authorization:
         self.consumed = consumed
         """True when this authorization consumed its approval (or reserved limits for an allow)."""
         # Refusals may carry args JSON cannot represent (that is why they were refused): keep a readable copy.
+        self.execution_key = execution_key
+        """The execution key to settle from any process: ``await gate.settle(execution_key, ok=True)`` (D1)."""
         self._args = json.dumps(args, default=repr) if args is not None else None
         self._settle = settle
         self._settled = False

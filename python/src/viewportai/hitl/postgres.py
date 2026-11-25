@@ -19,9 +19,20 @@ from viewportai.core import new_id
 from ._conflict import Conflict
 from ._errors import HitlError
 from ._modules import callable_module
-from ._types import Approval, ApprovalStatus, Grant
+from ._types import Approval, ApprovalStatus, Execution, Grant
 from .receipts import ChainHead, Receipt
-from .store import ANY_TENANT, Created, GrantQuery, HistoryEntry, Page, ReserveResult, decode_cursor, encode_cursor
+from .store import (
+    ANY_TENANT,
+    Created,
+    ExecutionPut,
+    ExecutionSettled,
+    GrantQuery,
+    HistoryEntry,
+    Page,
+    ReserveResult,
+    decode_cursor,
+    encode_cursor,
+)
 
 if TYPE_CHECKING:
     import builtins
@@ -108,7 +119,9 @@ class PostgresStore:
         if not _PREFIX.fullmatch(prefix):
             raise HitlError("hitl.store_invalid", "postgres prefix must be letters, digits and _")
         self.dsn = dsn
-        self.tables = {k: f"{prefix}{k}" for k in ("approvals", "limits", "grants", "receipts", "history")}
+        self.tables = {
+            k: f"{prefix}{k}" for k in ("approvals", "limits", "grants", "receipts", "history", "executions")
+        }
         self._max = max_connections
         self._connect_fn = connect
         self._idle: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[AsyncConnection[Any]]] = (
@@ -152,6 +165,7 @@ class PostgresStore:
 
     async def _migrate(self, conn: AsyncConnection[Any]) -> None:
         a, li, g, r, h = (self.tables[k] for k in ("approvals", "limits", "grants", "receipts", "history"))
+        x = self.tables["executions"]
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('viewport_hitl_migrate'))")
             for sql in (
@@ -169,6 +183,9 @@ class PostgresStore:
                 f"CREATE TABLE IF NOT EXISTS {h} (seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL UNIQUE, "
                 "scope TEXT NOT NULL, at DOUBLE PRECISION NOT NULL, doc JSONB NOT NULL)",
                 f"CREATE INDEX IF NOT EXISTS {h}_scope ON {h} (scope, at, seq)",
+                f"CREATE TABLE IF NOT EXISTS {x} (key TEXT PRIMARY KEY, status TEXT NOT NULL, "
+                "consumed_at TEXT NOT NULL, doc JSONB NOT NULL)",
+                f"CREATE INDEX IF NOT EXISTS {x}_due ON {x} (status, consumed_at)",
                 f"CREATE TABLE IF NOT EXISTS {r} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, "
                 "doc JSONB NOT NULL)",
             ):
@@ -390,6 +407,53 @@ class PostgresStore:
     async def read_history(self, scope: str) -> builtins.list[HistoryEntry]:
         rows = await self._all(f"SELECT doc FROM {self.tables['history']} WHERE scope = %s ORDER BY at, seq", (scope,))
         return [HistoryEntry.from_json(_doc(r[0])) for r in rows]
+
+    # ---------------------------------------------------------------- executions
+
+    async def put_execution(self, execution: Execution) -> ExecutionPut:
+        x = self.tables["executions"]
+        row = await self._one(
+            f"INSERT INTO {x} (key, status, consumed_at, doc) VALUES (%s, %s, %s, %s::jsonb) "
+            "ON CONFLICT (key) DO NOTHING RETURNING doc",
+            (execution.key, execution.status, execution.consumed_at, execution.model_dump_json()),
+        )
+        if row:
+            return ExecutionPut(Execution.model_validate(_doc(row[0])), True)
+        cur = await self.get_execution(execution.key)
+        if cur is None:
+            raise HitlError("hitl.store_unavailable", "execution vanished between insert and read")
+        return ExecutionPut(cur, False)
+
+    async def get_execution(self, key: str) -> Execution | None:
+        row = await self._one(f"SELECT doc FROM {self.tables['executions']} WHERE key = %s", (key,))
+        return Execution.model_validate(_doc(row[0])) if row else None
+
+    async def settle_execution(
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+    ) -> ExecutionSettled | None:
+        patch: dict[str, Any] = {"status": "settled", "ok": ok, "settled_at": settled_at}
+        if error_type is not None:
+            patch["error_type"] = error_type
+        row = await self._one(
+            f"UPDATE {self.tables['executions']} SET status = 'settled', doc = doc || %s::jsonb "
+            "WHERE key = %s AND status = 'consumed' RETURNING doc",
+            (json.dumps(patch), key),
+        )
+        if row:
+            return ExecutionSettled(Execution.model_validate(_doc(row[0])), True)
+        cur = await self.get_execution(key)
+        return ExecutionSettled(cur, False) if cur is not None else None
+
+    async def delete_execution(self, key: str) -> None:
+        await self._exec(f"DELETE FROM {self.tables['executions']} WHERE key = %s AND status = 'consumed'", (key,))
+
+    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
+        rows = await self._all(
+            f"SELECT doc FROM {self.tables['executions']} WHERE status = 'consumed' AND consumed_at <= %s "
+            "ORDER BY consumed_at LIMIT %s",
+            (before_iso, limit),
+        )
+        return [Execution.model_validate(_doc(r[0])) for r in rows]
 
     # ---------------------------------------------------------------- grants
 

@@ -56,6 +56,8 @@ export interface Review {
   /** The action digest the reviewer saw. A mismatch is rejected. */
   digest: string;
   decided_via?: "channel" | "resume_payload" | "cli" | "code" | "api";
+  /** Set by the gate when a host reviewer decided membership: the approvers this review counts for. */
+  eligible_for?: string[];
   /** Set by the gate on an approve with edits: the digest of the edited action this review produced. */
   edit_digest?: string;
 }
@@ -108,6 +110,8 @@ export interface Approval {
   nonce: string | null;
   /** Set when `use_by` passed unused and the action was asked again: the id of the newer approval. */
   superseded_by: string | null;
+  /** The execution key whose consume used this approval (D1); set with `consumed_at`. */
+  execution_key?: string;
   [key: string]: unknown;
 }
 

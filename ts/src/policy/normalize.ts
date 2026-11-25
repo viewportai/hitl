@@ -64,6 +64,8 @@ export interface ApproverSpec {
   channel: string;
   to?: string;
   members?: string[];
+  /** `members: { permission }`: the host reviewer decides who may answer, given this permission. */
+  permission?: string;
   quorum?: number;
   timeoutMs?: number;
   onTimeout?: "deny" | "allow";
@@ -422,9 +424,15 @@ function normalizeApprover(issues: Issues, name: string, raw: unknown): Approver
     else if (raw.to.startsWith("$")) jsonPath(issues, raw.to, [...path, "to"]);
   }
   let members: string[] | undefined;
-  if (raw.members !== undefined) {
+  let permission: string | undefined;
+  if (isPlainObject(raw.members)) {
+    checkKeys(issues, raw.members, ["permission"], [...path, "members"]);
+    if (typeof raw.members.permission !== "string" || raw.members.permission.length === 0) {
+      issues.add([...path, "members", "permission"], "type", "expected a permission name the host reviewer checks");
+    } else permission = raw.members.permission;
+  } else if (raw.members !== undefined) {
     if (!Array.isArray(raw.members) || !raw.members.every((m) => typeof m === "string" && m.includes(":"))) {
-      issues.add([...path, "members"], "type", 'expected a list of identities like "slack:U01ABC"');
+      issues.add([...path, "members"], "type", 'expected a list of identities like "slack:U01ABC" or { permission }');
     } else members = raw.members as string[];
   }
   const quorum = raw.quorum === undefined ? undefined : positiveInt(issues, raw.quorum, [...path, "quorum"]);
@@ -442,6 +450,7 @@ function normalizeApprover(issues: Issues, name: string, raw: unknown): Approver
     channel: raw.channel,
     ...(typeof raw.to === "string" ? { to: raw.to } : {}),
     ...(members ? { members } : {}),
+    ...(permission !== undefined ? { permission } : {}),
     ...(quorum !== undefined ? { quorum } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(ot !== undefined ? { onTimeout: ot } : {}),

@@ -45,3 +45,20 @@ storeContract("sqlite (node:sqlite)", () => new SqliteStore(join(dir, `n${++n}.s
   skip: nodeSqlite ? false : "node:sqlite needs Node >= 22.13 (or --experimental-sqlite)",
   cleanup: async (s) => s.close?.(),
 });
+
+import { Gate } from "../src/gate.js";
+import { durableContract } from "../src/testing/durable-contract.js";
+
+durableContract("memory", (o) => new Gate(o), { makeStore: () => new MemoryStore() });
+durableContract("sqlite", (o) => new Gate(o), {
+  makeStore: () => new SqliteStore(join(dir, `d${++n}.sqlite`), { driver: "better-sqlite3" }),
+  cleanup: async (s) => s.close?.(),
+});
+durableContract("postgres", (o) => new Gate(o), {
+  makeStore: () => new PostgresStore(dsn as string, { prefix: `hitl_d${process.pid}_${++p}_` }),
+  skip: dsn ? false : "set VIEWPORT_HITL_TEST_POSTGRES_DSN",
+  cleanup: async (s) => {
+    await (s as PostgresStore).dropTables();
+    await s.close?.();
+  },
+});

@@ -12,6 +12,7 @@ import type { Receipt } from "../receipts/chain.js";
 import type {
   ApprovalQuery,
   Conflict,
+  Execution,
   GrantQuery,
   HistoryAppendOptions,
   HistoryEntry,
@@ -85,6 +86,13 @@ CREATE TABLE IF NOT EXISTS hitl_history (
   doc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hitl_history_scope ON hitl_history (scope, at, seq);
+CREATE TABLE IF NOT EXISTS hitl_executions (
+  key TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  consumed_at TEXT NOT NULL,
+  doc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hitl_executions_due ON hitl_executions (status, consumed_at);
 CREATE TABLE IF NOT EXISTS hitl_receipts (
   seq INTEGER PRIMARY KEY,
   entry_digest TEXT NOT NULL,
@@ -373,6 +381,64 @@ export class SqliteStore implements HitlStore {
       this.st(db, "UPDATE hitl_grants SET revoked_at = ?, doc = ? WHERE id = ?").run(nowIso, JSON.stringify(g), id);
       return true;
     });
+  }
+
+  // ---------------------------------------------------------------- executions
+
+  async putExecution(e: Execution): Promise<{ execution: Execution; created: boolean }> {
+    return this.tx((db) => {
+      const r = this.st(
+        db,
+        "INSERT INTO hitl_executions (key, status, consumed_at, doc) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+      ).run(e.key, e.status, e.consumed_at, JSON.stringify(e));
+      if (Number(r.changes) === 1) return { execution: structuredClone(e), created: true };
+      return {
+        execution: parse<Execution>(this.st(db, "SELECT doc FROM hitl_executions WHERE key = ?").get(e.key)),
+        created: false,
+      };
+    });
+  }
+
+  async getExecution(key: string): Promise<Execution | null> {
+    const row = this.st(await this.conn(), "SELECT doc FROM hitl_executions WHERE key = ?").get(key);
+    return row ? parse<Execution>(row) : null;
+  }
+
+  async settleExecution(
+    key: string,
+    o: { ok: boolean; error_type?: string; settled_at: string },
+  ): Promise<{ execution: Execution; changed: boolean } | null> {
+    return this.tx((db) => {
+      const row = this.st(db, "SELECT doc FROM hitl_executions WHERE key = ?").get(key);
+      if (!row) return null;
+      const e = parse<Execution>(row);
+      if (e.status === "settled") return { execution: e, changed: false };
+      const next: Execution = {
+        ...e,
+        status: "settled",
+        ok: o.ok,
+        settled_at: o.settled_at,
+        ...(o.error_type !== undefined ? { error_type: o.error_type } : {}),
+      };
+      this.st(db, "UPDATE hitl_executions SET status = 'settled', doc = ? WHERE key = ? AND status = 'consumed'").run(
+        JSON.stringify(next),
+        key,
+      );
+      return { execution: next, changed: true };
+    });
+  }
+
+  async deleteExecution(key: string): Promise<void> {
+    this.st(await this.conn(), "DELETE FROM hitl_executions WHERE key = ? AND status = 'consumed'").run(key);
+  }
+
+  async dueExecutions(beforeIso: string, limit: number): Promise<Execution[]> {
+    return this.st(
+      await this.conn(),
+      "SELECT doc FROM hitl_executions WHERE status = 'consumed' AND consumed_at <= ? ORDER BY consumed_at LIMIT ?",
+    )
+      .all(beforeIso, limit)
+      .map((r) => parse<Execution>(r));
   }
 
   // ---------------------------------------------------------------- history

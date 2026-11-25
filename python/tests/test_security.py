@@ -460,3 +460,20 @@ async def test_args_json_cannot_represent_are_refused() -> None:
     for bad in (float("nan"), float("inf"), object()):
         auth = await gate.authorize({"tool": "x", "args": {"v": bad}})
         assert auth.status == "denied" and auth.code == "hitl.invalid_args"
+
+
+async def test_webhook_reviews_are_namespaced_under_the_channel() -> None:
+    policy = {"approvers": {"finance": {"channel": "slack", "members": ["slack:UDANA"]}}, "rules": REFUNDS["rules"]}
+    gate, _ = gate_with(
+        policy, channels=[hitl.webhook(secret="out", inbound_secret="in"), Inbox("slack")], mode="suspend"
+    )
+    a = await gate.authorize(ACTION)
+    assert a.approval is not None
+    app = gate.webhooks()
+    now = _now(gate)
+    body = {"approval_id": a.approval.id, "answer": "approve", "by": "slack:UDANA", "digest": a.approval.action_digest}
+    signed_out = webhook_request(secret="out", body=body, id="m1", now=now, path="/webhook")
+    assert (await app.dispatch(signed_out)).status == 401, "the outbound secret cannot sign answers"
+    forged = webhook_request(secret="in", body=body, id="m2", now=now, path="/webhook")
+    r = await app.dispatch(forged)
+    assert json.loads(r.body)["code"] == "hitl.not_a_member", "a webhook cannot answer as a slack member"

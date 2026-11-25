@@ -25,9 +25,10 @@ from viewportai.core import MatchResult, iso_timestamp, match, parse_duration
 from viewportai.core.testing import FakeClock, SequentialIds
 
 from ._conflict import Conflict
+from ._errors import HitlError
 from ._gate import Gate
 from ._scope import CURRENT_FAKE, FakeRecord
-from ._types import Action, Approval, Grant, ReviewInput
+from ._types import Action, Approval, Execution, Grant, ReviewInput
 from .approvers import ApproverContext, Deferred
 from .channel import InboundRequest
 from .crypto import sign_slack, standard_webhook_headers
@@ -518,6 +519,57 @@ async def _history(store: HitlStore, writers: int) -> None:
     assert await store.read_history("-|thread:none") == []
 
 
+async def _executions(store: HitlStore, writers: int) -> None:
+    key = f"exe:{time.time_ns()}"
+
+    def exe(n: int, k: str = key) -> Execution:
+        return Execution.model_validate(
+            {
+                "key": k,
+                "approval_id": None,
+                "action_digest": "sha256:" + (str(n) * 64)[:64],
+                "reservations": [f"rsv_{n}"],
+                "status": "consumed",
+                "consumed_at": iso_timestamp(T0),
+                "decision": {
+                    "effect": "allow",
+                    "rules": ["r"],
+                    "reason": "",
+                    "risk": 0,
+                    "policy_digest": "sha256:" + "c" * 64,
+                },
+                "action": {"tool": "t", "args_digest": "sha256:" + "a" * 64},
+                "history": None,
+            }
+        )
+
+    puts = await asyncio.gather(*(store.put_execution(exe(i % 9)) for i in range(writers)))
+    assert sum(p.created for p in puts) == 1, "exactly one put creates"
+    assert len({p.execution.action_digest for p in puts}) == 1, "every put sees the winner"
+    assert any(e.key == key for e in await store.due_executions(iso_timestamp(T0), 1000))
+    assert await store.settle_execution("exe:missing", ok=True, settled_at=iso_timestamp(T0)) is None
+    settles = await asyncio.gather(
+        *(
+            store.settle_execution(
+                key, ok=i % 2 == 0, settled_at=iso_timestamp(T0 + 1), error_type="E" if i % 2 else None
+            )
+            for i in range(writers)
+        )
+    )
+    assert sum(1 for s in settles if s is not None and s.changed) == 1, "settle happens once"
+    final = await store.get_execution(key)
+    assert final is not None and final.status == "settled"
+    assert all(s is not None and s.execution.ok == final.ok for s in settles)
+    assert all(e.key != key for e in await store.due_executions(iso_timestamp(T0 + 10), 1000))
+    await store.delete_execution(key)
+    assert await store.get_execution(key) is not None, "settled executions are kept"
+    other = exe(1, f"{key}:2")
+    await store.put_execution(other)
+    await store.delete_execution(other.key)
+    assert await store.get_execution(other.key) is None
+    assert await store.get_execution("exe:missing") is None
+
+
 async def _watch(store: HitlStore, writers: int) -> None:
     watch = getattr(store, "watch", None)
     if watch is None:
@@ -542,12 +594,192 @@ _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("stores, finds and revokes grants by scope, tool and tenant", _grants),
     ("appends receipts with compare-and-set on the chain head", _receipts),
     ("keeps per-scope history ordered and bounded by retention and count", _history),
+    ("puts executions if absent, settles once under races, lists due and deletes only unsettled", _executions),
     ("pushes new versions to watchers when it supports watch", _watch),
 )
 STORE_CONTRACT_CHECKS: tuple[str, ...] = tuple(n for n, _ in _CHECKS)
 
 
+# ---------------------------------------------------------------- durable contract
+
+DURABLE_POLICY: dict[str, Any] = {
+    "approvers": {"ops": {"channel": "durable"}},
+    "rules": {
+        "sends": {"allow": "send"},
+        "send-budget": {"ask": "send", "limit": {"max": 100, "per": "24h"}},
+        "deploys": {"ask": "deploy", "approver": "ops"},
+    },
+}
+"""The policy the durable contract runs: a counted limit (so reservations are observable) and one approval rule."""
+
+_HOUR = 3_600_000
+
+
+class _DurableChannel:
+    name = "durable"
+
+    async def deliver(self, request: ApprovalRequest) -> str | None:
+        return None
+
+
+class _World:
+    def __init__(self, store: HitlStore, make_gate: Callable[..., Gate]) -> None:
+        self.store = store
+        self.clock = FakeClock("2026-11-25T10:00:00.000Z")
+        self._make = make_gate
+
+    def gate(self) -> Gate:
+        """A fresh gate on the same store: a new process."""
+        return self._make(
+            DURABLE_POLICY, store=self.store, clock=self.clock, receipts=True, channels=[_DurableChannel()]
+        )
+
+    async def usage(self) -> float:
+        return await self.store.usage("-|send-budget|*", 24 * _HOUR, self.clock.now())
+
+    async def executed(self) -> list[dict[str, Any]]:
+        receipts = self.store.receipts
+        if receipts is None:
+            return []
+        return [r async for r in receipts.read() if r.get("kind") == "executed"]
+
+
+def _send(call: str) -> dict[str, Any]:
+    return {"tool": "send", "args": {"to": "a@example.com"}, "call_id": call}
+
+
+def _k(call: str) -> str:
+    return f"durable:{call}"
+
+
+async def _crash_after_consume(w: _World) -> None:
+    a = await w.gate().authorize(_send("c1"), execution_key=_k("c1"), wait=False)
+    assert a.status == "allowed"
+    b = await w.gate().authorize(_send("c1"), execution_key=_k("c1"), wait=False)
+    assert (b.status, b.consumed, b.execution_key) == ("allowed", True, _k("c1")), "recovery is granted"
+    await b.succeeded()
+    assert await w.usage() == 1, "reservations commit once"
+    assert len(await w.executed()) == 1, "one executed receipt"
+
+
+async def _crash_after_effect(w: _World) -> None:
+    await w.gate().authorize(_send("c2"), execution_key=_k("c2"), wait=False)
+    assert (await w.gate().settle(_k("c2"), ok=True)).changed
+    assert not (await w.gate().settle(_k("c2"), ok=True)).changed, "settle is idempotent"
+    assert (await w.gate().settle(_k("c2"), ok=False, error_type="late")).execution.ok is True
+    assert await w.usage() == 1
+    assert len(await w.executed()) == 1
+
+
+async def _crash_after_settle(w: _World) -> None:
+    a = await w.gate().authorize(_send("c3"), execution_key=_k("c3"), wait=False)
+    await a.succeeded()
+    retry = await w.gate().authorize(_send("c3"), execution_key=_k("c3"), wait=False)
+    assert (retry.status, retry.code) == ("denied", "hitl.already_used"), "a settled key is not granted again"
+    assert await w.usage() == 1
+    assert len(await w.executed()) == 1
+
+
+async def _approval_once(w: _World) -> None:
+    deploy = {"tool": "deploy", "args": {"svc": "api"}, "call_id": "d1"}
+    p = await w.gate().authorize(deploy, wait=False)
+    assert p.status == "pending" and p.approval is not None
+    await w.gate().respond(p.approval.id, {"answer": "approve", "by": "durable:ops"})
+    await w.gate().authorize(deploy, execution_key=_k("d1"), wait=False)
+    again = await w.gate().authorize(deploy, execution_key=_k("d1"), wait=False)
+    assert (again.status, again.consumed) == ("approved", True)
+    other = await w.gate().authorize(deploy, execution_key=_k("d1-other"), wait=False)
+    assert (other.status, other.code) == ("denied", "hitl.already_used"), "one approval, one execution key"
+    await w.gate().settle(_k("d1"), ok=True)
+    assert len(await w.executed()) == 1
+
+
+async def _key_mismatch(w: _World) -> None:
+    await w.gate().authorize(_send("c4"), execution_key=_k("c4"), wait=False)
+    other = await w.gate().authorize(
+        {**_send("c4"), "args": {"to": "b@example.com"}}, execution_key=_k("c4"), wait=False
+    )
+    assert (other.status, other.code) == ("denied", "hitl.execution_key_mismatch")
+    code: str | None = None
+    try:
+        await w.gate().settle("durable:unknown", ok=True)
+    except HitlError as e:
+        code = e.code
+    assert code == "hitl.unknown_execution", "settling an unknown key must raise hitl.unknown_execution"
+
+
+async def _sweep_releases(w: _World) -> None:
+    await w.gate().authorize(_send("c5"), execution_key=_k("c5"), wait=False)
+    assert await w.usage() == 1
+    w.clock.advance(16 * 60_000)
+    assert await w.gate().sweep() >= 1
+    assert await w.usage() == 0, "nothing leaks"
+    [receipt] = await w.executed()
+    assert (receipt["ok"], receipt.get("error_type"), receipt.get("execution_key")) == (
+        False,
+        "hitl.unsettled",
+        _k("c5"),
+    )
+    assert await w.gate().sweep() == 0
+
+
+async def _concurrent_one_key(w: _World) -> None:
+    results = await asyncio.gather(
+        *(w.gate().authorize(_send("c6"), execution_key=_k("c6"), wait=False) for _ in range(8))
+    )
+    assert all(r.status == "allowed" for r in results)
+    await asyncio.gather(*(r.succeeded() for r in results))
+    assert await w.usage() == 1, "concurrent consumes under one key reserve once"
+    assert len(await w.executed()) == 1
+
+
+_DURABLE_CHECKS: Sequence[tuple[str, Callable[[_World], Awaitable[None]]]] = (
+    ("crash after consume, before the effect: recovery is granted and settles once", _crash_after_consume),
+    (
+        "crash after the effect, before settle: another process settles by key; settle is idempotent",
+        _crash_after_effect,
+    ),
+    ("crash after settle: a retried step is refused, nothing is counted twice", _crash_after_settle),
+    ("an approved action recovers across processes and its approval is used once", _approval_once),
+    ("the same key with a different action is refused", _key_mismatch),
+    ("unsettled executions are released by sweep and recorded unsettled; nothing leaks", _sweep_releases),
+    ("concurrent consumes under one key reserve once", _concurrent_one_key),
+)
+DURABLE_CONTRACT_CHECKS: tuple[str, ...] = tuple(n for n, _ in _DURABLE_CHECKS)
+
+
+async def durable_contract(
+    make_gate: Callable[..., Gate] = Gate,
+    *,
+    make_store: Callable[[], HitlStore | Awaitable[HitlStore]] = MemoryStore,
+    cleanup: Callable[[HitlStore], object] | None = None,
+) -> None:
+    """The durable-execution contract (DESIGN D1): crashes injected before, between and after consume, effect and
+    settle. A crash is modeled by building a fresh gate on the same store (a new process). Asserts the effect is
+    granted on recovery, reservations commit exactly once, exactly one ``executed`` receipt is written and nothing
+    leaks after ``sweep()``. ``make_gate(policy, **options)`` must pass everything through to ``Gate``::
+
+        async def test_durable():
+            await hitl.testing.durable_contract(make_store=lambda: hitl.sqlite(path))
+    """
+    for name, check in _DURABLE_CHECKS:
+        made = make_store()
+        store = await made if inspect.isawaitable(made) else made
+        try:
+            await check(_World(store, make_gate))
+        except AssertionError as e:
+            raise AssertionError(f"durable contract: {name}: {e}") from e
+        finally:
+            if cleanup is not None:
+                out = cleanup(store)
+                if inspect.isawaitable(out):
+                    await out
+            await store.close()
+
+
 __all__ = [
+    "DURABLE_CONTRACT_CHECKS",
+    "DURABLE_POLICY",
     "STORE_CONTRACT_CHECKS",
     "AnswerScript",
     "FakeApprovals",
@@ -557,6 +789,7 @@ __all__ = [
     "ScriptedAnswer",
     "SequentialIds",
     "decide",
+    "durable_contract",
     "fake_approvals",
     "fake_gate",
     "sample_approval",

@@ -26,6 +26,16 @@ export type IdentityResolver =
   | ((principal: string) => string | null | undefined | Promise<string | null | undefined>)
   | Readonly<Record<string, string>>;
 
+/** The approver a reviewer is asked about: its name and what YAML declared. */
+export interface ApproverRef {
+  readonly name: string;
+  readonly permission?: string;
+  readonly members?: readonly string[];
+}
+
+/** `(approver, identity, approval) => boolean`: may `identity` answer for `approver` on this approval? */
+export type Reviewer = (approver: ApproverRef, identity: string, approval: Approval) => boolean | Promise<boolean>;
+
 export type GateMode = "wait" | "suspend";
 
 export interface GateOptions {
@@ -48,6 +58,13 @@ export interface GateOptions {
   /** Default `wait`. Adapters pick per call. */
   mode?: GateMode;
   identities?: IdentityResolver;
+  /**
+   * Host decision on who may answer (D3): called for approvers whose YAML `members` is `{ permission }` (the host
+   * decides) or a list (list membership AND the host's yes). Errors and timeouts reject (`hitl.not_a_member`).
+   */
+  reviewer?: Reviewer;
+  /** Per reviewer call. Default 5000 ms, on the gate's clock. */
+  reviewerTimeoutMs?: number;
   scorers?: Readonly<Record<string, Scorer>>;
   /** Per scorer. Default 1000 ms. */
   scorerTimeoutMs?: number;
@@ -99,6 +116,12 @@ export interface AuthorizeOptions {
    * wrappers use it through `gate.redeem`.
    */
   create?: boolean;
+  /**
+   * Durable execution key (D1). A consume under a key is recorded; consuming again with the same key and action
+   * returns the same granted Authorization (crash recovery), and `gate.settle(key)` settles it from any process.
+   * Default: `<adapter>:<scope>:<call_id>:<action_digest>` when `adapter` and a call id are given, else generated.
+   */
+  executionKey?: string;
   /** Id of the recorded `tool_call` event this action belongs to (set by `gate.wrap`; adapters may pass it). */
   toolCallId?: string;
   signal?: AbortSignal;
@@ -166,6 +189,8 @@ const OPTION_KEYS = new Set([
   "receiptsRequired",
   "mode",
   "identities",
+  "reviewer",
+  "reviewerTimeoutMs",
   "scorers",
   "scorerTimeoutMs",
   "redact",

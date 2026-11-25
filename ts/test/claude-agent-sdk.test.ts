@@ -159,7 +159,10 @@ describe("claude-agent-sdk hooks", () => {
     await until(() => ch.requests.length === 1);
     await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
     expect(await p).toMatchObject({ permissionDecision: "allow", updatedInput: { command: "ls" } });
-    // Replaying the same tool use (a re-fired hook) cannot use the consumed approval again.
+    // A re-fired hook before the call settled is a re-entry under the same execution key (D1): the same grant.
+    expect(await pre(h, preInput("Bash", { command: "ls" }, "t1"))).toMatchObject({ permissionDecision: "allow" });
+    // Once PostToolUse settled it, replaying the same tool use cannot use the approval again.
+    await post(h, postInput("Bash", "t1"));
     expect(await pre(h, preInput("Bash", { command: "ls" }, "t1"))).toMatchObject({
       permissionDecision: "deny",
       permissionDecisionReason: "This approval was already used",

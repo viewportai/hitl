@@ -22,8 +22,6 @@ def emit_approval(
     wait_ms: float | None = None,
     sink: SinkLike | None = None,
 ) -> None:
-    if status == "pending":
-        return
     event: dict[str, Any] = {
         "type": "approval",
         "tool_name": tool,
@@ -32,8 +30,9 @@ def emit_approval(
         "rules": list(decision.rules),
         "reason": decision.reason,
         "risk": decision.risk,
-        "decided_by": (approval.decided_by if approval is not None else None) or "policy",
     }
+    if status != "pending":
+        event["decided_by"] = (approval.decided_by if approval is not None else None) or "policy"
     if call_id is not None:
         event["call_id"] = call_id
     if tool_call_id is not None:

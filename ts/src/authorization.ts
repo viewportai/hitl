@@ -12,6 +12,8 @@ export interface AuthorizationInit {
   code?: string | undefined;
   /** True when the approval was consumed and limits reserved: the caller may execute now. */
   consumed?: boolean;
+  /** The execution key this grant was recorded under (D1). */
+  executionKey?: string;
   settle?: ((ok: boolean, error?: unknown) => Promise<void>) | undefined;
 }
 
@@ -31,6 +33,8 @@ export class Authorization {
   readonly code: string | undefined;
   /** True when this authorization consumed its approval (or reserved limits for an allow). */
   readonly consumed: boolean;
+  /** The execution key to settle from any process: `gate.settle(executionKey, { ok })` (D1). */
+  readonly executionKey: string | undefined;
   private readonly frozenArgs: unknown;
   private readonly settleFn: ((ok: boolean, error?: unknown) => Promise<void>) | undefined;
   private settled = false;
@@ -44,6 +48,7 @@ export class Authorization {
     this.message = init.message;
     this.code = init.code;
     this.consumed = init.consumed ?? false;
+    this.executionKey = init.executionKey;
     this.settleFn = init.settle;
   }
 

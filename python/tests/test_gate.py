@@ -685,7 +685,7 @@ async def test_redeem_never_creates_and_reports_once() -> None:
     assert (await gate.redeem({"tool": "get_x", "call_id": "r2"})).status == "allowed"
     assert (await gate.redeem({"tool": "nope", "call_id": "r3"})).status == "denied"
     statuses = [e.model_dump()["status"] for e in sink.events if e.model_dump().get("call_id") == "r1"]
-    assert statuses == ["denied", "approved"]
+    assert statuses == ["pending", "denied", "approved"]
 
 
 async def test_a_refusal_is_reported_once_across_hook_and_wrapper() -> None:
@@ -711,3 +711,19 @@ async def test_approval_events_carry_the_tool_call_id() -> None:
     call = next(e for e in events if e.type == "tool_call")
     approval = next(e for e in events if e.type == "approval")
     assert approval.model_dump()["tool_call_id"] == call.id
+
+
+async def test_pending_event_at_suspension_links_the_terminal_event() -> None:
+    sink = collect()
+    gate, _ = gate_with(REFUNDS, channels=[Inbox()], sink=sink)
+    a = await gate.authorize(ACTION, wait=False)
+    await gate.authorize(ACTION, wait=False)
+    assert a.approval is not None
+    await gate.respond(a.approval.id, hitl.approve(by="inbox:dana"))
+    await gate.authorize(ACTION, wait=False)
+    events = [e.model_dump(exclude_none=True) for e in sink.events]
+    assert [(e["status"], e["approval_id"], e["decision"]) for e in events] == [
+        ("pending", a.approval.id, "ask"),
+        ("approved", a.approval.id, "ask"),
+    ]
+    assert "decided_by" not in events[0]

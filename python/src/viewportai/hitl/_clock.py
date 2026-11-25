@@ -5,6 +5,7 @@ lands it, or a minimal custom clock) fall back to a real ``asyncio.sleep``."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
@@ -42,14 +43,22 @@ async def within(clock: Clock, ms: float, work: Awaitable[T]) -> T:
     try:
         done, _ = await asyncio.wait({task, timer}, return_when=asyncio.FIRST_COMPLETED)
     except BaseException:
-        task.cancel()
-        timer.cancel()
+        await _drop(task, timer)
         raise
     if task in done:
-        timer.cancel()
+        await _drop(timer)
         return task.result()
-    task.cancel()
+    await _drop(task)
     raise ClockTimeout
+
+
+async def _drop(*futures: asyncio.Future[Any]) -> None:
+    """Cancel and wait, so a fake clock's sleeper list is clean when this returns."""
+    for f in futures:
+        f.cancel()
+    for f in futures:
+        with contextlib.suppress(BaseException):
+            await f
 
 
 __all__ = ["ClockTimeout", "sleep_on", "within"]

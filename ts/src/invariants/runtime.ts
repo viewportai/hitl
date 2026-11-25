@@ -146,6 +146,48 @@ async function record(
   }
 }
 
+/** What to remember about this action when it executes: its look-back scopes and projected event (no `ok` yet). */
+export function historyFor(
+  invariants: readonly CompiledInvariant[],
+  action: Action,
+): { scopes: string[]; event: EventDoc } | null {
+  const kinds = lookBackScopes(invariants);
+  if (kinds.length === 0) return null;
+  const scopes = kinds.map((k) => scopeId(k, action)).filter((x): x is string => x !== null);
+  if (scopes.length === 0) return null;
+  const keys = argKeys(invariants);
+  const args = action.args;
+  const projected =
+    keys === null
+      ? args
+      : typeof args === "object" && args !== null && !Array.isArray(args)
+        ? Object.fromEntries(Object.entries(args).filter(([k]) => keys.has(k)))
+        : {};
+  return {
+    scopes,
+    event: {
+      type: "tool_call",
+      tool_name: action.tool,
+      ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
+      args: projected,
+    },
+  };
+}
+
+/** Append a prepared history event (from `historyFor`) with its outcome. */
+export async function appendHistoryEvent(
+  store: HistoryStore,
+  h: { scopes: string[]; event: EventDoc },
+  ok: boolean,
+  now: number,
+  ids: IdGenerator,
+  options: HistoryOptions,
+): Promise<void> {
+  for (const scope of h.scopes) {
+    await store.appendHistory({ id: ids.next("hst"), scope, at: now, event: { ...h.event, ok } }, { now, ...options });
+  }
+}
+
 /** Remember an executed tool call (only the projection invariants reference). */
 export async function recordToolCall(
   store: HistoryStore,

@@ -10,6 +10,7 @@ from ._lifecycle import (
     eligible,
     expire_if_due,
     satisfy,
+    structurally_eligible,
 )
 from ._request import ApprovalRequest, approval_request, resolve_to
 
@@ -29,4 +30,5 @@ __all__ = [
     "satisfy",
     "scope_key",
     "scope_keys",
+    "structurally_eligible",
 ]

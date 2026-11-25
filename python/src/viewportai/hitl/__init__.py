@@ -10,7 +10,7 @@
 
 Stores, channels and adapters load lazily: ``hitl.sqlite(...)``, ``hitl.postgres(...)``, ``hitl.slack(...)``,
 ``hitl.webhook(...)``, ``hitl.web(...)``, ``hitl.cli()``, ``hitl.langgraph``, ``hitl.claude_agent_sdk``,
-``hitl.openai_agents``, ``hitl.testing``.
+``hitl.openai_agents``, ``hitl.pydantic_ai``, ``hitl.testing``.
 """
 
 from __future__ import annotations
@@ -22,7 +22,17 @@ from ._authorization import Authorization
 from ._conflict import Conflict
 from ._digest import action_digest, bound_context, freeze_args, match_digest, short_digest
 from ._errors import ActionDenied, ApprovalPending, HitlError, PolicyError
-from ._gate import AsyncGatedFunction, Gate, GatedFunction, InvariantOptions, PolicyInfo, SyncGate, gated_by
+from ._gate import (
+    ApproverRef,
+    AsyncGatedFunction,
+    Gate,
+    GatedFunction,
+    InvariantOptions,
+    PolicyInfo,
+    Reviewer,
+    SyncGate,
+    gated_by,
+)
 from ._types import (
     TERMINAL,
     Action,
@@ -49,7 +59,10 @@ from .receipts import FileReceipts, ReceiptLog, file_receipts, verify_receipts
 from .store import HistoryEntry, HistoryStore, HitlStore, MemoryStore, memory
 
 if TYPE_CHECKING:
+    from . import claude_agent_sdk as claude_agent_sdk
     from . import langgraph as langgraph
+    from . import openai_agents as openai_agents
+    from . import pydantic_ai as pydantic_ai
     from . import testing as testing
     from .cli import cli as cli
     from .postgres import postgres as postgres
@@ -98,6 +111,7 @@ __all__ = [
     "ApprovalStatus",
     "Approver",
     "ApproverContext",
+    "ApproverRef",
     "AsyncGatedFunction",
     "Authorization",
     "AuthorizationStatus",
@@ -131,6 +145,7 @@ __all__ = [
     "RespondResult",
     "Review",
     "ReviewInput",
+    "Reviewer",
     "SyncGate",
     "WebhookApp",
     "action_digest",

@@ -26,6 +26,7 @@ from viewportai.core import (
     IdGenerator,
     SinkLike,
     SpecError,
+    SpecIssue,
     Tool,
     ToolCall,
     ToolNext,
@@ -44,7 +45,7 @@ from ._authorization import Authorization
 from ._clock import ClockTimeout, sleep_on, within
 from ._conflict import Conflict
 from ._digest import FrozenArgs, action_digest, freeze_args, match_digest
-from ._errors import HitlError
+from ._errors import HitlError, PolicyError
 from ._events import emit_approval
 from ._otel import NOOP, SpanLike, span
 from ._scope import FakeRecord, FakeScope, current_fake
@@ -59,6 +60,9 @@ from ._types import (
     DecisionRecord,
     Delivery,
     Effect,
+    Execution,
+    ExecutionAction,
+    ExecutionHistory,
     Grant,
     Requirement,
     Review,
@@ -96,15 +100,25 @@ from .invariants import (
     DEFAULT_HISTORY_MAX_ENTRIES,
     HistoryOptions,
     InvariantFacts,
+    append_history_event,
+    history_for,
     load_invariant_facts,
     record_approval,
-    record_tool_call,
     reserve_invariants,
 )
 from .policy import ApproverSpec, Decision, Facts, Policy, PolicyInput, Rule, refusal
 from .policy._evaluate import limit_amount, limit_partition, rule_scope_matches
 from .receipts import ReceiptLog
-from .store import ANY_TENANT, GrantQuery, HitlStore, MemoryStore, ReceiptStore, WatchableStore
+from .store import (
+    ANY_TENANT,
+    ExecutionPut,
+    ExecutionSettled,
+    GrantQuery,
+    HitlStore,
+    MemoryStore,
+    ReceiptStore,
+    WatchableStore,
+)
 
 if TYPE_CHECKING:
     import builtins
@@ -128,6 +142,19 @@ DEFAULT_RESERVATION_TTL: Final = "15m"
 MAX_CAS_RETRIES: Final = 16
 
 _log = logging.getLogger("viewportai.hitl")
+
+
+@dataclass(frozen=True, slots=True)
+class ApproverRef:
+    """The approver a host reviewer is asked about: its name and what YAML declared."""
+
+    name: str
+    permission: str | None = None
+    members: tuple[str, ...] | None = None
+
+
+Reviewer: TypeAlias = "Callable[[ApproverRef, str, Approval], bool | Awaitable[bool]]"
+"""``(approver, identity, approval) -> bool``: may ``identity`` answer for ``approver`` on this approval? (D3)"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +272,8 @@ class Gate:
         receipts_required: bool = True,
         mode: GateMode = "wait",
         identities: IdentityResolver | None = None,
+        reviewer: Reviewer | None = None,
+        reviewer_timeout_ms: float = 5000,
         scorers: Mapping[str, Scorer] | None = None,
         scorer_timeout_ms: float = 1000,
         redact: Callable[[Any, Action], Any] | None = None,
@@ -276,6 +305,8 @@ class Gate:
         self._receipts_required = receipts_required
         self._mode: GateMode = mode
         self._identities = identities
+        self._reviewer = reviewer
+        self._reviewer_timeout_ms = reviewer_timeout_ms
         self._scorer_timeout_ms = scorer_timeout_ms
         self._redact = redact
         self._deny_message = deny_message
@@ -319,14 +350,33 @@ class Gate:
         return ReceiptLog(store, lambda: self._ids.next("rcp"), lambda: iso_timestamp(self._clock.now()))
 
     def _load_policy(self) -> Policy:
-        if isinstance(self._policy_input, Policy):
-            return self._policy_input
-        return Policy.resolve(
-            self._policy_input,
-            default=self._default,
-            known_approvers=self._approvers.keys(),
-            known_scorers=self._scorers.keys() if self._scorers_strict else None,
+        policy = (
+            self._policy_input
+            if isinstance(self._policy_input, Policy)
+            else Policy.resolve(
+                self._policy_input,
+                default=self._default,
+                known_approvers=self._approvers.keys(),
+                known_scorers=self._scorers.keys() if self._scorers_strict else None,
+            )
         )
+        if self._reviewer is None:
+            missing = [a for a in policy.approvers.values() if a.permission is not None]
+            if missing:
+                raise PolicyError(
+                    [
+                        SpecIssue(
+                            path=f"approvers.{a.name}.members.permission",
+                            code="reviewer_required",
+                            message=f'members: {{ permission: "{a.permission}" }} needs a reviewer: Gate(reviewer=...)',
+                            file=a.source.file if a.source else None,
+                            line=a.source.line if a.source else None,
+                            column=a.source.column if a.source else None,
+                        )
+                        for a in missing
+                    ]
+                )
+        return policy
 
     # ---------------------------------------------------------------- reading and registration
 
@@ -528,6 +578,7 @@ class Gate:
         input_schema: Mapping[str, Any] | None = None,
         sink: SinkLike | None = None,
         tool_call_id: str | None = None,
+        execution_key: str | None = None,
     ) -> Authorization:
         """The execution-time check for adapters with a native approval step: like ``authorize`` with
         ``consume=True``, but it only redeems an approval that already exists for this exact action and never creates
@@ -544,6 +595,7 @@ class Gate:
             input_schema=input_schema,
             sink=sink,
             tool_call_id=tool_call_id,
+            execution_key=execution_key,
         )
 
     async def authorize(
@@ -561,6 +613,7 @@ class Gate:
         sink: SinkLike | None = None,
         create: bool = True,
         tool_call_id: str | None = None,
+        execution_key: str | None = None,
     ) -> Authorization:
         """The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never
         raises for denied, expired or pending outcomes. Raises ``HitlError("hitl.key_required")`` in suspend mode
@@ -583,6 +636,7 @@ class Gate:
             trace=dict(trace) if trace is not None else None,
             input_schema=input_schema,
             create=create,
+            execution_key=execution_key if consume else None,
         )
         attrs: dict[str, Any] = {"gen_ai.tool.name": a0.tool, "viewport.hitl.policy_digest": self._policy.digest}
         if a0.call_id is not None:
@@ -626,8 +680,16 @@ class Gate:
     def _observe(
         self, env: _Env, auth: Authorization, opts: _Opts, *, sink: SinkLike | None, tool_call_id: str | None
     ) -> None:
-        """One event per gated action at its outcome; the execution point owns it when a hook only checked."""
-        if auth.status == "pending" or (not opts.consume and auth.granted):
+        """One event per gated action at its outcome; the execution point owns it when a hook only checked. At
+        suspension one ``pending`` event per approval (D2); the terminal event carries the same ``approval_id``."""
+        if auth.status == "pending":
+            aid = auth.approval.id if auth.approval is not None else None
+            if aid is None or ("pending", aid) in self._observed:
+                return
+            self._observed[("pending", aid)] = None
+            self._emit(auth, sink=sink, tool_call_id=tool_call_id)
+            return
+        if not opts.consume and auth.granted:
             return
         # A hook and an execution wrapper can both reach the same outcome for one call: report it once. Keyed by
         # status too, so a later grant is never hidden behind an earlier refusal.
@@ -638,6 +700,24 @@ class Gate:
             self._observed[seen] = None
             if len(self._observed) > 4096:
                 del self._observed[next(iter(self._observed))]
+        self._emit(auth, sink=sink, tool_call_id=tool_call_id)
+        approval = auth.approval
+        if env.fake is not None:
+            env.fake.record(
+                FakeRecord(
+                    tool=auth.action.tool,
+                    args=auth.action.args,
+                    effect=auth.decision.effect,
+                    status=auth.status,
+                    rules=auth.decision.rules,
+                    reason=auth.decision.reason,
+                    risk=auth.decision.risk,
+                    approval=approval,
+                    asked=approval is not None,
+                )
+            )
+
+    def _emit(self, auth: Authorization, *, sink: SinkLike | None, tool_call_id: str | None) -> None:
         approval = auth.approval
         wait_ms = (
             max(0.0, parse_iso(approval.decided_at) - parse_iso(approval.requested_at))
@@ -655,22 +735,8 @@ class Gate:
                 wait_ms=wait_ms,
                 sink=sink or self._sink,
             )
-        except Exception:
+        except Exception:  # a broken sink never changes an outcome
             self._logger.warning("an event sink raised", exc_info=True)
-        if env.fake is not None:
-            env.fake.record(
-                FakeRecord(
-                    tool=auth.action.tool,
-                    args=auth.action.args,
-                    effect=auth.decision.effect,
-                    status=auth.status,
-                    rules=auth.decision.rules,
-                    reason=auth.decision.reason,
-                    risk=auth.decision.risk,
-                    approval=approval,
-                    asked=approval is not None,
-                )
-            )
 
     def _refuse(
         self,
@@ -720,9 +786,14 @@ class Gate:
                 )
                 return self._refuse(a0, d, "hitl.invalid_args", d.reason)
         a0 = a0.model_copy(update={"risk": await self._score(a0, env.clock)})
-        discriminator = (
-            None if a0.call_id is not None else f"key:{opts.key}" if opts.key is not None else self._ids.next("nonce")
-        )
+        if a0.call_id is not None:
+            discriminator: str | None = None
+        elif opts.key is not None:
+            discriminator = f"key:{opts.key}"
+        elif opts.execution_key is not None:
+            discriminator = f"exec:{opts.execution_key}"
+        else:
+            discriminator = self._ids.next("nonce")
         try:
             frozen = self._freeze(a0, discriminator)
         except ViewportError as e:
@@ -730,6 +801,14 @@ class Gate:
             return self._refuse(a0, d, "hitl.invalid_args", d.reason)
         action = frozen.action
         try:
+            # D1: a consume under a known execution key is a re-entry (another process, or a retried step).
+            if opts.consume:
+                if opts.execution_key is None and opts.adapter is not None and action.call_id is not None:
+                    opts.execution_key = f"{opts.adapter}:{opts.scope or '-'}:{action.call_id}:{frozen.digest}"
+                if opts.execution_key is not None:
+                    existing = await self._io(env.store.get_execution(opts.execution_key))
+                    if existing is not None:
+                        return await self._reenter(env, existing, action, frozen)
             # 2. Evaluate with fresh facts.
             decision = self._evaluate_with(action, await self._facts(env, action, frozen))
             await self._receipt(env, self._decision_entry(action, frozen, decision, "authorize"), required=True)
@@ -741,7 +820,13 @@ class Gate:
                 reserved = await self._reserve(env, action, decision)
                 if reserved is None:
                     return await self._retry_over_limit(env, a0, opts)
-                return self._granted(env, "allowed", action, frozen.args.args, decision, None, reserved)
+                put = await self._put_execution(
+                    env, opts.execution_key, action, frozen.digest, decision, None, reserved
+                )
+                if not put.created:
+                    await self._release_all(env, reserved)
+                    return await self._reenter(env, put.execution, action, frozen)
+                return self._granted(put.execution, action, frozen.args.args, decision, None)
             # 3. Ask: find or create the approval for this exact action.
             base_key = (
                 opts.key
@@ -1182,26 +1267,119 @@ class Gate:
                 )
             latest = (await self._load(env, approval.id)) or approval
             return await self._consume(env, latest, action, frozen, opts, depth + 1)
-        # 4. Single use.
+        # 4. Single use. The execution is recorded first, so a crash before the approval is marked used is recovered
+        # by a re-entry under the same key (which then marks it).
+        put = await self._put_execution(
+            env,
+            opts.execution_key,
+            run_action,
+            frozen.digest,
+            self._decision_from_record(approval),
+            approval.id,
+            reserved,
+        )
+        if not put.created:
+            await self._release_all(env, reserved)
+            return await self._reenter(env, put.execution, action, frozen)
+        marked = await self._mark_used(env, approval, put.execution.key)
+        if marked is None:
+            await self._io(env.store.delete_execution(put.execution.key))
+            await self._release_all(env, reserved)
+            return self._refuse(action, recorded, "hitl.already_used", "This approval was already used", approval)
+        return self._granted(put.execution, run_action, run_args, self._decision_from_record(marked), marked)
+
+    async def _mark_used(self, env: _Env, approval: Approval, key: str) -> Approval | None:
+        """CAS ``consumed_at`` (and the execution key that used it). ``None`` when another execution used it."""
         current = approval
         for _ in range(MAX_CAS_RETRIES):
+            if current.consumed_at is not None:
+                return current if current.extra("execution_key") == key else None
+            if current.status != "approved":
+                return None
             nxt = current.model_copy(
-                update={"version": current.version + 1, "consumed_at": iso_timestamp(env.clock.now())}
+                update={
+                    "version": current.version + 1,
+                    "consumed_at": iso_timestamp(env.clock.now()),
+                    "execution_key": key,
+                }
             )
             out = await self._io(env.store.update(nxt, current.version))
             if not isinstance(out, Conflict):
-                return self._granted(
-                    env, "approved", run_action, run_args, self._decision_from_record(out), out, reserved
-                )
-            cur = out.current
-            if cur is None or cur.status != "approved" or cur.consumed_at is not None:
-                await self._release_all(env, reserved)
-                return self._refuse(
-                    action, recorded, "hitl.already_used", "This approval was already used", cur or approval
-                )
-            current = cur
-        await self._release_all(env, reserved)
+                return out
+            if out.current is None:
+                return None
+            current = out.current
         raise _StoreFailure(HitlError("hitl.contention", "too much contention consuming the approval"))
+
+    async def _put_execution(
+        self,
+        env: _Env,
+        key: str | None,
+        action: Action,
+        digest: str,
+        decision: Decision,
+        approval_id: str | None,
+        reservations: Sequence[str],
+    ) -> ExecutionPut:
+        fields = self._action_fields(action, None)
+        history = history_for(self._policy.invariants, action)
+        execution = Execution(
+            key=key if key is not None else self._ids.next("exe"),
+            approval_id=approval_id,
+            action_digest=digest,
+            reservations=tuple(reservations),
+            status="consumed",
+            consumed_at=iso_timestamp(env.clock.now()),
+            decision=DecisionRecord(
+                effect=decision.effect,
+                rules=decision.rules,
+                reason=decision.reason,
+                risk=decision.risk,
+                policy_digest=decision.policy_digest,
+            ),
+            action=ExecutionAction.model_validate(
+                {**fields["action"], **({"tenant": fields["tenant"]} if "tenant" in fields else {})}
+            ),
+            history=ExecutionHistory(scopes=tuple(history[0]), event=history[1]) if history is not None else None,
+        )
+        try:
+            return await env.store.put_execution(execution)
+        except Exception as e:
+            await self._release_all(env, reservations)
+            raise _StoreFailure(e) from e
+
+    async def _reenter(self, env: _Env, execution: Execution, action: Action, frozen: _Frozen) -> Authorization:
+        """A consume under an existing execution key: the same grant, no new reservations, no single-use re-check."""
+        decision = Decision(
+            effect=execution.decision.effect,
+            rules=execution.decision.rules,
+            reason=execution.decision.reason or "",
+            risk=execution.decision.risk,
+            requirements=(),
+            policy_digest=execution.decision.policy_digest,
+        )
+        if execution.action_digest != frozen.digest:
+            return self._refuse(
+                action, decision, "hitl.execution_key_mismatch", "This execution key was used for a different action"
+            )
+        # A settled execution already ran: re-granting it would turn a replay into a second side effect.
+        if execution.status == "settled":
+            message = (
+                "This approval was already used"
+                if execution.approval_id
+                else "This execution already ran and was settled"
+            )
+            return self._refuse(action, decision, "hitl.already_used", message)
+        if execution.approval_id is None:
+            return self._granted(execution, action, frozen.args.args, decision, None)
+        approval = await self._io(env.store.get(execution.approval_id))
+        marked = await self._mark_used(env, approval, execution.key) if approval is not None else None
+        if marked is None:
+            await self._io(env.store.delete_execution(execution.key))
+            await self._release_all(env, execution.reservations)
+            return self._refuse(action, decision, "hitl.already_used", "This approval was already used", approval)
+        args = marked.granted_args if marked.granted_args is not None else frozen.args.args
+        return self._granted(execution, action, args, self._decision_from_record(marked), marked)
 
     async def _reopen(self, env: _Env, approval: Approval, added: Sequence[Requirement]) -> Approval:
         """New requirements appeared at consume: back to pending until they are met."""
@@ -1293,47 +1471,78 @@ class Gate:
 
     def _granted(
         self,
-        env: _Env,
-        status: Literal["allowed", "approved"],
+        execution: Execution,
         action: Action,
         args: Any,  # noqa: ANN401 - args are any JSON
         decision: Decision,
         approval: Approval | None,
-        reservations: Sequence[str],
     ) -> Authorization:
+        key = execution.key
+
         async def settle(ok: bool, error: BaseException | None) -> None:
-            for rid in reservations:
-                try:
-                    if ok:
-                        await env.store.commit(rid, env.clock.now())
-                    else:
-                        await env.store.release(rid)
-                except Exception:
-                    self._logger.warning("limit reservation could not be settled; it expires on its own", exc_info=True)
-            await self._executed_receipt(env, action, approval, ok, error)
-            await self._remember(
-                lambda o: record_tool_call(
-                    env.store, self._policy.invariants, action, ok=ok, now=env.clock.now(), ids=self._ids, options=o
-                )
-            )
+            await self.settle(key, ok=ok, error_type=_error_type(error) if not ok and error is not None else None)
 
         return Authorization(
-            status=status, action=action, args=args, decision=decision, approval=approval, consumed=True, settle=settle
+            status="approved" if approval is not None else "allowed",
+            action=action,
+            args=args,
+            decision=decision,
+            approval=approval,
+            consumed=True,
+            settle=settle,
+            execution_key=key,
         )
 
-    async def _executed_receipt(
-        self, env: _Env, action: Action, approval: Approval | None, ok: bool, error: BaseException | None
-    ) -> None:
+    async def settle(self, execution_key: str, *, ok: bool, error_type: str | None = None) -> ExecutionSettled:
+        """Settle an execution (D1): commit (ok) or release (failed) its reservations, append invariant history and
+        write the ``executed`` receipt, exactly once across processes sharing the store. Idempotent: ``changed`` is
+        False when it was already settled. Unknown key: ``HitlError("hitl.unknown_execution")``."""
+        env = self._env()
+        try:
+            out = await env.store.settle_execution(
+                execution_key, ok=ok, settled_at=iso_timestamp(env.clock.now()), error_type=error_type
+            )
+        except Exception as e:
+            raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e
+        if out is None:
+            raise HitlError("hitl.unknown_execution", f"No execution {execution_key}")
+        if not out.changed:
+            return out
+        ex = out.execution
+        for rid in ex.reservations:
+            try:
+                if ok:
+                    await env.store.commit(rid, env.clock.now())
+                else:
+                    await env.store.release(rid)
+            except Exception:
+                self._logger.warning("limit reservation could not be settled; it expires on its own", exc_info=True)
+        if ex.history is not None:
+            h = ex.history
+            await self._remember(
+                lambda o: append_history_event(
+                    env.store, h.scopes, h.event, ok=ok, now=env.clock.now(), ids=self._ids, options=o
+                )
+            )
+        await self._executed_receipt(env, ex, ok, error_type)
+        return out
+
+    async def _executed_receipt(self, env: _Env, ex: Execution, ok: bool, error_type: str | None) -> None:
         """The ``executed`` entry cannot fail the call (the side effect happened): retried, then reported as
         ``hitl.receipt_lost``."""
         if env.receipts is None:
             return
-        entry: dict[str, Any] = {"kind": "executed", **self._action_fields(action, None)}
-        if approval is not None:
-            entry["approval_id"] = approval.id
+        act = ex.action.to_json()
+        tenant = act.pop("tenant", None)
+        entry: dict[str, Any] = {"kind": "executed", "action": act}
+        if tenant is not None:
+            entry["tenant"] = tenant
+        if ex.approval_id:
+            entry["approval_id"] = ex.approval_id
+        entry["execution_key"] = ex.key
         entry["ok"] = ok
-        if not ok and error is not None:
-            entry["error_type"] = _error_type(error)
+        if not ok and error_type is not None:
+            entry["error_type"] = error_type
         for attempt in range(4):
             try:
                 await env.receipts.append(entry)
@@ -1516,21 +1725,30 @@ class Gate:
                         "rejected", a, code="hitl.invalid_args", message=f"Edited args are not valid JSON: {e.message}"
                     )
             actor_id = a.action.actor.id if a.action.actor is not None else None
-            outcome = apply_review(
-                a,
-                review,
-                ReviewContext(
-                    now=env.clock.now(),
-                    use_by_ms=self._use_by_ms(a),
-                    approvers=self._policy.approvers,
-                    default_channel=(ch.name if (ch := self._default_channel_obj()) is not None else None),
-                    code_approvers=frozenset(self._approvers),
-                    reviewer_identity=await self._identity(review.by),
-                    actor_identity=await self._identity(actor_id) if actor_id is not None else None,
-                    trusted=trusted,
-                    edit=edit,
-                ),
+            host_reviewed = self._host_reviewed()
+            ctx = ReviewContext(
+                now=env.clock.now(),
+                use_by_ms=self._use_by_ms(a),
+                approvers=self._policy.approvers,
+                default_channel=(ch.name if (ch := self._default_channel_obj()) is not None else None),
+                code_approvers=frozenset(self._approvers),
+                reviewer_identity=await self._identity(review.by),
+                actor_identity=await self._identity(actor_id) if actor_id is not None else None,
+                trusted=trusted,
+                edit=edit,
+                host_reviewed=host_reviewed,
             )
+            outcome = apply_review(a, review, ctx)
+            # D3: the host reviewer is asked only after HITL's own checks (digest, expiry, self-approval, declared
+            # membership) passed with every host-governed approver provisionally eligible.
+            if host_reviewed and not trusted:
+                names = [n for n in dict.fromkeys(r.approver for r in a.requirements) if n in host_reviewed]
+                pre = apply_review(a, review, replace(ctx, eligibility=dict.fromkeys(names, True)))
+                if pre.kind == "accepted":
+                    answers = {n: await self._ask_reviewer(env, n, review.by, a) for n in names}
+                    outcome = apply_review(a, review, replace(ctx, eligibility=answers))
+                else:
+                    outcome = pre
             if outcome.kind == "duplicate":
                 return RespondResult("duplicate", outcome.approval)
             if outcome.kind == "conflict":
@@ -1571,6 +1789,32 @@ class Gate:
         else:
             entry["status"] = a.status
         return entry
+
+    def _host_reviewed(self) -> frozenset[str]:
+        if self._reviewer is None:
+            return frozenset()
+        return frozenset(a.name for a in self._policy.approvers.values() if a.permission is not None or bool(a.members))
+
+    async def _ask_reviewer(self, env: _Env, name: str, identity: str, approval: Approval) -> bool:
+        """The host reviewer's yes; an error, timeout or anything but ``True`` is a no."""
+        reviewer = self._reviewer
+        if reviewer is None:
+            return False
+        spec = self._policy.approvers.get(name)
+        ref = ApproverRef(
+            name=name,
+            permission=spec.permission if spec is not None else None,
+            members=spec.members if spec is not None else None,
+        )
+        try:
+            v = await within(env.clock, self._reviewer_timeout_ms, _maybe(reviewer(ref, identity, approval)))
+        except ClockTimeout:
+            self._logger.warning("the reviewer timed out; the review is rejected (approver %s)", name)
+            return False
+        except Exception:
+            self._logger.warning("the reviewer raised; the review is rejected (approver %s)", name, exc_info=True)
+            return False
+        return v is True
 
     async def _identity(self, principal: str) -> str | None:
         r = self._identities
@@ -1649,6 +1893,11 @@ class Gate:
         for a in due:
             after = await self.get(a.id)
             if after is not None and after.status != "pending":
+                n += 1
+        # D1: executions never settled within the reservation TTL are released and recorded as unsettled.
+        stale = await env.store.due_executions(iso_timestamp(env.clock.now() - self._reservation_ttl_ms), limit)
+        for e in stale:
+            if (await self.settle(e.key, ok=False, error_type="hitl.unsettled")).changed:
                 n += 1
         return n
 
@@ -1804,6 +2053,7 @@ class _Opts:
     trace: dict[str, Any] | None
     input_schema: Mapping[str, Any] | None
     create: bool = True
+    execution_key: str | None = None
     span: SpanLike = NOOP
     limit_tries: int = 0
 
@@ -1936,6 +2186,7 @@ class SyncGate:
 
 
 __all__ = [
+    "ApproverRef",
     "AsyncGatedFunction",
     "Gate",
     "GateMode",
@@ -1944,6 +2195,7 @@ __all__ = [
     "IdentityResolver",
     "InvariantOptions",
     "PolicyInfo",
+    "Reviewer",
     "Scorer",
     "SyncGate",
     "gated_by",

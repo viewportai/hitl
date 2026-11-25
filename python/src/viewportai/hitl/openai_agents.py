@@ -1,0 +1,409 @@
+"""``viewportai.hitl.openai_agents``: OpenAI Agents SDK (Python) integration (DESIGN 7.4), ``[openai-agents]``.
+
+    agent = Agent(name="support", tools=hitl.openai_agents.tools(gate, [issue_refund]))
+    result = await hitl.openai_agents.run(agent, "Refund A-1002 for $900", gate=gate)    # waits for each decision
+    paused = await hitl.openai_agents.run(agent, text, gate=gate, wait=False)          # Suspended(state, approvals)
+    done = await hitl.openai_agents.resume(agent, saved_state, gate=gate)              # re-checks the store
+
+Per gated tool: ``needs_approval`` asks the gate (true only while an approval is pending), a tool input guardrail
+refuses anything the gate does not grant (policy denials never reach a human or the tool), and an execution wrapper
+around ``on_invoke_tool`` redeems the approval right before the function runs: the args about to run must digest to an
+approved, unconsumed approval. A serialized ``RunState`` is unauthenticated, so approvals it carries are never trusted:
+``run`` and ``resume`` read every decision from the gate's store before applying it to the state.
+
+Local MCP tools: wrap the function tools ``MCPUtil.get_function_tools(...)`` returns with ``tools(gate, ...)``. The
+``require_approval`` callable an MCP server takes receives ``(run_context, agent, tool)``, never the call's args or id,
+so it cannot bind an approval to an action.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, TypeAlias, TypedDict, TypeVar, overload
+
+from agents import (
+    Agent,
+    FunctionTool,
+    RunContextWrapper,
+    Runner,
+    RunResult,
+    RunState,
+    ToolGuardrailFunctionOutput,
+    ToolInputGuardrailData,
+    function_tool,
+    tool_input_guardrail,
+)
+from viewportai.core import Tool, ToolContext
+
+from ._errors import HitlError
+from ._gate import gated_by
+from ._types import Actor
+
+if TYPE_CHECKING:
+    from agents import ToolApprovalItem
+    from agents.tool_context import ToolContext as AgentsToolContext
+    from viewportai.core import Event
+
+    from ._authorization import Authorization
+    from ._gate import Gate
+    from ._types import Approval
+
+__all__ = [
+    "ActionFields",
+    "OpenAIToolCall",
+    "Suspended",
+    "is_suspended",
+    "resume",
+    "run",
+    "tools",
+]
+
+ADAPTER: Final = "openai-agents"
+GUARDRAIL: Final = "viewport-hitl"
+MAX_ROUNDS: Final = 1000
+_GATED: Final = "__viewport_hitl_openai__"
+
+TContext = TypeVar("TContext")
+
+
+class ActionFields(TypedDict, total=False):
+    """Extra action fields derived per call: who the agent acts for, tenant, resource, extra context."""
+
+    actor: Actor | Mapping[str, Any]
+    tenant: str
+    resource: str
+    context: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAIToolCall:
+    """One tool call as the adapter sees it."""
+
+    name: str
+    args: Any
+    call_id: str | None
+    context: RunContextWrapper[Any] | None
+    """The run context: ``context.context`` is your own context object."""
+
+
+ActionFn: TypeAlias = Callable[[OpenAIToolCall], "ActionFields | None"]
+ScopeFn: TypeAlias = Callable[[OpenAIToolCall], "str | None"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Options:
+    action: ActionFn | None
+    scope: ScopeFn | None
+
+    def action_of(self, call: OpenAIToolCall) -> dict[str, Any]:
+        extra: ActionFields = (self.action(call) if self.action is not None else None) or {}
+        out: dict[str, Any] = {"tool": call.name, "args": call.args}
+        if call.call_id is not None:
+            out["call_id"] = call.call_id
+        if "actor" in extra:
+            actor = extra["actor"]
+            out["actor"] = actor.to_json() if isinstance(actor, Actor) else dict(actor)
+        if "tenant" in extra:
+            out["tenant"] = extra["tenant"]
+        if "resource" in extra:
+            out["resource"] = extra["resource"]
+        if "context" in extra:
+            out["context"] = dict(extra["context"])
+        return out
+
+    def scope_of(self, call: OpenAIToolCall) -> str:
+        """Idempotency scope for approval keys. Default ``-``: provider call ids are unique."""
+        s = self.scope(call) if self.scope is not None else None
+        return s if s else "-"
+
+
+def _silent(_event: Event) -> None:
+    """Hook-mode checks stay silent; the call's outcome is emitted once, where it ends (refusal or execution)."""
+
+
+def _parse_args(text: str | None) -> Any:  # noqa: ANN401 - args are any JSON
+    if text is None or text == "":
+        return {}
+    return json.loads(text)
+
+
+def _refusal(auth: Authorization) -> str:
+    return auth.message or f"Not approved: {auth.status}"
+
+
+def _fail_text(e: BaseException) -> str:
+    reason = e.code if isinstance(e, HitlError) else "the approval check failed, so the call was denied"
+    return f"Not approved: {reason}"
+
+
+# ---------------------------------------------------------------- tools
+
+
+ToolInput: TypeAlias = "FunctionTool | Tool[Any] | Callable[..., Any]"
+"""An SDK ``FunctionTool`` (from ``@function_tool`` or MCP), a core Tool (gated or not), or a plain or ``@gate``
+function."""
+
+
+def _from_core(inner: Tool[Any]) -> FunctionTool:
+    async def invoke(ctx: AgentsToolContext[Any], args: str) -> Any:  # noqa: ANN401 - any tool result
+        return await inner.execute(_parse_args(args), ToolContext(call_id=ctx.tool_call_id))
+
+    return FunctionTool(
+        name=inner.name,
+        description=inner.description or inner.name,
+        params_json_schema=dict(inner.input_schema) or {"type": "object", "properties": {}},
+        on_invoke_tool=invoke,
+        strict_json_schema=False,
+    )
+
+
+def _base_tool(t: object) -> FunctionTool:
+    if isinstance(t, FunctionTool):
+        return t
+    mark = gated_by(t)
+    if mark is not None:
+        return _from_core(mark.tool)
+    if isinstance(t, Tool):
+        core: Tool[Any] = t  # pyright: ignore[reportUnknownVariableType]
+        return _from_core(core)
+    if callable(t):
+        return function_tool(t)
+    raise HitlError(
+        "hitl.adapter_options", f"tools() takes FunctionTools, core Tools or functions, got {type(t).__name__}"
+    )
+
+
+def tools(
+    gate: Gate,
+    tools: Sequence[ToolInput],
+    *,
+    action: ActionFn | None = None,
+    scope: ScopeFn | None = None,
+) -> list[FunctionTool]:
+    """Gate SDK function tools: ``needs_approval``, a tool input guardrail, and an execution wrapper that redeems the
+    approval right before the function runs. Core tools and ``@gate`` functions are converted (gated ones unwrapped,
+    so a call is never gated twice); tools already gated by this gate are returned as they are.
+
+    ``action`` derives per-call action fields (actor, tenant, resource, context), e.g. from ``call.context.context``.
+    ``scope`` sets the approval key scope (a conversation or group id); the default ``-`` relies on unique call ids.
+    """
+    opts = _Options(action=action, scope=scope)
+    out: list[FunctionTool] = []
+    for t in tools:
+        if isinstance(t, FunctionTool) and getattr(t, _GATED, None) is gate:
+            out.append(t)
+        else:
+            out.append(_gate_tool(gate, _base_tool(t), opts))
+    return out
+
+
+def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options) -> FunctionTool:
+    def call_of(args: Any, call_id: str | None, context: RunContextWrapper[Any] | None) -> OpenAIToolCall:  # noqa: ANN401
+        return OpenAIToolCall(name=base.name, args=args, call_id=call_id, context=context)
+
+    async def needs_approval(ctx: RunContextWrapper[Any], args: dict[str, Any], call_id: str) -> bool:
+        try:
+            call = call_of(args, call_id, ctx)
+            auth = await gate.authorize(
+                opts.action_of(call),
+                wait=False,
+                adapter=ADAPTER,
+                scope=opts.scope_of(call),
+                consume=False,
+                sink=_silent,
+            )
+        except Exception:
+            return (
+                True  # Unknown: pause for a decision; the guardrail and the wrapper still refuse what is not granted.
+            )
+        # Pending: a human must decide (the run pauses). Anything else is settled by the guardrail and the wrapper.
+        return auth.pending
+
+    @tool_input_guardrail(name=GUARDRAIL)
+    async def guardrail(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+        tc = data.context
+        try:
+            call = call_of(_parse_args(tc.tool_arguments), tc.tool_call_id, tc)
+            auth = await gate.authorize(
+                opts.action_of(call), wait=False, adapter=ADAPTER, scope=opts.scope_of(call), consume=False
+            )
+        except Exception as e:
+            return ToolGuardrailFunctionOutput.reject_content(_fail_text(e))
+        if auth.granted:
+            return ToolGuardrailFunctionOutput.allow()
+        return ToolGuardrailFunctionOutput.reject_content(_refusal(auth))
+
+    async def invoke(ctx: AgentsToolContext[Any], args: str) -> Any:  # noqa: ANN401 - any tool result
+        try:
+            # Redeem only: tampered args find no approval and are refused without asking anyone again.
+            call = call_of(_parse_args(args), ctx.tool_call_id, ctx)
+            auth = await gate.redeem(opts.action_of(call), adapter=ADAPTER, scope=opts.scope_of(call))
+        except Exception as e:
+            return _fail_text(e)
+        if not auth.granted:
+            return _refusal(auth)
+        try:
+            result = await base.on_invoke_tool(ctx, json.dumps(auth.args))
+        except BaseException as e:
+            await auth.failed(e)
+            raise
+        await auth.succeeded()
+        return result
+
+    gated = dataclasses.replace(
+        base,
+        needs_approval=needs_approval,
+        tool_input_guardrails=[*(base.tool_input_guardrails or []), guardrail],
+        on_invoke_tool=invoke,
+    )
+    object.__setattr__(gated, _GATED, gate)
+    return gated
+
+
+# ---------------------------------------------------------------- resolving interruptions
+
+
+@dataclass(frozen=True, slots=True)
+class Suspended(Generic[TContext]):
+    """A run paused for approvals (``wait=False``). Persist ``state.to_string()`` and call ``resume`` later."""
+
+    state: RunState[TContext]
+    approvals: tuple[Approval, ...]
+    """The pending approvals, as stored by the gate."""
+    result: RunResult | None = None
+    """The paused run's result (``None`` when ``resume`` found approvals still pending and did not run the model)."""
+    status: Literal["suspended"] = "suspended"
+
+
+def is_suspended(value: object) -> bool:
+    return isinstance(value, Suspended)
+
+
+def _item_call(item: ToolApprovalItem, context: RunContextWrapper[Any] | None) -> OpenAIToolCall:
+    try:
+        args = _parse_args(item.arguments)
+    except ValueError:
+        args = {"__unparsed_arguments": item.arguments}
+    return OpenAIToolCall(name=item.name or "unknown", args=args, call_id=item.call_id, context=context)
+
+
+async def _settle_interruptions(
+    gate: Gate,
+    state: RunState[Any],
+    interruptions: Sequence[ToolApprovalItem],
+    opts: _Options,
+    *,
+    wait: bool,
+) -> list[Approval]:
+    """Decide every pending interruption from the gate's store: approve what the gate granted, reject the rest with
+    the gate's message. Returns the approvals still pending (suspend mode only)."""
+    pending: list[Approval] = []
+    context: RunContextWrapper[Any] | None = state._context  # pyright: ignore[reportPrivateUsage]
+    for item in interruptions:
+        call = _item_call(item, context)
+        try:
+            auth = await gate.authorize(
+                opts.action_of(call), wait=wait, adapter=ADAPTER, scope=opts.scope_of(call), consume=False
+            )
+        except Exception as e:
+            state.reject(item, rejection_message=_fail_text(e))
+            continue
+        if auth.pending and auth.approval is not None:
+            pending.append(auth.approval)
+        elif auth.granted:
+            state.approve(item)
+        else:
+            state.reject(item, rejection_message=_refusal(auth))
+    return pending
+
+
+async def _loop(
+    agent: Agent[Any],
+    first: str | list[Any] | RunState[Any],
+    gate: Gate,
+    opts: _Options,
+    *,
+    wait: bool,
+    runner_kwargs: Mapping[str, Any],
+) -> RunResult | Suspended[Any]:
+    result = await Runner.run(agent, first, **runner_kwargs)
+    rounds = 0
+    while result.interruptions:
+        rounds += 1
+        if rounds > MAX_ROUNDS:
+            raise HitlError("hitl.too_many_interruptions", "The run kept pausing for approvals")
+        state = result.to_state()
+        pending = await _settle_interruptions(gate, state, result.interruptions, opts, wait=wait)
+        if pending:
+            return Suspended(state=state, approvals=tuple(pending), result=result)
+        result = await Runner.run(agent, state, **runner_kwargs)
+    return result
+
+
+@overload
+async def run(
+    agent: Agent[Any],
+    input: str | list[Any] | RunState[Any],
+    *,
+    gate: Gate,
+    wait: Literal[True] = True,
+    action: ActionFn | None = None,
+    scope: ScopeFn | None = None,
+    **runner_kwargs: Any,  # noqa: ANN401 - forwarded to Runner.run
+) -> RunResult: ...
+@overload
+async def run(
+    agent: Agent[Any],
+    input: str | list[Any] | RunState[Any],
+    *,
+    gate: Gate,
+    wait: bool,
+    action: ActionFn | None = None,
+    scope: ScopeFn | None = None,
+    **runner_kwargs: Any,  # noqa: ANN401
+) -> RunResult | Suspended[Any]: ...
+async def run(
+    agent: Agent[Any],
+    input: str | list[Any] | RunState[Any],
+    *,
+    gate: Gate,
+    wait: bool = True,
+    action: ActionFn | None = None,
+    scope: ScopeFn | None = None,
+    **runner_kwargs: Any,
+) -> RunResult | Suspended[Any]:
+    """Run an agent and resolve its approval interruptions from the gate. Wait mode (default) waits for each decision
+    and returns the final ``RunResult``; ``wait=False`` returns ``Suspended`` while any approval is pending. Other
+    keyword arguments go to ``Runner.run`` (``context``, ``max_turns``, ``run_config``, ``session``...)."""
+    opts = _Options(action=action, scope=scope)
+    return await _loop(agent, input, gate, opts, wait=wait, runner_kwargs=runner_kwargs)
+
+
+async def resume(
+    agent: Agent[Any],
+    state: str,
+    *,
+    gate: Gate,
+    wait: bool = True,
+    action: ActionFn | None = None,
+    scope: ScopeFn | None = None,
+    context_override: Any = None,  # noqa: ANN401 - the caller's context object
+    **runner_kwargs: Any,  # noqa: ANN401 - forwarded to Runner.run
+) -> RunResult | Suspended[Any]:
+    """Resume a suspended run from its serialized state. The state string is unauthenticated: approvals it carries
+    are ignored, and every pending item is decided again from the gate's store before the run continues. The gate's
+    execution wrapper still refuses any call that was not granted."""
+    opts = _Options(action=action, scope=scope)
+    restored: RunState[Any] = (
+        await RunState.from_string(agent, state, context_override=context_override)
+        if context_override is not None
+        else await RunState.from_string(agent, state)
+    )
+    pending = await _settle_interruptions(gate, restored, restored.get_interruptions(), opts, wait=wait)
+    if pending:
+        # Still waiting: hand back the (re-decided) state without running the model.
+        return Suspended(state=restored, approvals=tuple(pending))
+    return await _loop(agent, restored, gate, opts, wait=wait, runner_kwargs=runner_kwargs)

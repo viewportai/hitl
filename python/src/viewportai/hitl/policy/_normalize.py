@@ -91,6 +91,8 @@ class ApproverSpec:
     self_approval: bool | None = None
     escalate: str | None = None
     source: Source | None = field(default=None, compare=False)
+    permission: str | None = None
+    """``members: { permission }``: the host reviewer decides who may answer, given this permission."""
 
     def digest_doc(self) -> dict[str, object]:
         """The approver as the policy digest covers it (key names shared with TypeScript)."""
@@ -103,6 +105,7 @@ class ApproverSpec:
             ("onTimeout", self.on_timeout),
             ("selfApproval", self.self_approval),
             ("escalate", self.escalate),
+            ("permission", self.permission),
         ):
             if value is not None:
                 doc[key] = value
@@ -479,10 +482,21 @@ def _normalize_approver(issues: _Issues, name: str, raw: object) -> ApproverSpec
         elif to.startswith("$"):
             _json_path(issues, to, [*path, "to"])
     members: tuple[str, ...] | None = None
-    if "members" in a:
+    permission: str | None = None
+    if isinstance(a.get("members"), Mapping):
+        mm = cast("Mapping[str, object]", a["members"])
+        _check_keys(issues, mm, ("permission",), [*path, "members"])
+        perm = mm.get("permission")
+        if not isinstance(perm, str) or not perm:
+            issues.add([*path, "members", "permission"], "type", "expected a permission name the host reviewer checks")
+        else:
+            permission = perm
+    elif "members" in a:
         m = a["members"]
         if not _is_list(m) or not all(isinstance(x, str) and ":" in x for x in cast("Sequence[object]", m)):
-            issues.add([*path, "members"], "type", 'expected a list of identities like "slack:U01ABC"')
+            issues.add(
+                [*path, "members"], "type", 'expected a list of identities like "slack:U01ABC" or { permission }'
+            )
         else:
             members = tuple(cast("Sequence[str]", m))
     quorum = None if "quorum" not in a else _positive_int(issues, a["quorum"], [*path, "quorum"])
@@ -505,6 +519,7 @@ def _normalize_approver(issues: _Issues, name: str, raw: object) -> ApproverSpec
         self_approval=sa if isinstance(sa, bool) else None,
         escalate=esc if isinstance(esc, str) else None,
         source=issues.source(path),
+        permission=permission,
     )
 
 

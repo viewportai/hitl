@@ -152,3 +152,17 @@ def test_help_errors_and_main(project: Path, capsys: pytest.CaptureFixture[str])
     assert e.value.code == 0
     assert cli.cli_identity().startswith("cli:")
     assert isinstance(cli.open_store("postgres://localhost/none"), PostgresStore)
+
+
+def test_explain_usage(project: Path) -> None:
+    (project / "policies" / "refunds.yaml").write_text(
+        "rules:\n  r: { allow: send }\n  rate: { ask: send, limit: { max: 3, per: 1h } }\n"
+    )
+    c = Capture()
+    assert cli.run(["explain", "--tool", "send"], c.io) == 0
+    assert c.out[0].startswith("ALLOW"), "limit rules start from zero usage offline"
+    c = Capture()
+    assert cli.run(["explain", "--tool", "send", "--usage", "rate=3"], c.io) == 0
+    assert c.out[0].startswith("ASK by rate")
+    assert cli.run(["explain", "--tool", "send", "--usage", "rate"], c.io) == 2
+    assert cli.run(["explain", "--tool", "send", "--usage", "rate=x"], c.io) == 2

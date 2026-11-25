@@ -13,9 +13,20 @@ from typing import TYPE_CHECKING, Any
 
 from viewportai.core import new_id
 
-from .._types import Approval, ApprovalStatus, Grant
+from .._types import Approval, ApprovalStatus, Execution, Grant
 from ..receipts import ChainHead, Receipt
-from ._types import ANY_TENANT, Conflict, Created, GrantQuery, HistoryEntry, Page, ReserveResult, TenantFilter
+from ._types import (
+    ANY_TENANT,
+    Conflict,
+    Created,
+    ExecutionPut,
+    ExecutionSettled,
+    GrantQuery,
+    HistoryEntry,
+    Page,
+    ReserveResult,
+    TenantFilter,
+)
 
 if TYPE_CHECKING:
     import builtins
@@ -79,6 +90,7 @@ class MemoryStore:
         self._listeners: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[Approval]]]] = {}
         self._receipts = MemoryReceipts()
         self._history: dict[str, list[str]] = {}
+        self._executions: dict[str, str] = {}
 
     @property
     def name(self) -> str:
@@ -227,6 +239,48 @@ class MemoryStore:
         with self._lock:
             raw = list(self._history.get(scope, []))
         return [HistoryEntry.from_json(json.loads(x)) for x in raw]
+
+    # ---------------------------------------------------------------- executions
+
+    async def put_execution(self, execution: Execution) -> ExecutionPut:
+        with self._lock:
+            cur = self._executions.get(execution.key)
+            if cur is not None:
+                return ExecutionPut(Execution.model_validate_json(cur), False)
+            self._executions[execution.key] = execution.model_dump_json()
+            return ExecutionPut(Execution.model_validate_json(self._executions[execution.key]), True)
+
+    async def get_execution(self, key: str) -> Execution | None:
+        with self._lock:
+            cur = self._executions.get(key)
+        return Execution.model_validate_json(cur) if cur is not None else None
+
+    async def settle_execution(
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+    ) -> ExecutionSettled | None:
+        with self._lock:
+            cur = self._executions.get(key)
+            if cur is None:
+                return None
+            e = Execution.model_validate_json(cur)
+            if e.status == "settled":
+                return ExecutionSettled(e, False)
+            nxt = e.model_copy(
+                update={"status": "settled", "ok": ok, "settled_at": settled_at, "error_type": error_type}
+            )
+            self._executions[key] = nxt.model_dump_json()
+            return ExecutionSettled(nxt, True)
+
+    async def delete_execution(self, key: str) -> None:
+        with self._lock:
+            cur = self._executions.get(key)
+            if cur is not None and Execution.model_validate_json(cur).status == "consumed":
+                del self._executions[key]
+
+    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
+        with self._lock:
+            rows = [Execution.model_validate_json(x) for x in self._executions.values()]
+        return [e for e in rows if e.status == "consumed" and e.consumed_at <= before_iso][:limit]
 
     # ---------------------------------------------------------------- grants
 

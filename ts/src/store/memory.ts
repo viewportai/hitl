@@ -4,6 +4,7 @@ import type { Approval, Grant } from "../types.js";
 import type {
   ApprovalQuery,
   Conflict,
+  Execution,
   GrantQuery,
   HistoryAppendOptions,
   HistoryEntry,
@@ -164,6 +165,48 @@ export class MemoryStore implements HitlStore {
   }
 
   private readonly history = new Map<string, HistoryEntry[]>();
+  private readonly executions = new Map<string, Execution>();
+
+  async putExecution(e: Execution): Promise<{ execution: Execution; created: boolean }> {
+    const cur = this.executions.get(e.key);
+    if (cur) return { execution: clone(cur), created: false };
+    this.executions.set(e.key, clone(e));
+    return { execution: clone(e), created: true };
+  }
+
+  async getExecution(key: string): Promise<Execution | null> {
+    const e = this.executions.get(key);
+    return e ? clone(e) : null;
+  }
+
+  async settleExecution(
+    key: string,
+    o: { ok: boolean; error_type?: string; settled_at: string },
+  ): Promise<{ execution: Execution; changed: boolean } | null> {
+    const e = this.executions.get(key);
+    if (!e) return null;
+    if (e.status === "settled") return { execution: clone(e), changed: false };
+    const next: Execution = {
+      ...e,
+      status: "settled",
+      ok: o.ok,
+      settled_at: o.settled_at,
+      ...(o.error_type !== undefined ? { error_type: o.error_type } : {}),
+    };
+    this.executions.set(key, next);
+    return { execution: clone(next), changed: true };
+  }
+
+  async deleteExecution(key: string): Promise<void> {
+    if (this.executions.get(key)?.status === "consumed") this.executions.delete(key);
+  }
+
+  async dueExecutions(beforeIso: string, limit: number): Promise<Execution[]> {
+    return [...this.executions.values()]
+      .filter((e) => e.status === "consumed" && e.consumed_at <= beforeIso)
+      .slice(0, limit)
+      .map(clone);
+  }
 
   async appendHistory(entry: HistoryEntry, o: HistoryAppendOptions): Promise<void> {
     const list = this.history.get(entry.scope) ?? [];

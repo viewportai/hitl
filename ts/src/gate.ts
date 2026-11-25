@@ -29,7 +29,7 @@ import { type Approver, type ApproverContext, type Deferred, human, isDeferred }
 import { Authorization } from "./authorization.js";
 import type { ApprovalRequest, Channel, RespondResult } from "./channel/types.js";
 import { actionDigest, freezeArgs, matchDigest } from "./digest.js";
-import { HitlError } from "./errors.js";
+import { HitlError, PolicyError } from "./errors.js";
 import { emitApproval } from "./events.js";
 import {
   DEFAULT_RESERVATION_TTL,
@@ -43,6 +43,7 @@ import {
   TIMED_OUT,
 } from "./gate/internals.js";
 import {
+  type ApproverRef,
   type AuthorizeOptions,
   GATED,
   type GatedTool,
@@ -60,11 +61,12 @@ import { actionFields, approvalEntry, decisionEntry, responseEntry } from "./gat
 import { safeCall, type ToolArgs, validateArgs } from "./gate/tools.js";
 import { type WebhookOptions, webhookHandler } from "./gate/webhooks.js";
 import {
+  appendHistoryEvent,
   DEFAULT_HISTORY_MAX_ENTRIES,
   type HistoryOptions,
+  historyFor,
   loadInvariantFacts,
   recordApproval,
-  recordToolCall,
   reserveInvariants,
 } from "./invariants/runtime.js";
 import { initOtel, type SpanLike, startSpan, withSpan } from "./otel.js";
@@ -76,7 +78,7 @@ import { FileReceipts } from "./receipts/file.js";
 import { terminalChannel } from "./runtime.js";
 import { currentFake, FAKE_SCOPE, type FakeScope } from "./scope.js";
 import { MemoryStore } from "./store/memory.js";
-import { type ApprovalQuery, type HitlStore, isConflict, type ReceiptStore } from "./store/types.js";
+import { type ApprovalQuery, type Execution, type HitlStore, isConflict, type ReceiptStore } from "./store/types.js";
 import {
   type Action,
   type Approval,
@@ -100,6 +102,7 @@ import { isPlainObject, sleepOn } from "./util.js";
  * ```
  */
 export type {
+  ApproverRef,
   AuthorizeOptions,
   GatedTool,
   GatedToolOptions,
@@ -109,6 +112,7 @@ export type {
   Logger,
   PolicyInfo,
   RespondOptions,
+  Reviewer,
   Scorer,
   ToolCallOptions,
 } from "./gate/options.js";
@@ -201,8 +205,21 @@ export class Gate {
       knownApprovers: this.approverMap.keys(),
       ...(this.options.scorers !== undefined ? { knownScorers: this.scorerMap.keys() } : {}),
     };
-    if (this.policyInput instanceof Policy) return this.policyInput;
-    return Policy.from(this.policyInput, opts);
+    const policy = this.policyInput instanceof Policy ? this.policyInput : Policy.from(this.policyInput, opts);
+    if (!this.options.reviewer) {
+      const missing = [...policy.approvers.values()].filter((a) => a.permission !== undefined);
+      if (missing.length > 0) {
+        throw new PolicyError(
+          missing.map((a) => ({
+            path: `approvers.${a.name}.members.permission`,
+            code: "reviewer_required",
+            message: `members: { permission: "${a.permission}" } needs a reviewer: new Gate({ reviewer })`,
+            ...(a.source ?? {}),
+          })),
+        );
+      }
+    }
+    return policy;
   }
 
   /** The loaded policy. */
@@ -478,17 +495,7 @@ export class Gate {
   }
 
   /** One event per gated action at its outcome; the execution point owns it when a hook only checked. */
-  private observe(env: Env, auth: Authorization, options: AuthorizeOptions, started: number): void {
-    if (auth.status === "pending") return;
-    if (options.consume === false && auth.granted) return;
-    // A hook and an execution wrapper can both reach the same outcome for one call: report it once. Keyed by status
-    // too, so a later grant is never hidden behind an earlier refusal.
-    if (auth.action.call_id !== undefined) {
-      const key = `${options.adapter ?? "gate"}\u0000${options.scope ?? "-"}\u0000${auth.action.tool}\u0000${auth.action.call_id}\u0000${auth.status}`;
-      if (this.observed.has(key)) return;
-      this.observed.add(key);
-      if (this.observed.size > 4096) this.observed.delete(this.observed.values().next().value as string);
-    }
+  private emit(auth: Authorization, options: AuthorizeOptions): void {
     const approval = auth.approval;
     const waitMs = approval?.decided_at
       ? Math.max(0, Date.parse(approval.decided_at) - Date.parse(approval.requested_at))
@@ -507,6 +514,28 @@ export class Gate {
     } catch (e) {
       this.log("warn", "an event sink threw", { error: errorType(e) });
     }
+  }
+
+  private observe(env: Env, auth: Authorization, options: AuthorizeOptions, started: number): void {
+    if (auth.status === "pending") {
+      // D2: one pending event per approval at suspension; the terminal event carries the same approval_id.
+      const id = auth.approval?.id;
+      if (id === undefined || this.observed.has(`pending\u0000${id}`)) return;
+      this.observed.add(`pending\u0000${id}`);
+      this.emit(auth, options);
+      return;
+    }
+    if (options.consume === false && auth.granted) return;
+    // A hook and an execution wrapper can both reach the same outcome for one call: report it once. Keyed by status
+    // too, so a later grant is never hidden behind an earlier refusal.
+    if (auth.action.call_id !== undefined) {
+      const key = `${options.adapter ?? "gate"}\u0000${options.scope ?? "-"}\u0000${auth.action.tool}\u0000${auth.action.call_id}\u0000${auth.status}`;
+      if (this.observed.has(key)) return;
+      this.observed.add(key);
+      if (this.observed.size > 4096) this.observed.delete(this.observed.values().next().value as string);
+    }
+    this.emit(auth, options);
+    const approval = auth.approval;
     env.fake?.record({
       tool: auth.action.tool,
       args: auth.action.args,
@@ -568,7 +597,13 @@ export class Gate {
     }
     action0.risk = await this.score(action0, env.clock);
     const discriminator =
-      action0.call_id !== undefined ? null : options.key !== undefined ? `key:${options.key}` : this.ids.next("nonce");
+      action0.call_id !== undefined
+        ? null
+        : options.key !== undefined
+          ? `key:${options.key}`
+          : options.executionKey !== undefined
+            ? `exec:${options.executionKey}`
+            : this.ids.next("nonce");
     let frozen: Frozen;
     try {
       frozen = this.freeze(action0, discriminator);
@@ -578,6 +613,19 @@ export class Gate {
     }
     const action = frozen.action;
     try {
+      // D1: a consume under a known execution key is a re-entry (another process, or a retried step).
+      const execKey =
+        options.consume === false
+          ? undefined
+          : (options.executionKey ??
+            (options.adapter !== undefined && action.call_id !== undefined
+              ? `${options.adapter}:${options.scope ?? "-"}:${action.call_id}:${frozen.digest}`
+              : undefined));
+      if (execKey !== undefined) {
+        (options as { executionKey?: string }).executionKey = execKey;
+        const existing = await this.io(() => env.store.getExecution(execKey));
+        if (existing) return await this.reenter(env, existing, action, frozen);
+      }
       // 2. Evaluate with fresh facts.
       const decision = this.evaluateWith(action, await this.facts(env, action, frozen));
       await this.receipt(env, decisionEntry(action, frozen, decision, "authorize"), true);
@@ -595,7 +643,12 @@ export class Gate {
           });
         const reserved = await this.reserve(env, action, decision);
         if (reserved === "exceeded") return this.retryOverLimit(env, action0, options, started);
-        return this.granted(env, "allowed", action, frozen.args, decision, null, reserved);
+        const put = await this.putExecution(env, options.executionKey, action, frozen.digest, decision, null, reserved);
+        if (!put.created) {
+          await this.releaseAll(env, reserved);
+          return this.reenter(env, put.execution, action, frozen);
+        }
+        return this.granted(env, put.execution, action, frozen.args, decision, null);
       }
       // 3. Ask: find or create the approval for this exact action.
       const key = `${options.key ?? `${options.adapter ?? "gate"}:${options.scope ?? "-"}:${action.call_id ?? discriminator}`}:${frozen.digest}`;
@@ -620,7 +673,7 @@ export class Gate {
           approval = await this.solicit(env, approval, options.wait, options.signal);
         }
       }
-      return await this.settle(env, approval, action, frozen, options, started, 0);
+      return await this.settleApproval(env, approval, action, frozen, options, started, 0);
     } catch (e) {
       if (e instanceof StoreFailure) {
         this.reportError(
@@ -966,7 +1019,7 @@ export class Gate {
   }
 
   /** Turn the stored approval into an Authorization: wait or suspend, then consume when approved. */
-  private async settle(
+  private async settleApproval(
     env: Env,
     approval0: Approval,
     action: Action,
@@ -1082,7 +1135,7 @@ export class Gate {
         await this.receipt(env, approvalEntry("approval_requested", next), true);
         next = await this.solicit(env, next, options.wait, options.signal);
       }
-      return this.settle(env, next, action, frozen, options, started, depth + 1);
+      return this.settleApproval(env, next, action, frozen, options, started, depth + 1);
     }
     // 1. The action presented now must be the approved one.
     let presented: string;
@@ -1125,7 +1178,7 @@ export class Gate {
           );
         const reopened = await this.reopen(env, approval, added);
         const solicited = await this.solicit(env, reopened, options.wait, options.signal);
-        return this.settle(env, solicited, action, frozen, options, started, depth + 1);
+        return this.settleApproval(env, solicited, action, frozen, options, started, depth + 1);
       }
     }
     // 3. Reserve limits. Limits that triggered this ask were approved by a human: record without checking.
@@ -1147,29 +1200,140 @@ export class Gate {
       const latest = (await this.load(env, approval.id)) ?? approval;
       return this.consume(env, latest, action, frozen, options, started, depth + 1);
     }
-    // 4. Single use.
+    // 4. Single use. The execution is recorded first, so a crash before the approval is marked used is recovered by
+    // a re-entry under the same key (which then marks it).
+    const put = await this.putExecution(
+      env,
+      options.executionKey,
+      runAction,
+      frozen.digest,
+      this.decisionFromRecord(approval),
+      approval.id,
+      reserved,
+    );
+    if (!put.created) {
+      await this.releaseAll(env, reserved);
+      return this.reenter(env, put.execution, action, frozen);
+    }
+    const marked = await this.markUsed(env, approval, put.execution.key);
+    if (marked === null) {
+      await this.io(() => env.store.deleteExecution(put.execution.key));
+      await this.releaseAll(env, reserved);
+      return this.refuse(action, decisionOf(), "hitl.already_used", "This approval was already used", approval);
+    }
+    return this.granted(env, put.execution, runAction, runArgs, this.decisionFromRecord(marked), marked);
+  }
+
+  /** CAS `consumed_at` (and the execution key that used it). Null when another execution already used it. */
+  private async markUsed(env: Env, approval: Approval, key: string): Promise<Approval | null> {
     let current = approval;
     for (let i = 0; i < MAX_CAS_RETRIES; i++) {
-      const next = { ...current, version: current.version + 1, consumed_at: isoTimestamp(env.clock.now()) };
+      if (current.consumed_at !== null) return current.execution_key === key ? current : null;
+      if (current.status !== "approved") return null;
+      const next = {
+        ...current,
+        version: current.version + 1,
+        consumed_at: isoTimestamp(env.clock.now()),
+        execution_key: key,
+      };
       const out = await this.io(() => env.store.update(next, current.version));
-      if (!isConflict(out)) {
-        return this.granted(env, "approved", runAction, runArgs, this.decisionFromRecord(out), out, reserved);
-      }
-      const cur = out.current;
-      if (cur?.status !== "approved" || cur.consumed_at !== null) {
-        await this.releaseAll(env, reserved);
-        return this.refuse(
-          action,
-          decisionOf(),
-          "hitl.already_used",
-          "This approval was already used",
-          cur ?? approval,
-        );
-      }
-      current = cur;
+      if (!isConflict(out)) return out;
+      if (!out.current) return null;
+      current = out.current;
     }
-    await this.releaseAll(env, reserved);
     throw new StoreFailure(new Error("too much contention consuming the approval"));
+  }
+
+  private async putExecution(
+    env: Env,
+    key: string | undefined,
+    action: Action,
+    digest: string,
+    decision: Decision,
+    approvalId: string | null,
+    reservations: readonly string[],
+  ): Promise<{ execution: Execution; created: boolean }> {
+    const fields = actionFields(action, null);
+    const execution: Execution = {
+      key: key ?? this.ids.next("exe"),
+      approval_id: approvalId,
+      action_digest: digest,
+      reservations: [...reservations],
+      status: "consumed",
+      consumed_at: isoTimestamp(env.clock.now()),
+      decision: {
+        effect: decision.effect,
+        rules: [...decision.rules],
+        reason: decision.reason,
+        risk: decision.risk,
+        policy_digest: decision.policy_digest,
+      },
+      action: {
+        ...(fields.action as Execution["action"]),
+        ...(fields.tenant !== undefined ? { tenant: fields.tenant } : {}),
+      },
+      history: historyFor(this.policyValue.invariants, action),
+    };
+    try {
+      return await env.store.putExecution(execution);
+    } catch (e) {
+      await this.releaseAll(env, reservations);
+      throw new StoreFailure(e);
+    }
+  }
+
+  /** A consume under an existing execution key: the same grant, no new reservations, no single-use re-check. */
+  private async reenter(env: Env, execution: Execution, action: Action, frozen: Frozen): Promise<Authorization> {
+    const decision = new Decision(
+      {
+        effect: execution.decision.effect,
+        rules: execution.decision.rules,
+        reason: execution.decision.reason ?? "",
+        risk: execution.decision.risk,
+        requirements: [],
+        policy_digest: execution.decision.policy_digest,
+        limited: [],
+        edits: false,
+        timeout_ms: null,
+        on_timeout: "deny",
+      },
+      [],
+    );
+    if (execution.action_digest !== frozen.digest) {
+      return this.refuse(
+        action,
+        decision,
+        "hitl.execution_key_mismatch",
+        "This execution key was used for a different action",
+      );
+    }
+    // A settled execution already ran: re-granting it would turn a replay into a second side effect.
+    if (execution.status === "settled") {
+      return this.refuse(
+        action,
+        decision,
+        "hitl.already_used",
+        execution.approval_id ? "This approval was already used" : "This execution already ran and was settled",
+      );
+    }
+    if (execution.approval_id === null) return this.granted(env, execution, action, frozen.args, decision, null);
+    const approval = await this.io(() => env.store.get(execution.approval_id as string));
+    const marked = approval ? await this.markUsed(env, approval, execution.key) : null;
+    if (!marked) {
+      if (execution.status === "consumed") {
+        await this.io(() => env.store.deleteExecution(execution.key));
+        await this.releaseAll(env, execution.reservations);
+      }
+      return this.refuse(action, decision, "hitl.already_used", "This approval was already used", approval);
+    }
+    return this.granted(
+      env,
+      execution,
+      action,
+      marked.granted_args ?? frozen.args,
+      this.decisionFromRecord(marked),
+      marked,
+    );
   }
 
   /** New requirements appeared at consume: back to pending until they are met (an edit never inherits approval). */
@@ -1277,53 +1441,87 @@ export class Gate {
 
   private granted(
     env: Env,
-    status: "allowed" | "approved",
+    execution: Execution,
     action: Action,
     args: unknown,
     decision: Decision,
     approval: Approval | null,
-    reservations: readonly string[],
   ): Authorization {
+    void env;
     return new Authorization({
-      status,
+      status: approval ? "approved" : "allowed",
       action,
       args,
       decision,
       approval,
       message: "",
       consumed: true,
+      executionKey: execution.key,
       settle: async (ok, error) => {
-        for (const id of reservations) {
-          try {
-            if (ok) await env.store.commit(id, env.clock.now());
-            else await env.store.release(id);
-          } catch (e) {
-            this.log("warn", "limit reservation could not be settled; it expires on its own", { error: errorType(e) });
-          }
-        }
-        await this.executedReceipt(env, action, approval, ok, error);
-        await this.remember((opts) =>
-          recordToolCall(env.store, this.policyValue.invariants, action, ok, env.clock.now(), this.ids, opts),
-        );
+        await this.settle(execution.key, {
+          ok,
+          ...(!ok && error !== undefined ? { errorType: errorType(error) } : {}),
+        });
       },
     });
+  }
+
+  /**
+   * Settle an execution (D1): commit (ok) or release (failed) its reservations, append invariant history and write
+   * the `executed` receipt, exactly once across processes sharing the store. Idempotent: `changed` is false when it
+   * was already settled. Unknown key: `HitlError("hitl.unknown_execution")`.
+   */
+  async settle(
+    key: string,
+    outcome: { ok: boolean; errorType?: string },
+  ): Promise<{ execution: Execution; changed: boolean }> {
+    const env = this.env();
+    let out: { execution: Execution; changed: boolean } | null;
+    try {
+      out = await env.store.settleExecution(key, {
+        ok: outcome.ok,
+        settled_at: isoTimestamp(env.clock.now()),
+        ...(outcome.errorType !== undefined ? { error_type: outcome.errorType } : {}),
+      });
+    } catch (e) {
+      throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", { cause: e });
+    }
+    if (!out) throw new HitlError("hitl.unknown_execution", `No execution ${key}`);
+    if (!out.changed) return out;
+    const exec = out.execution;
+    for (const id of exec.reservations) {
+      try {
+        if (outcome.ok) await env.store.commit(id, env.clock.now());
+        else await env.store.release(id);
+      } catch (e) {
+        this.log("warn", "limit reservation could not be settled; it expires on its own", { error: errorType(e) });
+      }
+    }
+    if (exec.history) {
+      const h = exec.history;
+      await this.remember((opts) => appendHistoryEvent(env.store, h, outcome.ok, env.clock.now(), this.ids, opts));
+    }
+    await this.executedReceipt(env, exec, outcome.ok, outcome.errorType);
+    return out;
   }
 
   /** The `executed` entry cannot fail the call (the side effect happened): retried, then `hitl.receipt_lost`. */
   private async executedReceipt(
     env: Env,
-    action: Action,
-    approval: Approval | null,
+    exec: Execution,
     ok: boolean,
-    error: unknown,
+    errorTypeName: string | undefined,
   ): Promise<void> {
     if (!env.receipts) return;
+    const { tenant, ...action } = exec.action;
     const entry: ReceiptEntry = {
       kind: "executed",
-      ...actionFields(action, null),
-      ...(approval ? { approval_id: approval.id } : {}),
+      action,
+      ...(tenant !== undefined ? { tenant } : {}),
+      ...(exec.approval_id ? { approval_id: exec.approval_id } : {}),
+      execution_key: exec.key,
       ok,
-      ...(!ok && error !== undefined ? { error_type: errorType(error) } : {}),
+      ...(!ok && errorTypeName !== undefined ? { error_type: errorTypeName } : {}),
     };
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -1454,7 +1652,7 @@ export class Gate {
       const actorId = a.action.actor?.id;
       const reviewerIdentity = await this.identity(review.by);
       const actorIdentity = actorId !== undefined ? await this.identity(actorId) : null;
-      const outcome = applyReview(a, review, {
+      const ctx = {
         now: env.clock.now(),
         approvers: this.policyValue.approvers,
         defaultChannel: this.defaultChannelName(),
@@ -1463,8 +1661,21 @@ export class Gate {
         actorIdentity,
         trusted: options.trusted === true,
         useByMs: this.useByMs(a),
+        hostReviewed: this.hostReviewed(),
         ...(edit ? { edit } : {}),
-      });
+      };
+      let outcome = applyReview(a, review, ctx);
+      // D3: the host reviewer is asked only after HITL's own checks (digest, expiry, self-approval, declared
+      // membership) passed with every host-governed approver provisionally eligible.
+      if (ctx.hostReviewed.size > 0 && !ctx.trusted) {
+        const names = [...new Set(a.requirements.map((r) => r.approver))].filter((n) => ctx.hostReviewed.has(n));
+        const pre = applyReview(a, review, { ...ctx, eligibility: new Map(names.map((n) => [n, true])) });
+        if (pre.kind === "accepted") {
+          const eligibility = new Map<string, boolean>();
+          for (const n of names) eligibility.set(n, await this.askReviewer(env, n, review.by, a));
+          outcome = applyReview(a, review, { ...ctx, eligibility });
+        } else outcome = pre;
+      }
       if (outcome.kind === "duplicate") return { status: "duplicate", approval: outcome.approval };
       if (outcome.kind === "conflict")
         return { status: "conflict", approval: outcome.approval, code: outcome.code, message: outcome.message };
@@ -1486,6 +1697,47 @@ export class Gate {
       code: "hitl.contention",
       message: "Too many concurrent answers; try again",
     };
+  }
+
+  private hostReviewed(): Set<string> {
+    const out = new Set<string>();
+    if (!this.options.reviewer) return out;
+    for (const a of this.policyValue.approvers.values())
+      if (a.permission !== undefined || (a.members?.length ?? 0) > 0) out.add(a.name);
+    return out;
+  }
+
+  /** The host reviewer's yes; an error, timeout or anything but `true` is a no. */
+  private async askReviewer(env: Env, name: string, identity: string, approval: Approval): Promise<boolean> {
+    const reviewer = this.options.reviewer;
+    if (!reviewer) return false;
+    const spec = this.policyValue.approvers.get(name);
+    const ref: ApproverRef = {
+      name,
+      ...(spec?.permission !== undefined ? { permission: spec.permission } : {}),
+      ...(spec?.members ? { members: spec.members } : {}),
+    };
+    const stop = new AbortController();
+    try {
+      const timedOut = sleepOn(env.clock, this.options.reviewerTimeoutMs ?? 5000, stop.signal).then(
+        () => TIMED_OUT,
+        () => TIMED_OUT,
+      );
+      const v = await Promise.race([
+        Promise.resolve().then(() => reviewer(ref, identity, structuredClone(approval))),
+        timedOut,
+      ]);
+      if (v === TIMED_OUT) {
+        this.log("warn", "the reviewer timed out; the review is rejected", { approver: name });
+        return false;
+      }
+      return v === true;
+    } catch (e) {
+      this.log("warn", "the reviewer threw; the review is rejected", { approver: name, error: errorType(e) });
+      return false;
+    } finally {
+      stop.abort();
+    }
   }
 
   private async identity(principal: string): Promise<string | null> {
@@ -1561,6 +1813,12 @@ export class Gate {
     for (const a of due) {
       const after = await this.load(env, a.id);
       if (after && after.status !== "pending") n++;
+    }
+    // D1: executions never settled within the reservation TTL are released and recorded as unsettled.
+    const stale = await env.store.dueExecutions(isoTimestamp(env.clock.now() - this.reservationTtlMs), limit);
+    for (const e of stale) {
+      const r = await this.settle(e.key, { ok: false, errorType: "hitl.unsettled" });
+      if (r.changed) n++;
     }
     return n;
   }

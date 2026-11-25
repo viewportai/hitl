@@ -130,11 +130,30 @@
           "description": "Destination. A value starting with $ is a JSONPath over the action."
         },
         "members": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "description": "Who may answer: a list of identities, or { permission } decided by the host reviewer (Gate reviewer option).",
+          "if": {
+            "type": "array"
           },
-          "uniqueItems": true
+          "then": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "else": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "permission"
+            ],
+            "properties": {
+              "permission": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
         },
         "quorum": {
           "type": "integer",

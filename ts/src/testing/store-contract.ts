@@ -257,6 +257,53 @@ export function storeContract(
       expect(await store.readHistory("-|thread:none")).toEqual([]);
     });
 
+    it("puts executions if absent, settles once under races, lists due and deletes only unsettled", async () => {
+      const key = `exe:${Date.now()}:${Math.random()}`;
+      const exec = (n: number) => ({
+        key,
+        approval_id: null,
+        action_digest: `sha256:${String(n).repeat(64).slice(0, 64)}`,
+        reservations: [`rsv_${n}`],
+        status: "consumed" as const,
+        consumed_at: isoTimestamp(T0),
+        decision: {
+          effect: "allow" as const,
+          rules: ["r"],
+          reason: "",
+          risk: 0,
+          policy_digest: `sha256:${"c".repeat(64)}`,
+        },
+        action: { tool: "t", args_digest: `sha256:${"a".repeat(64)}` },
+        history: null,
+      });
+      const puts = await Promise.all(Array.from({ length: writers }, (_, i) => store.putExecution(exec(i % 9))));
+      expect(puts.filter((p) => p.created)).toHaveLength(1);
+      expect(new Set(puts.map((p) => p.execution.action_digest)).size).toBe(1);
+      expect((await store.dueExecutions(isoTimestamp(T0), 1000)).some((e) => e.key === key)).toBe(true);
+      expect(await store.settleExecution("exe:missing", { ok: true, settled_at: isoTimestamp(T0) })).toBeNull();
+      const settles = await Promise.all(
+        Array.from({ length: writers }, (_, i) =>
+          store.settleExecution(key, {
+            ok: i % 2 === 0,
+            settled_at: isoTimestamp(T0 + 1),
+            ...(i % 2 ? { error_type: "E" } : {}),
+          }),
+        ),
+      );
+      expect(settles.filter((s) => s?.changed)).toHaveLength(1);
+      const final = await store.getExecution(key);
+      expect(final?.status).toBe("settled");
+      expect(settles.every((s) => s?.execution.ok === final?.ok)).toBe(true);
+      expect((await store.dueExecutions(isoTimestamp(T0 + 10), 1000)).some((e) => e.key === key)).toBe(false);
+      await store.deleteExecution(key);
+      expect(await store.getExecution(key)).not.toBeNull();
+      const other = { ...exec(1), key: `${key}:2` };
+      await store.putExecution(other);
+      await store.deleteExecution(other.key);
+      expect(await store.getExecution(other.key)).toBeNull();
+      expect(await store.getExecution("exe:missing")).toBeNull();
+    });
+
     it("pushes new versions to watchers when it supports watch", async () => {
       if (!store.watch) return;
       const a = (await store.createOrGet(sampleApproval())).approval;

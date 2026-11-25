@@ -179,6 +179,51 @@ async def _record(
         )
 
 
+def history_for(invariants: Sequence[CompiledInvariant], action: Action) -> tuple[list[str], EventDoc] | None:
+    """What to remember about this action when it executes: its look-back scopes and projected event (no ``ok``)."""
+    kinds = _look_back_scopes(invariants)
+    if not kinds:
+        return None
+    scopes = [s for s in (scope_id(k, action) for k in kinds) if s is not None]
+    if not scopes:
+        return None
+    keys = _arg_keys(invariants)
+    args: object = action.args
+    if keys is None:
+        projected = args
+    elif isinstance(args, Mapping):
+        projected = {k: v for k, v in cast("Mapping[str, object]", args).items() if k in keys}
+    else:
+        projected = {}
+    event: EventDoc = {"type": "tool_call", "tool_name": action.tool}
+    if action.call_id is not None:
+        event["call_id"] = action.call_id
+    event["args"] = projected
+    return scopes, event
+
+
+async def append_history_event(
+    store: HistoryStore,
+    scopes: Sequence[str],
+    event: EventDoc,
+    *,
+    ok: bool,
+    now: float,
+    ids: IdGenerator,
+    options: HistoryOptions,
+) -> None:
+    """Append a prepared history event (from ``history_for``) with its outcome."""
+    from ..store import HistoryEntry
+
+    for scope in scopes:
+        await store.append_history(
+            HistoryEntry(id=ids.next("hst"), scope=scope, at=now, event={**event, "ok": ok}),
+            now=now,
+            retention_ms=options.retention_ms,
+            max_entries=options.max_entries,
+        )
+
+
 async def record_tool_call(
     store: HistoryStore,
     invariants: Sequence[CompiledInvariant],
@@ -235,6 +280,8 @@ async def record_approval(
 __all__ = [
     "DEFAULT_HISTORY_MAX_ENTRIES",
     "HistoryOptions",
+    "append_history_event",
+    "history_for",
     "invariant_limit_key",
     "load_invariant_facts",
     "record_approval",

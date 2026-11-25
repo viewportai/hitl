@@ -1,6 +1,6 @@
 import type { EventDoc } from "../invariants/schema.js";
 import type { Receipt } from "../receipts/chain.js";
-import type { Approval, ApprovalStatus, Grant } from "../types.js";
+import type { Approval, ApprovalStatus, DecisionRecord, Grant } from "../types.js";
 
 /** Returned instead of the write when compare-and-set fails. `current` is what the store holds now. */
 export interface Conflict {
@@ -107,8 +107,46 @@ export interface HistoryStore {
   readHistory(scope: string): Promise<HistoryEntry[]>;
 }
 
+/** One consumed execution (DESIGN D1): what was granted under an execution key and how it settled. */
+export interface Execution {
+  key: string;
+  approval_id: string | null;
+  /** Digest of the action that was granted under this key (a re-entry must present the same). */
+  action_digest: string;
+  /** Limit reservations to commit (ok) or release (failed) at settle. */
+  reservations: string[];
+  status: "consumed" | "settled";
+  ok?: boolean;
+  error_type?: string;
+  consumed_at: string;
+  settled_at?: string;
+  /** The decision that granted it, so a re-entry returns the same Authorization without re-evaluating. */
+  decision: DecisionRecord;
+  /** What the `executed` receipt records. */
+  action: { tool: string; call_id?: string; args_digest: string; actor_id?: string; tenant?: string };
+  /** Invariant history to append at settle: the scopes and the projected event (ok is added then). */
+  history: { scopes: string[]; event: EventDoc } | null;
+  [key: string]: unknown;
+}
+
+/** Executions by key: put-if-absent at consume, compare-and-set at settle. Shared by every process on the store. */
+export interface ExecutionStore {
+  /** Insert unless the key exists. Returns the stored record and whether this call created it. */
+  putExecution(execution: Execution): Promise<{ execution: Execution; created: boolean }>;
+  getExecution(key: string): Promise<Execution | null>;
+  /** `consumed` to `settled`, once. `changed` is false when it was already settled; null when the key is unknown. */
+  settleExecution(
+    key: string,
+    outcome: { ok: boolean; error_type?: string; settled_at: string },
+  ): Promise<{ execution: Execution; changed: boolean } | null>;
+  /** Remove a `consumed` execution (its consume lost a race). Settled executions are kept. */
+  deleteExecution(key: string): Promise<void>;
+  /** Unsettled executions consumed at or before `beforeIso`. */
+  dueExecutions(beforeIso: string, limit: number): Promise<Execution[]>;
+}
+
 /** What `Gate({ store })` takes. `hitl.sqlite()`, `postgres()` and `memory()` implement all of it. */
-export interface HitlStore extends ApprovalStore, LimitStore, GrantStore, HistoryStore {
+export interface HitlStore extends ApprovalStore, LimitStore, GrantStore, HistoryStore, ExecutionStore {
   readonly name: string;
   /** Receipts in the same database, when the store offers it. */
   readonly receipts?: ReceiptStore;

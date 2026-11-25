@@ -14,9 +14,11 @@ export interface ApprovalEventInput {
   sink?: SinkLike;
 }
 
-/** One `approval` event per gated action at its terminal outcome (FOUNDATIONS 2.3, extended). */
+/**
+ * `approval` events (FOUNDATIONS 2.3, extended): one at suspension (`status: pending`, with `approval_id`) and one at
+ * the terminal outcome, linked by `approval_id` (DESIGN D2).
+ */
 export function emitApproval(e: ApprovalEventInput): void {
-  if (e.status === "pending") return;
   const event: Record<string, unknown> = {
     type: "approval",
     tool_name: e.tool,
@@ -25,8 +27,8 @@ export function emitApproval(e: ApprovalEventInput): void {
     rules: e.decision.rules,
     reason: e.decision.reason,
     risk: e.decision.risk,
-    decided_by: e.approval?.decided_by ?? "policy",
   };
+  if (e.status !== "pending") event.decided_by = e.approval?.decided_by ?? "policy";
   if (e.callId !== undefined) event.call_id = e.callId;
   if (e.toolCallId !== undefined) event.tool_call_id = e.toolCallId;
   if (e.approval) event.approval_id = e.approval.id;

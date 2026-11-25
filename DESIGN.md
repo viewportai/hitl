@@ -1320,6 +1320,15 @@ per tenant, so tenants never serialize on one append), with `receipts verify --c
 carry `tenant`. Tested with two tenants on one worker: different policies, independent chains that verify alone, no
 cross-tenant reads.
 
+- Decided (D1 build): when `adapter` and a call id are given, the gate derives the execution key
+  `<adapter>:<scope>:<call_id>:<action_digest>` itself, so a framework re-firing the same call before it settles gets
+  the same grant (indistinguishable from a crash retry, by design), and a key whose execution is already settled is
+  refused (`hitl.already_used`), so a replay after the effect never runs twice. Effects that can run twice across a
+  crash should key their own idempotency on `Authorization.execution_key`. `HitlStore` now includes
+  `ExecutionStore` (required for third-party stores; unreleased, so not a break). Reviewer signature takes an
+  `ApproverRef { name, permission?, members? }`; `Review.eligible_for` records which requirement a reviewer's yes
+  satisfies. Webhook reviews are recorded as `webhook:<channel>:<by>`; `inbound_secret` verifies inbound reviews.
+
 **D2. Pending approval event (CR-HITL-3).** At suspension (`wait=False` returning `pending`) the gate emits an
 `approval` event with `status: pending`, `approval_id`, `decision: ask`, `rules`, `reason`. The terminal event on
 resume carries the same `approval_id`. Dedupe stays per status, so one ask yields at most one `pending` and one
@@ -1348,6 +1357,19 @@ out rejects the review (`hitl.not_a_member`). Self-approval and digest checks st
 - CR-HITL-9 (v0.1, measure only): benchmark `gate.sync` against Postgres; add a long-lived loop runner if one
   `asyncio.run` per call is the bottleneck.
 
+## Console requests (console/DESIGN.md 15.3, reviewed Nov 25; approved by the packages lead; all additive, scheduled after D1-D4 and invariants)
+
+| Req | Verdict | Reason and shape |
+|---|---|---|
+| H1 receipt kind `operator_action` `{ action, target, by }` | Accept | One chain format for gate decisions and operator actions is what auditors want. Additive kind in `hitl/receipt/v1`; `receipts verify` treats it like any entry |
+| H2 read-only stores and paged reads | Accept | `sqlite(path, readonly=True)` / `postgres(dsn, readonly=True)`: no migrations, no writes (writes raise `hitl.read_only`); `ReceiptStore.read(from_seq=, limit=)` pages in both languages |
+| H3 public Standard Webhooks helpers | Already done | `@viewportai/hitl/crypto` and `viewportai.hitl.crypto` export sign and verify |
+| H4 `@viewportai/hitl/console` `consoleChannel()` from `VIEWPORT_HITL_CONSOLE_URL` | Adapt | Ships as a `console` channel. The default approver uses it only by FOUNDATIONS 7 precedence: explicit channels, then `VIEWPORT_HITL_CONSOLE_URL`, then the terminal on a TTY, else fail closed (`hitl.no_approver`). An env var never overrides code |
+| H5 Ed25519-verified reviews, `by` namespaced, typed messages | Accept, and generalize now | Security fix in v0.1 for every inbound path: a receiver never trusts a `by` it did not authenticate. `webhook` forces `by` into `webhook:<channel name>:<id>` so a holder of the shared secret cannot impersonate `slack:` members; inbound and outbound secrets are separate options (`secret` and `inbound_secret`, defaulting to the same value). Console reviews verify against Console's Ed25519 public key (WebCrypto in TS, the `[sign]` extra in Python), `by` is forced to `console:<user>`, and every message carries a checked `type` |
+| H6 `ApprovalRequest.redacted: boolean`; edits as a patch | Accept the flag, reject the patch for v0.1 | The flag is additive. Patch edits over redacted args would let an approver change fields they cannot see; edits stay full `edited_args`, re-digested and re-evaluated, and are refused when the request was redacted unless the rule opts in (`edits: redacted`). Revisit patches over visible paths in v0.2 |
+| H7 status pull both ways | Adapt | Console asks the gate: `gate.webhooks()` serves a signed `GET <base>/approvals/<id>` status. The gate asks Console: optional `Channel.status(delivery)` used by the wait loop and `sweep()`. `on_decided` deliveries retry with backoff on the injected clock instead of firing once |
+| H8 tenant filters on store reads | Accept (part of CR-HITL-6) | `list(tenant=...)` / `pending(tenant=...)` filter approvals by tenant (one or a list); receipts are read per tenant chain (`read(chain=tenant, from_seq=, limit=)`). With H2 read-only opening, a Console role sees only the tenants it is given. Filters run in the store query (SQL `WHERE tenant = ANY(...)`), never after fetching |
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1364,9 +1386,10 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Infra: Makefile, hygiene files, CI, release-please (scripts: conformance done; examples/docs runners in the docs phase)
 - [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk (53 tests, real SDKs, fakes)
 - [ ] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (if clean)
-- [ ] Durable execution D1-D4 (TS, Python, conformance)
+- [ ] Durable execution D1-D4: TS done (319 tests, durable vectors, durableContract); Python in progress
+- [x] CR-HITL-4 (TS): explain --usage, facts in tests
 - [ ] Harrison backlog: CR-HITL-4, 6, 7, 9
-- [ ] Console H1-H7 (as decided above; webhook `by` namespacing is a security fix, do first)
+- [ ] Console H1-H8 (as decided above; webhook `by` namespacing is a security fix, do first)
 - [ ] Examples (no keys) both languages
 - [ ] README quickstarts, docs/ (index, quickstart, concepts, guides >= 2, reference), CHANGELOG
 - [ ] Adversarial review (security focus) clean, re-reviewed

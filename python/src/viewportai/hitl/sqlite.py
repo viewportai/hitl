@@ -18,9 +18,20 @@ from viewportai.core import new_id
 
 from ._conflict import Conflict
 from ._modules import callable_module
-from ._types import Approval, ApprovalStatus, Grant
+from ._types import Approval, ApprovalStatus, Execution, Grant
 from .receipts import ChainHead, Receipt
-from .store import ANY_TENANT, Created, GrantQuery, HistoryEntry, Page, ReserveResult, decode_cursor, encode_cursor
+from .store import (
+    ANY_TENANT,
+    Created,
+    ExecutionPut,
+    ExecutionSettled,
+    GrantQuery,
+    HistoryEntry,
+    Page,
+    ReserveResult,
+    decode_cursor,
+    encode_cursor,
+)
 
 if TYPE_CHECKING:
     import builtins
@@ -73,6 +84,13 @@ CREATE TABLE IF NOT EXISTS hitl_history (
   doc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hitl_history_scope ON hitl_history (scope, at, seq);
+CREATE TABLE IF NOT EXISTS hitl_executions (
+  key TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  consumed_at TEXT NOT NULL,
+  doc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hitl_executions_due ON hitl_executions (status, consumed_at);
 CREATE TABLE IF NOT EXISTS hitl_receipts (
   seq INTEGER PRIMARY KEY,
   entry_digest TEXT NOT NULL,
@@ -383,6 +401,60 @@ class SqliteStore:
     async def read_history(self, scope: str) -> builtins.list[HistoryEntry]:
         rows = await self._all("SELECT doc FROM hitl_history WHERE scope = ? ORDER BY at, seq", (scope,))
         return [HistoryEntry.from_json(json.loads(r[0])) for r in rows]
+
+    # ---------------------------------------------------------------- executions
+
+    async def put_execution(self, execution: Execution) -> ExecutionPut:
+        def run(db: sqlite3.Connection) -> ExecutionPut:
+            cur = db.execute(
+                "INSERT INTO hitl_executions (key, status, consumed_at, doc) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (key) DO NOTHING",
+                (execution.key, execution.status, execution.consumed_at, execution.model_dump_json()),
+            )
+            if cur.rowcount == 1:
+                return ExecutionPut(execution, True)
+            row = db.execute("SELECT doc FROM hitl_executions WHERE key = ?", (execution.key,)).fetchone()
+            return ExecutionPut(Execution.model_validate_json(row[0]), False)
+
+        return await self._tx(run)
+
+    async def get_execution(self, key: str) -> Execution | None:
+        row = await self._one("SELECT doc FROM hitl_executions WHERE key = ?", (key,))
+        return Execution.model_validate_json(row[0]) if row else None
+
+    async def settle_execution(
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+    ) -> ExecutionSettled | None:
+        def run(db: sqlite3.Connection) -> ExecutionSettled | None:
+            row = db.execute("SELECT doc FROM hitl_executions WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return None
+            e = Execution.model_validate_json(row[0])
+            if e.status == "settled":
+                return ExecutionSettled(e, False)
+            nxt = e.model_copy(
+                update={"status": "settled", "ok": ok, "settled_at": settled_at, "error_type": error_type}
+            )
+            db.execute(
+                "UPDATE hitl_executions SET status = 'settled', doc = ? WHERE key = ? AND status = 'consumed'",
+                (nxt.model_dump_json(), key),
+            )
+            return ExecutionSettled(nxt, True)
+
+        return await self._tx(run)
+
+    async def delete_execution(self, key: str) -> None:
+        await self._run(
+            lambda db: db.execute("DELETE FROM hitl_executions WHERE key = ? AND status = 'consumed'", (key,))
+        )
+
+    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
+        rows = await self._all(
+            "SELECT doc FROM hitl_executions WHERE status = 'consumed' AND consumed_at <= ? "
+            "ORDER BY consumed_at LIMIT ?",
+            (before_iso, limit),
+        )
+        return [Execution.model_validate_json(r[0]) for r in rows]
 
     # ---------------------------------------------------------------- grants
 

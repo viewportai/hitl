@@ -251,3 +251,48 @@ describe("web links", () => {
     expect((await verifyLinkToken("k", "garbage", NOW)).ok).toBe(false);
   });
 });
+
+describe("webhook identity and secrets (security)", () => {
+  it("a webhook answer cannot impersonate another channel's member; inbound secret is separate", async () => {
+    const clock = new FakeClock(NOW);
+    const gate = new Gate(
+      {
+        approvers: { finance: { channel: "slack", members: ["slack:UDANA"] }, ops: { channel: "webhook" } },
+        rules: { pay: { ask: "pay", approver: "finance" }, deploy: { ask: "deploy", approver: "ops" } },
+      },
+      {
+        store: new MemoryStore(),
+        clock,
+        channels: [
+          webhook({ secret: "out-secret", inboundSecret: "in-secret" }),
+          { name: "slack", deliver: async () => undefined },
+        ],
+      },
+    );
+    const h = gate.webhooks();
+    const pay = await gate.authorize({ tool: "pay", call_id: "p1" }, { wait: false });
+    const spoof = await webhookRequest({
+      secret: "in-secret",
+      body: {
+        approval_id: pay.approval?.id,
+        answer: "approve",
+        by: "slack:UDANA",
+        digest: pay.approval?.action_digest,
+      },
+      now: NOW,
+    });
+    expect(await (await h(spoof)).json()).toMatchObject({ status: "rejected", code: "hitl.not_a_member" });
+    const deploy = await gate.authorize({ tool: "deploy", call_id: "d1" }, { wait: false });
+    const body = {
+      approval_id: deploy.approval?.id,
+      answer: "approve",
+      by: "ci",
+      digest: deploy.approval?.action_digest,
+    };
+    expect((await h(await webhookRequest({ secret: "out-secret", body, now: NOW }))).status).toBe(401);
+    expect(await (await h(await webhookRequest({ secret: "in-secret", body, now: NOW }))).json()).toMatchObject({
+      status: "accepted",
+    });
+    expect((await gate.get(deploy.approval?.id as string))?.decided_by).toBe("webhook:webhook:ci");
+  });
+});

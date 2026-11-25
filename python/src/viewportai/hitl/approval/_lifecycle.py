@@ -44,6 +44,10 @@ class ReviewContext:
     trusted: bool = False
     """Reviews from a trusted resume payload count for every requirement."""
     edit: EditCheck | None = None
+    host_reviewed: Set[str] = frozenset()
+    """Approvers whose membership the host ``reviewer`` decides (YAML ``members: { permission }``, or any list)."""
+    eligibility: Mapping[str, bool] = field(default_factory=dict[str, bool])
+    """The host reviewer's answer for this reviewer, by approver name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +61,7 @@ class ReviewOutcome:
     message: str | None = None
 
 
-def eligible(
+def structurally_eligible(
     by: str,
     approver_name: str,
     *,
@@ -65,18 +69,47 @@ def eligible(
     default_channel: str | None = None,
     code_approvers: Set[str] = frozenset(),
 ) -> bool:
-    """Does a reviewer identity count for an approver? Members when listed, else the approver's channel namespace."""
+    """Membership as declared: code approver identity, ``members`` list, else the approver's channel namespace."""
     if approver_name in code_approvers:
         return by == f"auto:{approver_name}"
     spec = approvers.get(approver_name)
     namespace = by[: by.index(":")] if ":" in by else ""
     if spec is not None:
+        if spec.permission is not None:
+            return True  # the host reviewer decides
         if spec.members:
             return by in spec.members
-        return namespace == spec.channel
+        return namespace == spec.channel or by.startswith(f"webhook:{spec.channel}:")
     if approver_name == "default" and default_channel is not None:
         return namespace == default_channel
     return False
+
+
+def eligible(
+    by: str,
+    approver_name: str,
+    *,
+    approvers: Mapping[str, ApproverSpec],
+    default_channel: str | None = None,
+    code_approvers: Set[str] = frozenset(),
+    host_reviewed: Set[str] = frozenset(),
+    eligibility: Mapping[str, bool] | None = None,
+) -> bool:
+    """Does a reviewer identity count for an approver? Declared membership, and for approvers the host reviewer
+    governs (``host_reviewed``), also the host's yes for this reviewer (``eligibility``)."""
+    if not structurally_eligible(
+        by, approver_name, approvers=approvers, default_channel=default_channel, code_approvers=code_approvers
+    ):
+        return False
+    if approver_name in host_reviewed:
+        return (eligibility or {}).get(approver_name) is True
+    return True
+
+
+def _declared(by: str, name: str, ctx: ReviewContext) -> bool:
+    return structurally_eligible(
+        by, name, approvers=ctx.approvers, default_channel=ctx.default_channel, code_approvers=ctx.code_approvers
+    )
 
 
 def satisfy(approval: Approval, ctx: ReviewContext, trusted_ids: Set[str] = frozenset()) -> tuple[Requirement, ...]:
@@ -91,12 +124,10 @@ def satisfy(approval: Approval, ctx: ReviewContext, trusted_ids: Set[str] = froz
             for r in approvals
             if r.id in trusted_ids
             or r.decided_via == "resume_payload"
-            or eligible(
-                r.by,
-                req.approver,
-                approvers=ctx.approvers,
-                default_channel=ctx.default_channel,
-                code_approvers=ctx.code_approvers,
+            or (
+                _declared(r.by, req.approver, ctx) and req.approver in (r.eligible_for or ())
+                if req.approver in ctx.host_reviewed
+                else _declared(r.by, req.approver, ctx)
             )
         }
         out.append(req.model_copy(update={"satisfied": len(who) >= req.quorum}))
@@ -127,6 +158,18 @@ def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> Revi
             message="The review is for a different version of this action",
         )
     names = list(dict.fromkeys(r.approver for r in approval.requirements))
+    # Self-approval runs before membership, so a host reviewer is never asked about the requester themself.
+    declared = [n for n in names if _declared(review.by, n, ctx)]
+    if (
+        not ctx.trusted
+        and ctx.reviewer_identity
+        and ctx.actor_identity
+        and ctx.reviewer_identity == ctx.actor_identity
+        and not _self_approval_allowed(declared, ctx.approvers)
+    ):
+        return ReviewOutcome(
+            "rejected", approval, code="hitl.self_approval", message="The requester cannot approve their own action"
+        )
     eligible_names = (
         names
         if ctx.trusted
@@ -139,6 +182,8 @@ def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> Revi
                 approvers=ctx.approvers,
                 default_channel=ctx.default_channel,
                 code_approvers=ctx.code_approvers,
+                host_reviewed=ctx.host_reviewed,
+                eligibility=ctx.eligibility,
             )
         ]
     )
@@ -146,21 +191,12 @@ def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> Revi
         return ReviewOutcome(
             "rejected", approval, code="hitl.not_a_member", message=f"{review.by} may not answer this approval"
         )
-    if (
-        not ctx.trusted
-        and ctx.reviewer_identity
-        and ctx.actor_identity
-        and ctx.reviewer_identity == ctx.actor_identity
-        and not _self_approval_allowed(eligible_names, ctx.approvers)
-    ):
-        return ReviewOutcome(
-            "rejected", approval, code="hitl.self_approval", message="The requester cannot approve their own action"
-        )
     at = iso_timestamp(ctx.now)
     recorded = review.model_copy(
         update={
             "at": review.at if review.at is not None else at,
             **({"edit_digest": ctx.edit.digest} if review.edited_args is not None and ctx.edit is not None else {}),
+            **({"eligible_for": tuple(eligible_names)} if ctx.host_reviewed and not ctx.trusted else {}),
         }
     )
     base = approval.model_copy(update={"reviews": (*approval.reviews, recorded), "version": approval.version + 1})

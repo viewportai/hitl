@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     import builtins
     from collections.abc import AsyncIterator, Mapping, Sequence
 
-    from .._types import Approval, ApprovalStatus, Grant
+    from .._types import Approval, ApprovalStatus, Execution, Grant
     from ..receipts import ChainHead, Receipt
 
 
@@ -153,6 +153,41 @@ class HistoryStore(Protocol):
         ...
 
 
+class ExecutionPut(NamedTuple):
+    execution: Execution
+    created: bool
+
+
+class ExecutionSettled(NamedTuple):
+    execution: Execution
+    changed: bool
+    """False when it was already settled."""
+
+
+class ExecutionStore(Protocol):
+    """Executions by key (DESIGN D1): put-if-absent at consume, compare-and-set at settle. Shared by every process on
+    the store."""
+
+    async def put_execution(self, execution: Execution) -> ExecutionPut:
+        """Insert unless the key exists. Returns the stored record and whether this call created it."""
+        ...
+
+    async def get_execution(self, key: str) -> Execution | None: ...
+    async def settle_execution(
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+    ) -> ExecutionSettled | None:
+        """``consumed`` to ``settled``, once. ``None`` when the key is unknown."""
+        ...
+
+    async def delete_execution(self, key: str) -> None:
+        """Remove a ``consumed`` execution (its consume lost a race). Settled executions are kept."""
+        ...
+
+    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
+        """Unsettled executions consumed at or before ``before_iso``."""
+        ...
+
+
 class ReceiptStore(Protocol):
     """An append-only hash chain. ``append`` is compare-and-set on the chain head."""
 
@@ -161,7 +196,7 @@ class ReceiptStore(Protocol):
     def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]: ...
 
 
-class HitlStore(ApprovalStore, LimitStore, GrantStore, HistoryStore, Protocol):
+class HitlStore(ApprovalStore, LimitStore, GrantStore, HistoryStore, ExecutionStore, Protocol):
     """What ``Gate(store=...)`` takes. ``memory()``, ``sqlite()`` and ``postgres()`` implement all of it."""
 
     @property
@@ -193,6 +228,9 @@ __all__ = [
     "ApprovalStore",
     "Conflict",
     "Created",
+    "ExecutionPut",
+    "ExecutionSettled",
+    "ExecutionStore",
     "GrantQuery",
     "GrantStore",
     "HistoryEntry",

@@ -13,6 +13,10 @@ export interface ReviewContext {
   /** Resolved identities for the self-approval check (`null` when unknown). */
   reviewerIdentity?: string | null;
   actorIdentity?: string | null;
+  /** Approvers whose membership the host `reviewer` decides (YAML `members: { permission }`, or any when set). */
+  hostReviewed?: ReadonlySet<string>;
+  /** The host reviewer's answer for this reviewer, by approver name. */
+  eligibility?: ReadonlyMap<string, boolean>;
   /** Reviews arriving through a trusted resume payload count for every requirement. */
   trusted?: boolean;
   /** How long an approved approval stays redeemable. */
@@ -28,7 +32,8 @@ export type ReviewOutcome =
   | { kind: "rejected"; approval: Approval; code: string; message: string };
 
 /** Does a reviewer identity count for an approver? Members when listed, else the approver's channel namespace. */
-export function eligible(
+/** Membership as declared: code approver identity, `members` list, else the approver's channel namespace. */
+export function structurallyEligible(
   by: string,
   approverName: string,
   ctx: Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers">,
@@ -37,11 +42,26 @@ export function eligible(
   const spec = ctx.approvers.get(approverName);
   const namespace = by.includes(":") ? by.slice(0, by.indexOf(":")) : "";
   if (spec) {
+    if (spec.permission !== undefined) return true; // the host reviewer decides
     if (spec.members && spec.members.length > 0) return spec.members.includes(by);
-    return namespace === spec.channel;
+    return namespace === spec.channel || by.startsWith(`webhook:${spec.channel}:`);
   }
   if (approverName === "default" && ctx.defaultChannel !== undefined) return namespace === ctx.defaultChannel;
   return false;
+}
+
+/**
+ * Does a reviewer identity count for an approver? Declared membership, and for approvers the host reviewer governs
+ * (`hostReviewed`), also the host's yes for this reviewer (`eligibility`).
+ */
+export function eligible(
+  by: string,
+  approverName: string,
+  ctx: Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers" | "hostReviewed" | "eligibility">,
+): boolean {
+  if (!structurallyEligible(by, approverName, ctx)) return false;
+  if (ctx.hostReviewed?.has(approverName)) return ctx.eligibility?.get(approverName) === true;
+  return true;
 }
 
 const reqKey = (r: Requirement): string => `${r.rule}\u0000${r.approver}`;
@@ -49,7 +69,7 @@ const reqKey = (r: Requirement): string => `${r.rule}\u0000${r.approver}`;
 /** Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target digest. */
 export function satisfy(
   approval: Approval,
-  ctx: Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers">,
+  ctx: Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers" | "hostReviewed">,
   trustedIds: ReadonlySet<string> = new Set(),
 ): Requirement[] {
   const target = approval.granted_digest ?? approval.action_digest;
@@ -60,7 +80,14 @@ export function satisfy(
   return approval.requirements.map((req) => {
     const who = new Set(
       approvals
-        .filter((r) => trustedIds.has(r.id) || r.decided_via === "resume_payload" || eligible(r.by, req.approver, ctx))
+        .filter(
+          (r) =>
+            trustedIds.has(r.id) ||
+            r.decided_via === "resume_payload" ||
+            (ctx.hostReviewed?.has(req.approver)
+              ? structurallyEligible(r.by, req.approver, ctx) && (r.eligible_for ?? []).includes(req.approver)
+              : structurallyEligible(r.by, req.approver, ctx)),
+        )
         .map((r) => r.by),
     );
     return { ...req, satisfied: who.size >= req.quorum };
@@ -96,6 +123,22 @@ export function applyReview(approval: Approval, review: Review, ctx: ReviewConte
     };
   }
   const names = [...new Set(approval.requirements.map((r) => r.approver))];
+  // Self-approval runs before membership, so a host reviewer is never asked about the requester themself.
+  const declared = names.filter((n) => structurallyEligible(review.by, n, ctx));
+  if (
+    !ctx.trusted &&
+    ctx.reviewerIdentity &&
+    ctx.actorIdentity &&
+    ctx.reviewerIdentity === ctx.actorIdentity &&
+    !selfApprovalAllowed(declared, ctx.approvers)
+  ) {
+    return {
+      kind: "rejected",
+      approval,
+      code: "hitl.self_approval",
+      message: "The requester cannot approve their own action",
+    };
+  }
   const eligibleNames = ctx.trusted ? names : names.filter((n) => eligible(review.by, n, ctx));
   if (eligibleNames.length === 0) {
     return {
@@ -105,23 +148,10 @@ export function applyReview(approval: Approval, review: Review, ctx: ReviewConte
       message: `${review.by} may not answer this approval`,
     };
   }
-  if (
-    !ctx.trusted &&
-    ctx.reviewerIdentity &&
-    ctx.actorIdentity &&
-    ctx.reviewerIdentity === ctx.actorIdentity &&
-    !selfApprovalAllowed(eligibleNames, ctx.approvers)
-  ) {
-    return {
-      kind: "rejected",
-      approval,
-      code: "hitl.self_approval",
-      message: "The requester cannot approve their own action",
-    };
-  }
   const at = isoTimestamp(ctx.now);
   const recorded: Review = {
     ...review,
+    ...(ctx.hostReviewed && ctx.hostReviewed.size > 0 && !ctx.trusted ? { eligible_for: eligibleNames } : {}),
     at: review.at ?? at,
     ...(review.edited_args !== undefined && ctx.edit ? { edit_digest: ctx.edit.digest } : {}),
   };
