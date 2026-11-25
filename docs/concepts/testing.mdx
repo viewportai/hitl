@@ -1,0 +1,57 @@
+---
+title: Testing
+description: Fakes that keep the real policy engine and lifecycle and replace only the humans, the store and the clock.
+---
+
+The testing helpers swap three things: the people who answer (a script), the store (memory) and the clock (a
+`FakeClock`). The policy engine, the approval lifecycle and the gated functions stay real, so a passing test means
+your production policy really decides that way.
+
+## Fake approvals
+
+Inside a fake scope, every gate answers asks from the script instead of a channel. The quickstart's last region
+proves the approve path without a terminal:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/quickstart/main.py#test</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/quickstart/main.ts#test</include>
+
+- `answer` is `"approve"`, `"deny"`, `"timeout"`, a review (`approve(edited_args=...)`), a function of the request,
+  a list consumed in order, or a mapping by tool name.
+- `strict=True` / `strict: true` fails on any ask the script did not expect.
+- `approvals.asked(tool, args=...)`, `allowed(...)` and `denied(...)` return match results whose message says what
+  differed.
+- `approvals.advance("4h")` moves the fake clock.
+
+**pytest**: installing `viewport-hitl` registers an `approvals` fixture, so a test takes `approvals` as an argument
+and calls `approvals.answer("deny")`. Outside pytest, use `with hitl.testing.fake_approvals(...)` or `async with`.
+
+**Vitest**: `expect.extend(hitlMatchers)` from `@viewportai/hitl/testing` adds `toHaveAsked`, `toHaveAllowed`,
+`toHaveDenied` and `toDecide`. Scope with `using approvals = fakeApprovals(...)` or
+`await fakeApprovals.run(options, async (approvals) => ...)`.
+
+`fake_gate(...)` / `fakeGate(...)` builds a gate pinned to its own fake scope, for code that creates gates per test.
+`decide(policy, action, facts)` evaluates a policy with no gate at all.
+
+## Time
+
+Every timed wait in the gate (approval timeouts, store polling, scorer timeouts, receipt retries) sleeps on the
+injected clock. Pass a `FakeClock` and advance it: a four hour approval expires instantly.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#wait</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#wait</include>
+
+## Signed requests
+
+`slack_request(...)` / `slackRequest(...)` build a correctly signed Slack `block_actions` request, and
+`webhook_request(...)` / `webhookRequest(...)` a Standard Webhooks signed review, for testing a mounted
+`gate.webhooks()`. The [channels](./channels) page uses `slack_request` to press Approve.
+
+## Policy tests
+
+Policies carry their own tests: a `tests:` block in the policy, or `policies/*.test.yaml` files. `viewport-hitl test`
+runs them, and so does the pytest plugin (it collects the YAML files).
+
+```sh
+viewport-hitl test policies/
+npx @viewportai/hitl test policies/
+```

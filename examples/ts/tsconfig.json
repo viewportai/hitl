@@ -1,0 +1,17 @@
+{
+  "//": "Type-checks the TypeScript examples (make examples). They run under Node type stripping, so imports keep their real extensions and only erasable syntax is used.",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "es2023",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "skipLibCheck": true,
+    "typeRoots": ["../../ts/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["*/main.ts"]
+}

@@ -60,7 +60,10 @@ class Authorization:
         """True when this authorization consumed its approval (or reserved limits for an allow)."""
         # Refusals may carry args JSON cannot represent (that is why they were refused): keep a readable copy.
         self.execution_key = execution_key
-        """The execution key to settle from any process: ``await gate.settle(execution_key, ok=True)`` (D1)."""
+        """The durable execution key (D1), set when the action was granted with ``execution_key=`` or with
+        ``adapter=`` plus a ``call_id`` (then ``<adapter>:<scope>:<call_id>:<digest>``); None otherwise. Persist it
+        with the job and settle from any process sharing the store: ``await gate.settle(key, ok=True)`` or
+        ``gate.sync.settle(key, ok=True)``. Unsettled executions are released by ``sweep`` with ``hitl.unsettled``."""
         self._args = json.dumps(args, default=repr) if args is not None else None
         self._settle = settle
         self._settled = False

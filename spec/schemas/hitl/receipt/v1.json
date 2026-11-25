@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://getviewport.com/schemas/hitl/receipt/v1.json",
   "title": "Viewport HITL receipt v1",
-  "description": "One hash-chained audit entry. entry_digest = sha256(canonical_json(entry without digests) + (prev_digest or empty)). Canonical JSON v1: no floats, snake_case keys.",
+  "description": "One hash-chained audit entry. entry_digest = sha256(canonical_json(entry without digests) + (prev_digest or empty)). Canonical JSON v1: no floats, snake_case keys. Kinds: gate entries (decision, approval_requested, approval_response, approval_decided, executed), checkpoint, and operator_action { action, target?, by } for operator and control-plane actions (Console H1).",
   "type": "object",
   "required": [
     "id",
@@ -31,7 +31,8 @@
         "approval_response",
         "approval_decided",
         "executed",
-        "checkpoint"
+        "checkpoint",
+        "operator_action"
       ]
     },
     "at": {
@@ -44,24 +45,33 @@
       "type": "string"
     },
     "action": {
-      "type": "object",
-      "properties": {
-        "tool": {
-          "type": "string"
+      "description": "The action under review (an object) for gate entries; for operator_action entries, what the operator did (a string such as answer_undelivered or session.stop)",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "tool": {
+              "type": "string"
+            },
+            "call_id": {
+              "type": "string"
+            },
+            "args_digest": {
+              "type": "string"
+            },
+            "action_digest": {
+              "type": "string"
+            },
+            "actor_id": {
+              "type": "string"
+            }
+          }
         },
-        "call_id": {
-          "type": "string"
-        },
-        "args_digest": {
-          "type": "string"
-        },
-        "action_digest": {
-          "type": "string"
-        },
-        "actor_id": {
-          "type": "string"
+        {
+          "type": "string",
+          "minLength": 1
         }
-      }
+      ]
     },
     "policy_digest": {
       "type": "string"
@@ -143,6 +153,40 @@
     },
     "edited": {
       "type": "boolean"
+    },
+    "target": {
+      "type": "string",
+      "description": "operator_action: what the action was applied to (a source id, a daemon id, an approval id)"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "operator_action"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "action",
+          "by"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "minLength": 1
+          },
+          "by": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  ]
 }

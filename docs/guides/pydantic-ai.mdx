@@ -1,0 +1,37 @@
+---
+title: Pydantic AI
+description: Gate Pydantic AI tools with a toolset; approvals use Pydantic AI's deferred tools and resume from the message history.
+---
+
+Python only.
+
+```sh
+pip install "viewport-hitl[pydantic-ai]"     # pydantic-ai-slim >= 2.74
+```
+
+The example uses a `FunctionModel`, so it runs with no key.
+
+## Wrap the tools in a toolset
+
+`hitl.pydantic_ai.toolset(gate, tools)` takes functions, Pydantic AI tools, `@gate` functions or a whole toolset
+(an MCP server, a `FunctionToolset`). Give the agent `output_type=[..., DeferredToolRequests]` so a pending approval
+ends the run instead of failing it.
+
+<include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#agent</include>
+
+Per call: allowed calls run; policy denials are tool failures the model sees, never a person's problem; asks raise
+Pydantic AI's `ApprovalRequired`, so the run ends with `DeferredToolRequests`.
+
+<include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#defer</include>
+
+## Resume
+
+`hitl.pydantic_ai.results(gate, requests)` builds `DeferredToolResults` from the gate's store: `ToolApproved()` for
+granted calls, `ToolDenied(message)` for refused ones, nothing for calls still pending (`wait=True` waits instead).
+The next run redeems each approval right before the function runs.
+
+<include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#resume</include>
+
+`DeferredToolResults` come from the caller, so they are never trusted as decisions. An approver's edits are applied
+from the store; `override_args` are accepted only when they are exactly the approved arguments or the approver's
+edit.

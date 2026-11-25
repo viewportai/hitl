@@ -34,11 +34,13 @@ type Doc = Record<string, unknown>;
 type Vector = { file: string; doc: Doc };
 
 const root = join(import.meta.dirname, "../../spec/conformance");
-const read = (dir: string): Vector[] =>
-  readdirSync(join(root, dir))
+/** Shared invariant/v1 vectors are owned by core (the source of truth for Evals and HITL). */
+const coreRoot = join(import.meta.dirname, "../../../core/spec/conformance");
+const read = (dir: string, base = root): Vector[] =>
+  readdirSync(join(base, dir))
     .filter((f) => f.endsWith(".yaml"))
     .sort()
-    .map((f) => ({ file: `${dir}/${f}`, doc: loadYaml(readFileSync(join(root, dir, f), "utf8")).value as Doc }));
+    .map((f) => ({ file: `${dir}/${f}`, doc: loadYaml(readFileSync(join(base, dir, f), "utf8")).value as Doc }));
 
 const results: Doc[] = [];
 const record = (file: string, name: string, fields: Doc) => results.push({ file, case: name, ...fields });
@@ -308,7 +310,7 @@ describe("signatures vectors", () => {
 
 describe("invariants vectors", () => {
   const T0 = Date.UTC(2026, 10, 25, 9, 0, 0);
-  for (const { file, doc } of read("invariants")) {
+  for (const { file, doc } of read("invariants", coreRoot)) {
     for (const c of list(doc.cases)) {
       it(String(c.name), async () => {
         const clock = new FakeClock(T0);
@@ -354,7 +356,7 @@ describe("invariants vectors", () => {
       });
     }
   }
-  for (const { file, doc } of read("invariants/invalid")) {
+  for (const { file, doc } of read("invariants/invalid", coreRoot)) {
     for (const c of list(doc.cases)) {
       it(`invalid: ${c.name}`, () => {
         let err: unknown;

@@ -1,0 +1,82 @@
+---
+title: Quickstart
+description: Gate a refund tool, route large refunds to a person, approve one, and verify the audit trail.
+---
+
+**Status: In development.** Nothing is published yet; these install lines work once the first release ships.
+
+```sh
+pip install viewport-hitl          # Python 3.11+
+npm install @viewportai/hitl       # Node 22+
+```
+
+This page walks through [`examples/*/refund-threshold`](https://github.com/viewportai/hitl/tree/main/examples). Run
+it yourself with no keys, from a checkout after `make setup build`:
+
+```sh
+uv run --project python python examples/python/refund-threshold/main.py
+cd examples/ts/refund-threshold && node --experimental-strip-types main.ts
+```
+
+## 1. Write the policy
+
+Refunds up to $50 run on their own. Larger ones go to the `support` approver: the people listed in `members`,
+reached through the `support-desk` channel, with four hours to answer. Anything no rule mentions is denied.
+
+<include lang="yaml" meta='title="policies/refunds.yaml"'>../examples/python/refund-threshold/policies/refunds.yaml</include>
+
+The `tests:` block is checked by `viewport-hitl test` (see [CLI](./reference/cli)).
+
+## 2. Connect a channel
+
+A channel shows an approval request to people and carries their answer back. Slack and signed webhooks ship with
+the package ([Channels](./concepts/channels)); here the support desk is your own channel, a few lines that turn
+each request into a ticket.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#desk</include>
+<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#desk</include>
+
+## 3. Gate the tool
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#gate</include>
+
+The `FakeClock` keeps the example deterministic. Leave `clock` out in production.
+
+## 4. Call it
+
+A small refund is allowed by the policy and runs at once. Nobody is asked.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#small</include>
+<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#small</include>
+
+A large refund waits. The ticket carries the approval id and the digest of the exact action under review; the
+person answering echoes the digest back, so an answer can never apply to different arguments. `gate.respond`
+records the answer, the waiting call wakes, re-checks the policy, consumes the approval and runs.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#large</include>
+<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#large</include>
+
+## 5. Verify the receipts
+
+Every decision, request, answer and execution was appended to the receipts file as a hash-chained entry.
+`verify_receipts` / `verifyReceipts` recomputes every digest and link.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#verify</include>
+<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#verify</include>
+
+The CLI does the same from a shell, and exits 1 at the first entry that was changed:
+
+```sh
+viewport-hitl receipts verify receipts.jsonl              # Python
+npx @viewportai/hitl receipts verify receipts.jsonl       # TypeScript
+```
+
+The example then rewrites who approved the refund in the file, and both checks report the chain as broken.
+
+## Next
+
+- Put the gate inside an agent: [LangGraph](./guides/langgraph), [Claude Agent SDK](./guides/claude-agent-sdk),
+  [OpenAI Agents SDK](./guides/openai-agents), [Vercel AI SDK](./guides/ai-sdk).
+- Send requests to Slack and answer through signed webhooks: [Channels](./concepts/channels).
+- Keep approvals across restarts: [Stores](./concepts/stores).

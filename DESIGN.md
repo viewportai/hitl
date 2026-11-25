@@ -1304,7 +1304,7 @@ settle is reachable by `execution_key` from any process.
 | `cancel` | Returns the terminal approval; no second transition | approval id + CAS `version` |
 | `sweep` | Expiry and unsettled-release transitions are CAS; a concurrent or repeated sweep changes nothing twice | approval id / execution key + `version` |
 | Channel delivery | Skipped when a delivery for that channel is already recorded on the approval | approval id + channel name |
-| `on_decided` hooks | At-least-once (retried with backoff on the injected clock); hooks must be idempotent; the shipped resumers are (they send a wake-up, the decision is read from the store) | approval id |
+| `on_decided` hooks | At-least-once within the process (retried with backoff on the injected clock, `hook_retry`; Python sync callers retry on a background loop after one inline attempt); hooks must be idempotent; the shipped resumers are (they send a wake-up, the decision is read from the store). A process crash between decision and hook loses the retry in v0.1; a durable outbox retried by `sweep()` is v0.2. Hosts that need it today call `sweep()` and resume from `pending`/`get` | approval id |
 | Grant creation (`remember`) | Stored once per review | `review.id` |
 | Receipt append | CAS on the chain head; a retried append after a lost ack is detected by entry id | receipt id |
 | Approval events to the sink | Deduplicated per (adapter, scope, tool, call id, status) in process; across processes, ids are deterministic when the host seeds them | event id |
@@ -1381,12 +1381,12 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] TS: Gate, consume, grants, edits, approvers, sqlite/postgres stores, channels (cli, slack, webhook, web), crypto, events, otel, testing, CLI, index (192 tests, 90.8% stmts; `who-can` deferred)
 - [x] Python: full core surface (parity with TS; 205 tests, 94%)
 - [x] TS: invariants + HistoryStore (285 tests)
-- [ ] Python: invariants + HistoryStore
+- [x] Python: invariants + HistoryStore (core parse_invariants)
 - [ ] Conformance vectors: policy-eval, policy-invalid, digest, lifecycle, receipts, signatures written; TS and Python green (92 shared, 0 divergence); invariants vectors TS green
 - [x] Infra: Makefile, hygiene files, CI, release-please (scripts: conformance done; examples/docs runners in the docs phase)
 - [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk (53 tests, real SDKs, fakes)
-- [ ] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (if clean)
-- [ ] Durable execution D1-D4: TS done (319 tests, durable vectors, durableContract); Python in progress
+- [x] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (85 tests)
+- [x] Durable execution D1-D4: TS + Python, durable vectors 0 divergence; Harrison acceptance: CR-HITL-1 recovery and CR-HITL-3 pass at HEAD (settle needs gate.sync.settle + Harrison settle step)
 - [x] CR-HITL-4 (TS): explain --usage, facts in tests
 - [ ] Harrison backlog: CR-HITL-4, 6, 7, 9
 - [ ] Console H1-H8 (as decided above; webhook `by` namespacing is a security fix, do first)

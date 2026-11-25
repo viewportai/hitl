@@ -22,3 +22,15 @@ chains:
       - {"name": "tampered and resealed entry breaks the next link", "mutate": {"seq": 2, "set": {"risk": 99}, "reseal": true}, "expect": {"ok": false, "error_seq": 3}}
       - {"name": "dropped entry", "drop": 3, "expect": {"ok": false, "error_seq": 4}}
       - {"name": "float is not canonical", "mutate": {"seq": 1, "set": {"risk": 30.5}}, "expect": {"ok": false, "error_seq": 1}}
+  - name: operator actions share the chain format (Console H1)
+    entries:
+      - {"id": "rcp_1", "at": "2026-11-25T11:00:00.000Z", "entry": {"kind": "operator_action", "action": "source.add", "target": "hsrc_1", "by": "console:dana", "tenant": "acme"}}
+      - {"id": "rcp_2", "at": "2026-11-25T11:00:05.000Z", "entry": {"kind": "approval_response", "approval_id": "apr_9", "review_id": "console:msg_1", "answer": "approve", "by": "console:dana", "digest": "sha256:9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a", "status": "approved", "tenant": "acme"}}
+      - {"id": "rcp_3", "at": "2026-11-25T11:10:00.000Z", "entry": {"kind": "operator_action", "action": "answer_undelivered", "by": "console:dana", "approval_id": "apr_9", "code": "console.source_unreachable", "tenant": "acme"}}
+    expect_digests:
+      - "sha256:54d863880f187cb022dcf8bbcd85d815f5f3e8b4cc83f982ae0d920d25eabf8d"
+      - "sha256:5cd3ab0dfae51b0b74e9f33ea6cb01660302e4b7473174cd1b2f0e12e894988b"
+      - "sha256:813ea3bfcbc3bdefe7726de8c080d7665e3125963e52ac4ceffefc4dceb3efb1"
+    verify:
+      - {"name": "intact", "expect": {"ok": true, "count": 3, "head_seq": 3}}
+      - {"name": "operator changed", "mutate": {"seq": 1, "set": {"by": "console:eve"}}, "expect": {"ok": false, "error_seq": 1}}

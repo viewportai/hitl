@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
-import { formatIssue } from "@viewportai/core";
+import { didYouMean, formatIssue } from "@viewportai/core";
 import { loadYaml } from "@viewportai/core/yaml";
 import { approve, deny } from "../approvers/index.js";
 import { PolicyError } from "../errors.js";
@@ -15,9 +15,9 @@ import { lintPolicy } from "../policy/lint.js";
 import { normalizeDocument, type PolicyTest } from "../policy/normalize.js";
 import { Policy } from "../policy/policy.js";
 import { runPolicyTests } from "../policy/tests.js";
-import { type Receipt, verifyReceipts } from "../receipts/chain.js";
+import { verifyReceipts } from "../receipts/chain.js";
 import { FileReceipts } from "../receipts/file.js";
-import type { HitlStore } from "../store/types.js";
+import type { HitlStore, ReceiptStore } from "../store/types.js";
 import type { Action } from "../types.js";
 
 export interface Io {
@@ -118,7 +118,16 @@ export function explain(
       io.err(`--usage expects <rule>=<number>, got ${kv}`);
       return 2;
     }
-    usage[kv.slice(0, i)] = n;
+    const rule = kv.slice(0, i);
+    const limited = policy.rules.filter((r) => r.limit).map((r) => r.id);
+    if (!limited.includes(rule)) {
+      const hint = didYouMean(rule, limited);
+      io.err(
+        `--usage ${rule}: no limit rule named "${rule}"${hint ? `. Did you mean "${hint}"?` : limited.length > 0 ? ` (limit rules: ${limited.join(", ")})` : " (the policy has no limit rules)"}`,
+      );
+      return 2;
+    }
+    usage[rule] = n;
   }
   // Limit rules without --usage start from zero usage, so they are decidable offline.
   for (const r of policy.rules) if (r.limit && usage[r.id] === undefined) usage[r.id] = 0;
@@ -173,48 +182,61 @@ export function test(paths: readonly string[], io: Io = consoleIo): number {
 }
 
 /** Open a store from a CLI argument: a `.sqlite` / `.db` path or a `postgres://` DSN. */
-export async function openStore(spec: string): Promise<HitlStore> {
+export async function openStore(spec: string, options: { readonly?: boolean } = {}): Promise<HitlStore> {
   if (/^postgres(ql)?:\/\//.test(spec)) {
     const { postgres } = await import("../postgres/index.js");
-    return postgres(spec);
+    return postgres(spec, options.readonly ? { readonly: true } : {});
   }
   const { sqlite } = await import("../sqlite/index.js");
-  return sqlite(spec);
+  return sqlite(spec, options.readonly ? { readonly: true } : {});
 }
 
-/** `receipts verify <file.jsonl | store.sqlite> [--anchor sha256:...]`. Exit 1 with the first bad seq. */
+/**
+ * `receipts verify <file.jsonl | store.sqlite | postgres://...> [--chain <tenant>] [--anchor sha256:...]`. Each
+ * tenant has its own chain; without `--chain` the default (tenant-less) chain is verified. Exit 1 with the first
+ * bad seq.
+ */
 export async function receiptsVerify(
   source: string,
-  options: { anchor?: string },
+  options: { anchor?: string; chain?: string },
   io: Io = consoleIo,
 ): Promise<number> {
-  let receipts: AsyncIterable<Receipt>;
+  let store: ReceiptStore | undefined;
   let close: (() => Promise<void>) | undefined;
   if (/\.jsonl?$/.test(source)) {
-    if (!existsSync(source)) {
+    if (!existsSync(source) && options.chain === undefined) {
       io.err(`no receipts at ${source}`);
       return 1;
     }
-    receipts = new FileReceipts(source).read();
+    store = new FileReceipts(source);
   } else {
-    const store = await openStore(source);
-    if (!store.receipts) {
+    const opened = await openStore(source, { readonly: true });
+    close = () => opened.close?.() ?? Promise.resolve();
+    store = opened.receipts;
+    if (!store) {
+      await close();
       io.err(`${source} has no receipts`);
       return 1;
     }
-    receipts = store.receipts.read();
-    close = () => store.close?.() ?? Promise.resolve();
   }
+  const label = options.chain === undefined ? "" : ` (chain ${options.chain})`;
   try {
-    const r = await verifyReceipts(receipts, options.anchor ? { anchor: options.anchor } : {});
+    const r = await verifyReceipts(
+      store.read(options.chain === undefined ? {} : { chain: options.chain }),
+      options.anchor ? { anchor: options.anchor } : {},
+    );
     if (!r.ok) {
-      io.err(`BROKEN at seq ${r.error?.seq}: ${r.error?.reason}`);
+      io.err(`BROKEN${label} at seq ${r.error?.seq}: ${r.error?.reason}`);
       return 1;
     }
-    io.out(`ok: ${r.count} receipts, head seq ${r.head?.seq ?? 0} ${r.head?.digest ?? "(empty)"}`);
+    if (options.chain !== undefined && r.count === 0) {
+      io.err(`no receipts on chain ${options.chain}`);
+      return 1;
+    }
+    io.out(`ok${label}: ${r.count} receipts, head seq ${r.head?.seq ?? 0} ${r.head?.digest ?? "(empty)"}`);
     return 0;
   } catch (e) {
-    io.err(`BROKEN: ${(e as Error).message}`);
+    io.err(`BROKEN${label}: ${(e as Error).message}`);
     return 1;
   } finally {
     await close?.();

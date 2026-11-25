@@ -215,3 +215,16 @@ def test_uses_fixture(approvals):
     result = pytester.runpytest("-p", "no:viewport_hitl", "-p", "no:cacheprovider")
     result.assert_outcomes(passed=3, failed=1)
     result.stdout.fnmatch_lines(["*policy test failed*", "*effect: expected allow, got deny*"])
+
+
+def test_suggestions_render_once() -> None:
+    for policy, hint in (
+        ({"rules": {"r": {"allow": "x", "wehn": {}}}}, '. Did you mean "when"?'),
+        (
+            {"rules": {"r": {"ask": "x", "approver": "finanse"}}, "approvers": {"finance": {"channel": "slack"}}},
+            '. Did you mean "finance"?',
+        ),
+    ):
+        with pytest.raises(hitl.PolicyError) as e:
+            hitl.Gate(policy)
+        assert str(e.value).count("Did you mean") == 1 and str(e.value).endswith(hint)

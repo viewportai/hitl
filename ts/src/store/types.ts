@@ -12,7 +12,11 @@ export const isConflict = (v: unknown): v is Conflict =>
 
 export interface ApprovalQuery {
   status?: ApprovalStatus;
-  tenant?: string | null;
+  /**
+   * One tenant or a list (`null` is the tenant-less partition). Stores filter in the query itself, never after
+   * fetching, so a reader given a tenant list sees only those tenants. An empty list matches nothing.
+   */
+  tenant?: string | null | readonly (string | null)[];
   tool?: string;
   limit?: number;
   /** Opaque cursor from a previous page. */
@@ -29,6 +33,12 @@ export interface ApprovalStore {
   createOrGet(approval: Approval): Promise<{ approval: Approval; created: boolean }>;
   get(id: string): Promise<Approval | null>;
   findByKey(key: string): Promise<Approval | null>;
+  /**
+   * Approvals whose `idempotency_key` starts with `prefix` (newest first, at most `limit`). Redeem uses it to find
+   * the approval of one call (`<adapter>:<scope>:<call_id>:`) whose approver edited the args. Optional for
+   * third-party stores: without it, edited args are refused at redeem (fail closed).
+   */
+  findByKeyPrefix?(prefix: string, limit: number): Promise<Approval[]>;
   /** Write `next` only if the stored version equals `expectedVersion`. `next.version` must be greater. */
   update(next: Approval, expectedVersion: number): Promise<Approval | Conflict>;
   /** Newest first. */
@@ -74,11 +84,39 @@ export interface GrantStore {
   revokeGrant(id: string, nowIso: string): Promise<boolean>;
 }
 
-/** An append-only hash chain. `append` is compare-and-set on the chain head. */
+/** Which entries `ReceiptStore.read` returns: one chain, from a sequence number, at most `limit` (a page). */
+export interface ReceiptReadOptions {
+  /** The tenant whose chain to read; `null` or absent: the default (tenant-less) chain. */
+  chain?: string | null;
+  /** First sequence number. Default 1. The next page starts at the last entry's `seq + 1`. */
+  fromSeq?: number;
+  /** At most this many entries. Default: to the end of the chain. */
+  limit?: number;
+}
+
+/**
+ * Append-only hash chains, one per tenant (FOUNDATIONS 12.2): a receipt with `tenant` goes on that tenant's chain,
+ * one without on the default chain, so tenants never contend on one head. `append` is compare-and-set on the head
+ * of the receipt's chain. Implementations accept both `read(fromSeq)` and `read({ chain, fromSeq, limit })`.
+ */
 export interface ReceiptStore {
   append(receipt: Receipt, expectedHead: string | null): Promise<Receipt | Conflict>;
-  head(): Promise<{ seq: number; digest: string } | null>;
-  read(fromSeq?: number): AsyncIterable<Receipt>;
+  /** The head of one chain (default: the tenant-less chain). */
+  head(chain?: string | null): Promise<{ seq: number; digest: string } | null>;
+  read(from?: number | ReceiptReadOptions): AsyncIterable<Receipt>;
+  /** Tenants that have a chain, sorted. */
+  chains?(): Promise<string[]>;
+}
+
+/** Normalize `read`'s argument. */
+export function receiptRead(from?: number | ReceiptReadOptions): {
+  chain: string | null;
+  fromSeq: number;
+  limit: number;
+} {
+  const o = typeof from === "number" ? { fromSeq: from } : (from ?? {});
+  const limit = o.limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(o.limit));
+  return { chain: o.chain ?? null, fromSeq: Math.max(1, Math.floor(o.fromSeq ?? 1)), limit };
 }
 
 /** One remembered event for invariant enforcement: only the projection of the paths invariants reference. */
@@ -151,4 +189,11 @@ export interface HitlStore extends ApprovalStore, LimitStore, GrantStore, Histor
   /** Receipts in the same database, when the store offers it. */
   readonly receipts?: ReceiptStore;
   close?(): Promise<void>;
+}
+
+/** Does `tenant` pass an `ApprovalQuery.tenant` filter? (For in-memory stores; SQL stores filter in the query.) */
+export function tenantMatches(filter: ApprovalQuery["tenant"], tenant: string | null): boolean {
+  if (filter === undefined) return true;
+  if (Array.isArray(filter)) return (filter as readonly (string | null)[]).includes(tenant);
+  return filter === tenant;
 }

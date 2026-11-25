@@ -10,10 +10,12 @@ import type {
   HistoryEntry,
   HitlStore,
   Page,
+  ReceiptReadOptions,
   ReceiptStore,
   ReserveInput,
   ReserveResult,
 } from "./types.js";
+import { receiptRead, tenantMatches } from "./types.js";
 
 const clone = <T>(v: T): T => structuredClone(v);
 
@@ -27,19 +29,34 @@ interface Usage {
 }
 
 class MemoryReceipts implements ReceiptStore {
-  private readonly items: Receipt[] = [];
+  private readonly byChain = new Map<string | null, Receipt[]>();
   async append(receipt: Receipt, expectedHead: string | null): Promise<Receipt | Conflict> {
-    const head = this.items[this.items.length - 1]?.entry_digest ?? null;
+    const chain = receipt.tenant ?? null;
+    const items = this.byChain.get(chain) ?? [];
+    const head = items[items.length - 1]?.entry_digest ?? null;
     if (head !== expectedHead) return { conflict: true, current: null };
-    this.items.push(clone(receipt));
+    items.push(clone(receipt));
+    this.byChain.set(chain, items);
     return receipt;
   }
-  async head(): Promise<{ seq: number; digest: string } | null> {
-    const last = this.items[this.items.length - 1];
+  async head(chain: string | null = null): Promise<{ seq: number; digest: string } | null> {
+    const items = this.byChain.get(chain) ?? [];
+    const last = items[items.length - 1];
     return last ? { seq: last.seq, digest: last.entry_digest } : null;
   }
-  async *read(fromSeq = 1): AsyncIterable<Receipt> {
-    for (const r of this.items) if (r.seq >= fromSeq) yield clone(r);
+  async *read(from?: number | ReceiptReadOptions): AsyncIterable<Receipt> {
+    const o = receiptRead(from);
+    let n = 0;
+    for (const r of this.byChain.get(o.chain) ?? []) {
+      if (n >= o.limit) return;
+      if (r.seq >= o.fromSeq) {
+        n++;
+        yield clone(r);
+      }
+    }
+  }
+  async chains(): Promise<string[]> {
+    return [...this.byChain.keys()].filter((k): k is string => k !== null).sort();
   }
 }
 
@@ -71,6 +88,17 @@ export class MemoryStore implements HitlStore {
     return id ? this.get(id) : null;
   }
 
+  async findByKeyPrefix(prefix: string, limit: number): Promise<Approval[]> {
+    return [...this.byKey.entries()]
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([, id]) => this.approvals.get(id) as Approval)
+      .sort((a, b) =>
+        a.requested_at === b.requested_at ? (a.id < b.id ? 1 : -1) : a.requested_at < b.requested_at ? 1 : -1,
+      )
+      .slice(0, limit)
+      .map(clone);
+  }
+
   async update(next: Approval, expectedVersion: number): Promise<Approval | Conflict> {
     const cur = this.approvals.get(next.id);
     if (!cur || cur.version !== expectedVersion || next.version <= expectedVersion) {
@@ -84,7 +112,7 @@ export class MemoryStore implements HitlStore {
   async list(query: ApprovalQuery = {}): Promise<Page<Approval>> {
     const all = [...this.approvals.values()]
       .filter((a) => (query.status ? a.status === query.status : true))
-      .filter((a) => (query.tenant !== undefined ? a.tenant === query.tenant : true))
+      .filter((a) => tenantMatches(query.tenant, a.tenant))
       .filter((a) => (query.tool ? a.action.tool === query.tool : true))
       .sort((a, b) =>
         a.requested_at === b.requested_at ? (a.id < b.id ? 1 : -1) : a.requested_at < b.requested_at ? 1 : -1,

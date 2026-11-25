@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from viewportai.core import format_issue
+from viewportai.core import did_you_mean, format_issue
 from viewportai.core.yaml import load_yaml
 
 from ._errors import PolicyError
@@ -134,6 +134,7 @@ def explain(
     if ctx:
         action["context"] = ctx
     used: dict[str, float] = {}
+    limited = [r.id for r in policy.rules if r.limit is not None]
     for kv in usage:
         rule, sep, raw_n = kv.rpartition("=")
         try:
@@ -142,6 +143,17 @@ def explain(
             n = math.nan
         if not sep or not rule or not math.isfinite(n):
             io.err(f"--usage expects <rule>=<number>, got {kv}")
+            return 2
+        if rule not in limited:
+            hint = did_you_mean(rule, limited)
+            more = (
+                f'. Did you mean "{hint}"?'
+                if hint
+                else f" (limit rules: {', '.join(limited)})"
+                if limited
+                else " (the policy has no limit rules)"
+            )
+            io.err(f'--usage {rule}: no limit rule named "{rule}"{more}')
             return 2
         used[rule] = int(n) if n.is_integer() else n
     for r in policy.rules:

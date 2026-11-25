@@ -1,0 +1,65 @@
+---
+title: LangGraph and LangChain
+description: Gate a LangChain v1 agent with one middleware; pending approvals are native LangGraph interrupts that resume from the checkpointer.
+---
+
+```sh
+pip install "viewport-hitl[langgraph]"                               # langchain >= 1.5, langgraph >= 1.2
+npm install @viewportai/hitl langchain @langchain/core @langchain/langgraph
+```
+
+Verified against langchain 1.5.2 and langgraph 1.2.24 (Python), langchain 1.6.8 and @langchain/langgraph 1.7.5
+(TypeScript). The example uses a fake chat model, so it runs with no key.
+
+## Add the middleware
+
+`middleware(gate)` gates every tool call the agent makes. It needs a checkpointer, because a pending approval
+pauses the graph and the thread must survive until someone answers. Without one, the first gated call fails with
+`hitl.checkpointer_required` instead of waiting in memory.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/langgraph/main.py#agent</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/langgraph/main.ts#agent</include>
+
+<include lang="yaml" meta='title="policies/support.yaml"'>../../examples/python/langgraph/policies/support.yaml</include>
+
+Per call, the middleware builds an action from the tool call (the LangGraph `thread_id` becomes
+`context.thread_id`) and:
+
+- **allow**: runs the tool with the frozen arguments.
+- **deny**: returns an error `ToolMessage` with the reason. The tool never runs and the model can adapt.
+- **ask**: calls LangGraph's `interrupt()`. The value is LangChain's `tool_approval` request plus a `viewport` key
+  (approval id, digest, rules, reason, expiry), so existing LangGraph UIs render it.
+
+## The interrupt
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/langgraph/main.py#interrupt</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/langgraph/main.ts#interrupt</include>
+
+The approval request is already on its way to Slack.
+
+## Resume when someone answers
+
+`resumer(agent)` is an `on_decided` hook: when the approval is decided anywhere (a Slack click on another server,
+the CLI, `gate.respond`), it finds the thread's interrupt and resumes it with a wake-up. The tool call replays, the
+gate finds the same approval, consumes it and runs the tool once.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/langgraph/main.py#resume</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/langgraph/main.ts#resume</include>
+
+To resume yourself instead, pass `resume(result)` as the next input: it builds
+`Command(resume={interrupt_id: {"viewport_approval_id": ...}})` for every pending Viewport interrupt. Resumed too
+early, the graph interrupts again and nothing runs.
+
+## Trust
+
+The resume value is a wake-up: the decision is read from the gate's store, where it arrived through an
+authenticated channel. A native LangChain decision (`approve`, `edit`, `reject`, `respond`) in the resume payload
+counts only with `trust_resume=True` / `{ trustResume: true }`, and is recorded as `decided_via: resume_payload`.
+
+## Custom graphs
+
+For a hand-built graph with `ToolNode`, wrap the tools instead: `tools(gate, [...])` returns LangChain tools that
+interrupt inside the tool node. In TypeScript, `createAgent` accepts only LangChain tools, so core tools and
+`gate.tool(...)` callables go through `tools(gate, [...])` first. Prefer one `Send` per tool call: with several calls
+in one bare `ToolNode` task, LangGraph replays every call in the task on resume. Gated calls are safe to replay;
+other tools in the same node must be idempotent.

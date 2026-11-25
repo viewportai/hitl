@@ -253,6 +253,17 @@ class SqliteStore:
         row = await self._one("SELECT doc FROM hitl_approvals WHERE idempotency_key = ?", (key,))
         return Approval.model_validate_json(row[0]) if row else None
 
+    async def find_by_key_prefix(self, prefix: str, limit: int) -> builtins.list[Approval]:
+        """Approvals whose ``idempotency_key`` starts with ``prefix``, newest first, at most ``limit``."""
+        # A range over the UNIQUE index (BINARY collation compares UTF-8 bytes), then an exact prefix check.
+        rows = await self._all(
+            "SELECT doc FROM hitl_approvals WHERE idempotency_key >= ? AND idempotency_key < ? "
+            "ORDER BY requested_at DESC, id DESC LIMIT ?",
+            (prefix, prefix + "\U0010ffff", limit),
+        )
+        out = [Approval.model_validate_json(r[0]) for r in rows]
+        return [a for a in out if a.idempotency_key.startswith(prefix)]
+
     async def update(self, approval: Approval, expected_version: int) -> Approval | Conflict:
         def current(db: sqlite3.Connection) -> Conflict:
             row = db.execute("SELECT doc FROM hitl_approvals WHERE id = ?", (approval.id,)).fetchone()

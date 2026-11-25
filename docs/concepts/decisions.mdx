@@ -1,0 +1,59 @@
+---
+title: Decisions and combining
+description: How several matching rules combine, what a Decision carries, and how grants turn an ask into an allow.
+---
+
+## Most restrictive wins
+
+Every rule is evaluated. The effect is the most restrictive among the rules that match: **deny > ask > allow**. If
+no rule matches, the policy's `default` applies (deny unless set). This gives three properties first-match-wins
+lacks:
+
+1. Order does not matter, so policy files merge safely and reordering cannot open a hole.
+2. A broad `allow` can never mask a narrow `deny`. Exceptions are explicit, with `unless`.
+3. When several `ask` rules match, the approval needs **every** matched rule's approvers.
+
+The idiom it rewards: a broad `allow`, then narrow `ask` and `deny` rules.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#policy</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#policy</include>
+
+A 5% discount is allowed, 25% asks sales, and 60% matches all three rules: deny wins.
+
+## The Decision
+
+`gate.evaluate(action)` runs the policy only (it loads limit usage and grants from the store, then calls the pure
+engine) and returns a Decision value. It never raises for a denial.
+
+| Field | Meaning |
+|---|---|
+| `effect` | `allow`, `ask` or `deny`: the one field callers act on |
+| `rules` | Every rule that produced the winning effect (`grant:<id>` and `invariant:<name>` included) |
+| `reason` | The rule's `reason`, shown to approvers and returned to the model on refusal |
+| `risk` | The computed risk score |
+| `requirements` | For `ask`: one entry per approver that must answer, with its quorum |
+| `digest` | The digest of the policy that decided |
+| `explain()` | A multi-line trace: each rule, matched, not matched or indeterminate, and why |
+
+`gate.authorize(action)` runs the full lifecycle and returns an Authorization: `granted`, `status` (`allowed`,
+`approved`, `denied`, `expired`, `cancelled`, `pending`), `args` (what to execute with), `decision`, `approval`,
+`message` (what to tell the model on refusal) and `code`. Gated functions and tools call it for you and raise
+`ActionDenied` when not granted.
+
+## Grants: "always allow"
+
+An approver can remember an approval as a grant. Later actions in the same scope (`session`, `thread` or `actor`)
+that would `ask` become `allow` without asking anyone. `match: "tool"` covers any arguments for the tool;
+`match: "exact"` only the same arguments.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#remember</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#remember</include>
+
+Grants change `ask` into `allow` and nothing else. A `deny` rule still denies, and the grant does not reach other
+threads:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#grant</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#grant</include>
+
+Grants expire (8 hours by default, `ttl` in the grant spec) and can be listed and revoked: `gate.grants.list(action)`,
+`gate.grants.revoke(grant_id)`.

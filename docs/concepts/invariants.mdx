@@ -1,0 +1,60 @@
+---
+title: Invariants
+description: Rules over the whole conversation, such as one charge per booking or no text without consent, enforced before each side effect.
+---
+
+A rule looks at one call. An **invariant** looks at what already ran: "at most one charge per booking", "no text
+message before the customer consented", "never refund after the order was cancelled". Invariants live in the same
+policy file, under `invariants:`, and use the `invariant/v1` document that Viewport Evals asserts after a run, so a
+rule you test in Evals is a rule the gate enforces in production.
+
+<include lang="yaml" meta='title="policies/booking.yaml"'>../../examples/python/invariants/policies/booking.yaml</include>
+
+The tools are ordinary gated tools. Adapters pass the framework's call id and thread; invariants are scoped to the
+thread by default.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/invariants/main.py#tools</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/invariants/main.ts#tools</include>
+
+A text before consent is refused; after consent for that customer it runs; consent for one customer does not cover
+another:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/invariants/main.py#consent</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/invariants/main.ts#consent</include>
+
+A second charge for the same booking is refused, even with a new call id:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/invariants/main.py#charge</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/invariants/main.ts#charge</include>
+
+Decisions name the invariant as `invariant:<name>`, in `decision.rules`, in `explain()` and on receipts.
+
+## Operators
+
+| Key | Meaning |
+|---|---|
+| `each` | Which actions the invariant applies to (a selector: `tool`, `args`, ...) |
+| `never` | Such an action is never allowed |
+| `after` | Allowed only after a matching earlier event |
+| `not_after` | Refused after a matching earlier event |
+| `limit` | `{ max, by?, per?, sum? }`: at most `max` matching events (or a `sum` of a field) per `by` key, optionally within a `per` window |
+| `same` | Fields that must be equal between the action and the earlier event: a path, a list, or a map of action path to event path |
+| `scope` | `thread` (default), `session`, `actor` or `tenant` |
+| `effect` | `deny` (default) or `ask`: a person may let it through |
+
+`followed_by` (something must happen afterwards) cannot be enforced before the fact: it is a load error in a gate
+policy and an after-the-run assertion in Viewport Evals.
+
+## Fails closed
+
+An invariant denies when its scope key is missing (no thread id), when a `same` or `by` path resolves to nothing,
+when a `sum` is not a number, or when history cannot be read. Limit invariants count through the same atomic
+reservations as rule limits, so concurrent calls cannot overshoot.
+
+## History
+
+`after` and `not_after` read a per-scope history the gate keeps in its store. It records only the argument paths
+some invariant references, and is bounded: 10,000 events per scope by default, with optional retention. Set this
+with the gate's `invariants` option (`InvariantOptions(max_entries=..., retention="30d")` in Python,
+`{ maxEntries, retention }` in TypeScript). The gate's own allowed calls and consumed approvals count as events, so
+an invariant over approvals sees the same facts Evals sees in a trajectory.

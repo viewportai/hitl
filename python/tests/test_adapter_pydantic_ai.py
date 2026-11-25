@@ -192,6 +192,21 @@ async def test_override_args_never_widen_an_approval(world: World) -> None:
     assert len(world.inbox.requests) == 1
 
 
+async def test_override_args_equal_to_the_approvers_edit_redeem_once(world: World) -> None:
+    agent = world.agent(REFUND_900)
+    r1 = await agent.run("refund")
+    assert isinstance(r1.output, DeferredToolRequests)
+    aid = r1.output.metadata["call_1"]["viewport_approval_id"]
+    edit = {"order_id": "A-1", "amount": 300}
+    await world.gate.respond(aid, hitl.approve(by="inbox:dana", edited_args=edit))
+    resumed = DeferredToolResults(approvals={"call_1": ToolApproved(override_args=edit)})
+    await agent.run(message_history=r1.all_messages(), deferred_tool_results=resumed)
+    assert world.ran == [{"order_id": "A-1", "amount": 300.0}]
+    await agent.run(message_history=r1.all_messages(), deferred_tool_results=resumed)
+    assert len(world.ran) == 1, "single use"
+    assert len(world.inbox.requests) == 1
+
+
 async def test_a_consumed_approval_cannot_be_replayed(world: World) -> None:
     agent = world.agent(REFUND_900)
     r1 = await agent.run("refund")

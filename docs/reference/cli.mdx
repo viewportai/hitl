@@ -1,0 +1,87 @@
+---
+title: CLI
+description: Check, explain and test policies, verify receipts, and answer pending approvals from a terminal.
+---
+
+The same commands ship in both packages. Python installs `viewport-hitl` on your PATH. In a Node project, run it
+with `npx @viewportai/hitl <command>` (or `viewport-hitl` from an npm script). Paths default to `policies/`.
+
+```text
+viewport-hitl <command>
+
+  check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
+  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
+  test [paths]                                               run tests: blocks and *.test.yaml
+  receipts verify <file.jsonl|store.sqlite|postgres://...> [--anchor sha256:...]
+  pending --store <path|dsn> [paths]
+  approve <approval_id> --store <path|dsn> [--by ID] [--reason TEXT] [paths...]
+  deny <approval_id> --store <path|dsn> [--by ID] [--message TEXT] [paths...]
+  init --tools tools.json [--out policies/starter.yaml] [--force]
+```
+
+Every command exits 0 on success and 1 on a failure it reports (a lint error, a failing test, a broken chain).
+
+## check
+
+Schema plus lint: fail-open timeouts, `allow` rules a `deny` fully covers, `ask` rules with no reachable approver,
+`default: allow`. `--tools` adds coverage (tools no rule mentions) and flags `deny`/`ask` rules on argument paths no
+tool has; `--channels` lists the channels you configure in code.
+
+```sh
+viewport-hitl check
+npx @viewportai/hitl check policies/ --tools tools.json
+```
+
+```text
+2 rules, 1 approvers, digest sha256:403db9a4...: 0 errors, 0 warnings
+```
+
+## explain
+
+The decision trace for one action, without a store (`--usage rule=N` supplies limit usage):
+
+```sh
+viewport-hitl explain --tool issue_refund --args '{"order_id": "A-1002", "amount": 900}'
+```
+
+```text
+ASK by large-refunds: Refunds over $50 need a human
+  * refunds (allow): match
+  * large-refunds (ask): match
+  needs: support x1 (large-refunds)
+```
+
+## test
+
+Runs `tests:` blocks and `*.test.yaml` files:
+
+```text
+pass issue_refund -> allow (#1)
+pass issue_refund -> ask (#2)
+2 passed, 0 failed
+```
+
+## receipts verify
+
+Recomputes every digest of a JSONL file, a SQLite store or a Postgres store and checks the chain. `--anchor`
+requires a digest you pinned earlier to be in it. See [Receipts](../concepts/receipts).
+
+## pending, approve, deny
+
+Answer approvals from a terminal against a durable store. The reviewer defaults to `cli:<user>@<host>`; the policy
+is loaded so membership and edits are checked as for any channel.
+
+```sh
+viewport-hitl pending --store .viewport/hitl.sqlite
+viewport-hitl approve apr_01JDQ7... --store .viewport/hitl.sqlite --reason "checked the order"
+npx @viewportai/hitl deny apr_01JDQ7... --store postgres://localhost/app --message "Amount looks wrong"
+```
+
+## init
+
+Writes a starter policy from a tool list (a JSON array of names or tool definitions): tools that read run alone, everything else asks a human,
+every tool named.
+
+```sh
+viewport-hitl init --tools tools.json --out policies/starter.yaml
+```

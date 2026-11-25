@@ -246,6 +246,10 @@ async def test_edited_args_reach_the_tool(world: World) -> None:
     assert out["updatedInput"] == {"order_id": "A-1", "amount": 400}
     await world.handler(refund, out["updatedInput"])
     assert world.ran == [{"order_id": "A-1", "amount": 400}]
+    # The handler redeemed the edit by its granted digest: a replay has no ticket, and nothing new is asked.
+    again = await world.handler(refund, out["updatedInput"])
+    assert again["is_error"] and world.ran == [{"order_id": "A-1", "amount": 400}]
+    assert len(world.inbox.requests) == 1
 
 
 async def test_suspend_defers_then_the_resumed_hook_reads_the_store(world: World) -> None:

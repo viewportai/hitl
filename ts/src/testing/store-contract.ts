@@ -92,6 +92,19 @@ export function storeContract(
       expect(await store.findByKey("missing")).toBeNull();
     });
 
+    it("finds approvals by idempotency key prefix (exact prefix, newest first, limited)", async () => {
+      if (!store.findByKeyPrefix) return;
+      const base = `px:${Date.now()}:${Math.random()}:call_1:`;
+      const a = (await store.createOrGet(sampleApproval({ idempotency_key: `${base}sha256:aa` }))).approval;
+      const b = (await store.createOrGet(sampleApproval({ idempotency_key: `${base}sha256:bb~apr_x` }))).approval;
+      await store.createOrGet(sampleApproval({ idempotency_key: `${base.slice(0, -1)}0:sha256:cc` }));
+      await store.createOrGet(sampleApproval({ idempotency_key: `${base.replace("px", "py")}sha256:dd` }));
+      const found = await store.findByKeyPrefix(base, 10);
+      expect(found.map((x) => x.id)).toEqual([b.id, a.id]);
+      expect(await store.findByKeyPrefix(base, 1)).toHaveLength(1);
+      expect(await store.findByKeyPrefix(`${base}zz`, 10)).toEqual([]);
+    });
+
     it("creates exactly one approval under concurrent createOrGet", async () => {
       const key = `race:${Date.now()}:${Math.random()}`;
       const results = await Promise.all(
@@ -237,6 +250,39 @@ export function storeContract(
       const read: unknown[] = [];
       for await (const r of receipts.read(r1.seq)) read.push(r);
       expect(read).toEqual([r1]);
+    });
+
+    it("keeps one chain per tenant: own heads, own sequence, paged reads, no cross-chain reads", async () => {
+      const receipts = store.receipts;
+      if (!receipts) return;
+      const tag = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      const [a, b] = [`acme-${tag}`, `beta.${tag}/x`];
+      const write = async (tenant: string, n: number) => {
+        for (let i = 0; i < n; i++) {
+          const head = await receipts.head(tenant);
+          const r = seal({ kind: "checkpoint", tenant }, head, `rcp_${tenant}_${i}`, isoTimestamp(T0));
+          expect(isConflict(await receipts.append(r, head?.digest ?? null))).toBe(false);
+        }
+      };
+      const defaultHead = await receipts.head();
+      await Promise.all([write(a, 3), write(b, 2)]);
+      expect((await receipts.head(a))?.seq).toBe(3);
+      expect((await receipts.head(b))?.seq).toBe(2);
+      expect(await receipts.head()).toEqual(defaultHead);
+      // A head from another chain is a conflict, never a cross-chain append.
+      const wrong = seal({ kind: "checkpoint", tenant: a }, await receipts.head(b), "rcp_wrong", isoTimestamp(T0));
+      expect(isConflict(await receipts.append(wrong, (await receipts.head(b))?.digest ?? null))).toBe(true);
+      const collect = async (o: Parameters<typeof receipts.read>[0]) => {
+        const out: string[] = [];
+        for await (const r of receipts.read(o)) out.push(`${r.tenant}:${r.seq}`);
+        return out;
+      };
+      expect(await collect({ chain: a })).toEqual([`${a}:1`, `${a}:2`, `${a}:3`]);
+      expect(await collect({ chain: a, fromSeq: 2, limit: 1 })).toEqual([`${a}:2`]);
+      expect(await collect({ chain: b, limit: 10 })).toEqual([`${b}:1`, `${b}:2`]);
+      expect(await collect({ chain: `nobody-${tag}` })).toEqual([]);
+      for (const r of await collect({})) expect(r.startsWith("undefined:")).toBe(true);
+      if (receipts.chains) expect(await receipts.chains()).toEqual(expect.arrayContaining([a, b]));
     });
 
     it("keeps per-scope history ordered and bounded by retention and count", async () => {

@@ -1,0 +1,13 @@
+{
+  "title": "Concepts",
+  "pages": [
+    "actions-and-policies",
+    "decisions",
+    "approvals",
+    "channels",
+    "receipts",
+    "invariants",
+    "stores",
+    "testing"
+  ]
+}

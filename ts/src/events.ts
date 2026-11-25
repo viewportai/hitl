@@ -5,6 +5,8 @@ import type { Approval, AuthorizationStatus } from "./types.js";
 export interface ApprovalEventInput {
   tool: string;
   callId?: string;
+  /** The action's tenant (FOUNDATIONS 12.2). */
+  tenant?: string;
   status: AuthorizationStatus;
   decision: Decision;
   approval: Approval | null;
@@ -30,6 +32,7 @@ export function emitApproval(e: ApprovalEventInput): void {
   };
   if (e.status !== "pending") event.decided_by = e.approval?.decided_by ?? "policy";
   if (e.callId !== undefined) event.call_id = e.callId;
+  if (e.tenant !== undefined) event.tenant = e.tenant;
   if (e.toolCallId !== undefined) event.tool_call_id = e.toolCallId;
   if (e.approval) event.approval_id = e.approval.id;
   if (e.waitMs !== undefined) event.wait_ms = Math.round(e.waitMs);

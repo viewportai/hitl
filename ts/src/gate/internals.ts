@@ -2,6 +2,7 @@
 
 import type { Clock } from "@viewportai/core";
 import { HitlError } from "../errors.js";
+import type { Policy } from "../policy/policy.js";
 import type { ReceiptLog } from "../receipts/chain.js";
 import type { FakeScope } from "../scope.js";
 import type { HitlStore } from "../store/types.js";
@@ -16,6 +17,10 @@ export interface Env {
   readonly clock: Clock;
   readonly receipts: ReceiptLog | null;
   readonly fake: FakeScope | undefined;
+  /** The policy in force for this call: the gate's, or the one resolved for `tenant`. */
+  readonly policy: Policy;
+  /** The tenant `policy` was resolved for; absent when the gate has one policy for everyone. */
+  readonly tenant?: string | null;
 }
 
 export interface Frozen {
@@ -30,6 +35,16 @@ export interface Frozen {
 export class StoreFailure extends Error {
   constructor(override readonly cause: unknown) {
     super("store unavailable");
+  }
+}
+
+/** The policy resolver failed for a tenant: that tenant's actions are denied (`hitl.policy_unavailable`). */
+export class PolicyUnavailable extends Error {
+  constructor(
+    readonly tenant: string | null,
+    override readonly cause: unknown,
+  ) {
+    super(`The policy for tenant ${tenant === null ? "(none)" : JSON.stringify(tenant)} is unavailable`);
   }
 }
 

@@ -13,6 +13,7 @@ import {
   type IdGenerator,
   isoTimestamp,
   type JsonSchemaObject,
+  jcsDigest,
   parseDuration,
   type StandardJsonSchema,
   systemClock,
@@ -38,6 +39,7 @@ import {
   errorType,
   type Frozen,
   MAX_CAS_RETRIES,
+  PolicyUnavailable,
   ReceiptFailure,
   StoreFailure,
   TIMED_OUT,
@@ -53,6 +55,7 @@ import {
   isPolicyDocument,
   type Logger,
   type PolicyInfo,
+  type PolicyResolver,
   type RespondOptions,
   type Scorer,
   type ToolCallOptions,
@@ -111,6 +114,7 @@ export type {
   IdentityResolver,
   Logger,
   PolicyInfo,
+  PolicyResolver,
   RespondOptions,
   Reviewer,
   Scorer,
@@ -119,8 +123,16 @@ export type {
 export { gatedBy } from "./gate/options.js";
 export type { WebhookOptions } from "./gate/webhooks.js";
 
+/** Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything. */
+const NO_POLICY = Policy.fromObject({ default: "deny" });
+
 export class Gate {
-  private policyValue: Policy;
+  /** The single policy; null when `policyResolver` resolves one per tenant. */
+  private policyValue: Policy | null;
+  /** Resolved policies by content key (Policy digest, document JCS digest, path), never by tenant. */
+  private readonly policyCache = new Map<string, Policy>();
+  /** The last policy resolved per tenant, for the synchronous `request()` only. */
+  private readonly lastResolved = new Map<string | null, Policy>();
   private readonly policyInput: PolicyInput | undefined;
   private readonly options: GateOptions;
   private readonly store: HitlStore;
@@ -169,7 +181,9 @@ export class Gate {
     this.defaultTimeoutMs = parseDuration(options.defaultTimeout ?? DEFAULT_TIMEOUT);
     this.reservationTtlMs = parseDuration(options.reservationTtl ?? DEFAULT_RESERVATION_TTL);
     this.receiptLog = this.makeReceipts(options.receipts);
-    this.policyValue = this.loadPolicy();
+    if (options.policyResolver && options.policy !== undefined)
+      throw new HitlError("hitl.gate_options", "pass policy or policyResolver, not both");
+    this.policyValue = options.policyResolver ? null : this.loadPolicy();
     this.grants = {
       revoke: (id) => this.store.revokeGrant(id, isoTimestamp(this.clock.now())),
       list: (action) =>
@@ -196,16 +210,22 @@ export class Gate {
       store,
       () => this.ids.next("rcp"),
       () => isoTimestamp(this.clock.now()),
+      { sleep: (ms) => sleepOn(this.clock, ms) },
     );
   }
 
   private loadPolicy(): Policy {
+    return this.buildPolicy(this.policyInput);
+  }
+
+  /** Load and validate any policy input with the gate's options (approvers, scorers, reviewer). */
+  private buildPolicy(input: PolicyInput | undefined): Policy {
     const opts = {
       ...(this.options.default !== undefined ? { default: this.options.default } : {}),
       knownApprovers: this.approverMap.keys(),
       ...(this.options.scorers !== undefined ? { knownScorers: this.scorerMap.keys() } : {}),
     };
-    const policy = this.policyInput instanceof Policy ? this.policyInput : Policy.from(this.policyInput, opts);
+    const policy = input instanceof Policy ? input : Policy.from(input, opts);
     if (!this.options.reviewer) {
       const missing = [...policy.approvers.values()].filter((a) => a.permission !== undefined);
       if (missing.length > 0) {
@@ -222,9 +242,86 @@ export class Gate {
     return policy;
   }
 
-  /** The loaded policy. */
+  /** The loaded policy. A gate with `policyResolver` has one per tenant: use `policyFor(tenant)`. */
   get policy(): Policy {
+    if (!this.policyValue)
+      throw new HitlError("hitl.policy_resolver", "This gate resolves a policy per tenant: use gate.policyFor(tenant)");
     return this.policyValue;
+  }
+
+  /** The policy in force for `tenant` (resolved and cached when the gate has a `policyResolver`). */
+  async policyFor(tenant: string | null = null): Promise<Policy> {
+    if (this.policyValue) return this.policyValue;
+    return this.resolvePolicy(tenant, this.env().clock);
+  }
+
+  /** Call the resolver (with a timeout on the clock), then reuse a cached parse by content. Throws PolicyUnavailable. */
+  private async resolvePolicy(tenant: string | null, clock: Clock): Promise<Policy> {
+    const resolver = this.options.policyResolver as PolicyResolver;
+    let input: PolicyInput;
+    const stop = new AbortController();
+    try {
+      const timedOut = sleepOn(clock, this.options.policyResolverTimeoutMs ?? 5000, stop.signal).then(
+        () => TIMED_OUT,
+        () => TIMED_OUT,
+      );
+      const v = await Promise.race([Promise.resolve().then(() => resolver(tenant)), timedOut]);
+      if (v === TIMED_OUT) throw new HitlError("hitl.policy_unavailable", "the policy resolver timed out");
+      input = v as PolicyInput;
+    } catch (e) {
+      throw new PolicyUnavailable(tenant, e);
+    } finally {
+      stop.abort();
+    }
+    let key: string | undefined;
+    try {
+      key =
+        input instanceof Policy
+          ? `policy:${input.digest}`
+          : typeof input === "string" || Array.isArray(input)
+            ? `path:${JSON.stringify(input)}`
+            : isPlainObject(input)
+              ? `doc:${jcsDigest(input)}`
+              : undefined;
+    } catch {
+      key = undefined;
+    }
+    if (key === undefined && !(input instanceof Policy) && !isPlainObject(input))
+      throw new PolicyUnavailable(
+        tenant,
+        new Error("the policy resolver returned neither a Policy, a path nor a document"),
+      );
+    let policy = key !== undefined ? this.policyCache.get(key) : undefined;
+    if (!policy) {
+      try {
+        policy = this.buildPolicy(input);
+      } catch (e) {
+        throw new PolicyUnavailable(tenant, e);
+      }
+      if (key !== undefined) {
+        if (this.policyCache.size >= 256) this.policyCache.delete(this.policyCache.keys().next().value as string);
+        this.policyCache.set(key, policy);
+      }
+    }
+    if (this.lastResolved.size >= 4096) this.lastResolved.delete(this.lastResolved.keys().next().value as string);
+    this.lastResolved.set(tenant, policy);
+    return policy;
+  }
+
+  /** The environment with the policy for `tenant`. Throws PolicyUnavailable when the resolver fails. */
+  private async envFor(tenant: string | null): Promise<Env> {
+    const base = this.env();
+    if (this.policyValue) return base;
+    return { ...base, policy: await this.resolvePolicy(tenant, base.clock), tenant };
+  }
+
+  private policyUnavailable(e: PolicyUnavailable): HitlError {
+    const err = new HitlError("hitl.policy_unavailable", e.message, {
+      cause: e.cause,
+      details: { tenant: e.tenant },
+    });
+    this.reportError(err);
+    return err;
   }
 
   /** Channels by name. */
@@ -246,6 +343,9 @@ export class Gate {
 
   /** Reload policies. A failed reload throws `PolicyError` and keeps the old policy. */
   reload(): PolicyInfo {
+    this.policyCache.clear();
+    this.lastResolved.clear();
+    if (!this.policyValue) return { digest: "", files: [], rules: 0 };
     const next = this.loadPolicy();
     this.policyValue = next;
     return { digest: next.digest, files: next.files, rules: next.rules.length };
@@ -255,8 +355,9 @@ export class Gate {
 
   private env(): Env {
     const fake = (this.options as { [FAKE_SCOPE]?: FakeScope })[FAKE_SCOPE] ?? currentFake();
-    if (fake) return { store: fake.store, clock: fake.clock, receipts: null, fake };
-    return { store: this.store, clock: this.clock, receipts: this.receiptLog, fake: undefined };
+    const policy = this.policyValue ?? NO_POLICY;
+    if (fake) return { store: fake.store, clock: fake.clock, receipts: null, fake, policy };
+    return { store: this.store, clock: this.clock, receipts: this.receiptLog, fake: undefined, policy };
   }
 
   private log(level: keyof Logger, message: string, fields?: Record<string, unknown>): void {
@@ -315,10 +416,11 @@ export class Gate {
     };
   }
 
-  private async score(action: Action, clock: Clock): Promise<number> {
+  private async score(env: Env, action: Action): Promise<number> {
+    const clock = env.clock;
     let total = typeof action.risk === "number" && Number.isFinite(action.risk) ? action.risk : 0;
     const timeoutMs = this.options.scorerTimeoutMs ?? 1000;
-    for (const name of this.policyValue.risk) {
+    for (const name of env.policy.risk) {
       const fn = this.scorerMap.get(name);
       if (!fn) {
         if (!this.warned.has(name)) {
@@ -347,9 +449,9 @@ export class Gate {
     return Math.max(0, Math.min(100, Math.round(total)));
   }
 
-  private freeze(action: Action, discriminator: string | null): Frozen {
+  private freeze(env: Env, action: Action, discriminator: string | null): Frozen {
     const f = freezeArgs(action.args);
-    const boundPaths = this.policyValue.boundPaths;
+    const boundPaths = env.policy.boundPaths;
     const frozenAction = { ...action, args: f.args };
     return {
       action: frozenAction,
@@ -373,7 +475,7 @@ export class Gate {
 
   private async facts(env: Env, action: Action, frozen: Frozen, self?: "approved"): Promise<Facts> {
     const now = env.clock.now();
-    const invariants = this.policyValue.invariants;
+    const invariants = env.policy.invariants;
     const invariantFacts =
       invariants.length === 0
         ? undefined
@@ -383,7 +485,7 @@ export class Gate {
             ...(self ? { self } : {}),
           };
     const usage: Record<string, number> = {};
-    for (const rule of this.policyValue.rules) {
+    for (const rule of env.policy.rules) {
       if (!rule.limit || !ruleScopeMatches(rule, action)) continue;
       const limit = rule.limit;
       usage[rule.id] = await this.io(() => env.store.usage(this.limitKey(rule, action), limit.perMs, now));
@@ -408,26 +510,32 @@ export class Gate {
     };
   }
 
-  private evaluateWith(action: Action, facts: Facts): Decision {
-    return this.policyValue.evaluate(action, facts, { defaultTimeoutMs: this.defaultTimeoutMs });
+  private evaluateWith(env: Env, action: Action, facts: Facts): Decision {
+    return env.policy.evaluate(action, facts, { defaultTimeoutMs: this.defaultTimeoutMs });
   }
 
   /** Policy only: loads facts (limit usage, grants), then runs the pure engine. Store failures deny. */
   async evaluate(input: Action): Promise<Decision> {
-    const env = this.env();
     const action = this.normalizeAction(input);
-    action.risk = await this.score(action, env.clock);
+    let env: Env;
+    try {
+      env = await this.envFor(action.tenant ?? null);
+    } catch (e) {
+      if (!(e instanceof PolicyUnavailable)) throw e;
+      return refusal("", this.policyUnavailable(e).message, 0);
+    }
+    action.risk = await this.score(env, action);
     let frozen: Frozen;
     try {
-      frozen = this.freeze(action, null);
+      frozen = this.freeze(env, action, null);
     } catch (e) {
-      return refusal(this.policyValue.digest, `Invalid args: ${(e as Error).message}`, action.risk);
+      return refusal(env.policy.digest, `Invalid args: ${(e as Error).message}`, action.risk);
     }
     try {
-      return this.evaluateWith(frozen.action, await this.facts(env, frozen.action, frozen));
+      return this.evaluateWith(env, frozen.action, await this.facts(env, frozen.action, frozen));
     } catch (e) {
       if (e instanceof StoreFailure)
-        return refusal(this.policyValue.digest, "The approval store is unavailable", action.risk);
+        return refusal(env.policy.digest, "The approval store is unavailable", action.risk);
       throw e;
     }
   }
@@ -440,8 +548,20 @@ export class Gate {
    * `call_id` or `key`.
    */
   async authorize(input: Action, options: AuthorizeOptions = {}): Promise<Authorization> {
-    const env = this.env();
     const action0 = this.normalizeAction(input);
+    let env: Env;
+    try {
+      env = await this.envFor(action0.tenant ?? null);
+    } catch (e) {
+      if (!(e instanceof PolicyUnavailable)) throw e;
+      const err = this.policyUnavailable(e);
+      const d = refusal("", err.message, 0);
+      const base = this.env();
+      await this.receipt(base, decisionEntry(action0, null, d, "authorize", err.code), false);
+      const auth = this.refuse(action0, d, err.code, err.message);
+      this.observe(base, auth, options, base.clock.now());
+      return auth;
+    }
     const wait = options.wait ?? (this.options.mode ?? "wait") === "wait";
     if (!wait && action0.call_id === undefined && options.key === undefined) {
       throw new HitlError(
@@ -453,7 +573,7 @@ export class Gate {
     const span = startSpan("viewport.hitl.gate", {
       "gen_ai.tool.name": action0.tool,
       ...(action0.call_id !== undefined ? { "gen_ai.tool.call.id": action0.call_id } : {}),
-      "viewport.hitl.policy_digest": this.policyValue.digest,
+      "viewport.hitl.policy_digest": env.policy.digest,
     });
     let auth: Authorization;
     try {
@@ -476,8 +596,8 @@ export class Gate {
     span.end();
     if (auth.status !== "pending") {
       const status = auth.status;
-      await this.remember((opts) =>
-        recordApproval(env.store, this.policyValue.invariants, auth.action, status, env.clock.now(), this.ids, opts),
+      await this.remember(env.policy.invariants.length > 0, (opts) =>
+        recordApproval(env.store, env.policy.invariants, auth.action, status, env.clock.now(), this.ids, opts),
       );
     }
     this.observe(env, auth, options, started);
@@ -504,6 +624,7 @@ export class Gate {
       emitApproval({
         tool: auth.action.tool,
         ...(auth.action.call_id !== undefined ? { callId: auth.action.call_id } : {}),
+        ...(auth.action.tenant !== undefined ? { tenant: auth.action.tenant } : {}),
         ...(options.toolCallId !== undefined ? { toolCallId: options.toolCallId } : {}),
         status: auth.status,
         decision: auth.decision,
@@ -585,7 +706,7 @@ export class Gate {
     options: AuthorizeOptions & { wait: boolean },
     started: number,
   ): Promise<Authorization> {
-    const digest0 = this.policyValue.digest;
+    const digest0 = env.policy.digest;
     // 1. Args fail the tool's input schema: deny before any rule runs.
     if (options.inputSchema) {
       const problem = validateArgs(options.inputSchema, action0.args);
@@ -595,7 +716,7 @@ export class Gate {
         return this.refuse(action0, d, "hitl.invalid_args", d.reason);
       }
     }
-    action0.risk = await this.score(action0, env.clock);
+    action0.risk = await this.score(env, action0);
     const discriminator =
       action0.call_id !== undefined
         ? null
@@ -606,7 +727,7 @@ export class Gate {
             : this.ids.next("nonce");
     let frozen: Frozen;
     try {
-      frozen = this.freeze(action0, discriminator);
+      frozen = this.freeze(env, action0, discriminator);
     } catch (e) {
       const d = refusal(digest0, `Invalid args: ${(e as Error).message}`, action0.risk);
       return this.refuse(action0, d, "hitl.invalid_args", d.reason);
@@ -627,7 +748,7 @@ export class Gate {
         if (existing) return await this.reenter(env, existing, action, frozen);
       }
       // 2. Evaluate with fresh facts.
-      const decision = this.evaluateWith(action, await this.facts(env, action, frozen));
+      const decision = this.evaluateWith(env, action, await this.facts(env, action, frozen));
       await this.receipt(env, decisionEntry(action, frozen, decision, "authorize"), true);
       if (decision.effect === "deny")
         return this.refuse(action, decision, undefined, this.refusalMessage(null, decision, "denied"));
@@ -655,6 +776,8 @@ export class Gate {
       let approval = await this.findCurrent(env, key);
       const tp = approval?.trace?.traceparent;
       if (typeof tp === "string") (options as { span?: SpanLike }).span?.link(tp);
+      if (!approval && options.create === false && discriminator?.startsWith("nonce") !== true)
+        approval = await this.findEdited(env, key.slice(0, key.length - frozen.digest.length), action);
       if (!approval && options.create === false) {
         return this.refuse(
           action,
@@ -698,7 +821,7 @@ export class Gate {
   ): Promise<Authorization> {
     const tries = ((options as { _limitTries?: number })._limitTries ?? 0) + 1;
     if (tries > 3) {
-      const d = refusal(this.policyValue.digest, "Limit usage changed while authorizing; try again", action0.risk ?? 0);
+      const d = refusal(env.policy.digest, "Limit usage changed while authorizing; try again", action0.risk ?? 0);
       return this.refuse(action0, d, "hitl.limit_contention", d.reason);
     }
     return this.authorizeInner(
@@ -717,6 +840,28 @@ export class Gate {
       a = await this.io(() => env.store.get(next));
     }
     return a ? this.load(env, a.id) : null;
+  }
+
+  /**
+   * Redeem with an approver's edited args: the approval of the same call (`<key prefix>`) whose `granted_digest` is
+   * the digest of these args. Nothing matching: null (the caller refuses; nothing is created).
+   */
+  private async findEdited(env: Env, prefix: string, action: Action): Promise<Approval | null> {
+    const find = env.store.findByKeyPrefix;
+    if (!find) return null;
+    const candidates = await this.io(() => find.call(env.store, prefix, 16));
+    for (const c of candidates) {
+      const current = await this.findCurrent(env, c.idempotency_key);
+      if (!current?.granted_digest) continue;
+      let presented: string;
+      try {
+        presented = this.digestFor(action, current);
+      } catch {
+        continue;
+      }
+      if (presented === current.granted_digest) return current;
+    }
+    return null;
   }
 
   private newApproval(
@@ -805,7 +950,7 @@ export class Gate {
   // ---------------------------------------------------------------- approvers and delivery
 
   private resolveApprover(env: Env, name: string): { approver: Approver; spec: ApproverSpec | undefined } | null {
-    const spec = this.policyValue.approvers.get(name);
+    const spec = env.policy.approvers.get(name);
     if (env.fake) {
       const fake = env.fake;
       return { approver: { name, kind: "code", review: (req, ctx) => fake.answer(req, ctx) }, spec };
@@ -1118,7 +1263,7 @@ export class Gate {
         env,
         action,
         frozen,
-        this.evaluateWith(action, await this.facts(env, action, frozen)),
+        this.evaluateWith(env, action, await this.facts(env, action, frozen)),
         `${approval.idempotency_key}~${approval.id}`,
         options,
       );
@@ -1157,8 +1302,9 @@ export class Gate {
     const runAction: Action = { ...action, args: runArgs };
     // 2. Re-evaluate the current policy on what will run.
     const fresh = this.evaluateWith(
+      env,
       runAction,
-      await this.facts(env, runAction, this.freeze(runAction, approval.nonce), "approved"),
+      await this.facts(env, runAction, this.freeze(env, runAction, approval.nonce), "approved"),
     );
     await this.receipt(env, { ...decisionEntry(runAction, null, fresh, "consume"), approval_id: approval.id }, true);
     if (fresh.effect === "deny") {
@@ -1272,7 +1418,7 @@ export class Gate {
         ...(fields.action as Execution["action"]),
         ...(fields.tenant !== undefined ? { tenant: fields.tenant } : {}),
       },
-      history: historyFor(this.policyValue.invariants, action),
+      history: historyFor(env.policy.invariants, action),
     };
     try {
       return await env.store.putExecution(execution);
@@ -1367,7 +1513,7 @@ export class Gate {
   ): Promise<string[] | "exceeded"> {
     const ids: string[] = [];
     const now = env.clock.now();
-    for (const rule of this.policyValue.rules) {
+    for (const rule of env.policy.rules) {
       if (!rule.limit || !ruleScopeMatches(rule, action)) continue;
       const amount = limitAmount(rule, action) ?? 0;
       const unchecked = rule.effect === "allow" || decision.limited.includes(rule.id) || approvedLimits.has(rule.id);
@@ -1392,12 +1538,12 @@ export class Gate {
       }
       ids.push(r.id);
     }
-    if (this.policyValue.invariants.length > 0) {
+    if (env.policy.invariants.length > 0) {
       let inv: { ids: string[]; exceeded: boolean };
       try {
         inv = await reserveInvariants(
           env.store,
-          this.policyValue.invariants,
+          env.policy.invariants,
           action,
           now,
           this.reservationTtlMs,
@@ -1417,8 +1563,8 @@ export class Gate {
   }
 
   /** Append invariant history; a failure is reported, never thrown (the outcome already happened). */
-  private async remember(write: (options: HistoryOptions) => Promise<void>): Promise<void> {
-    if (this.policyValue.invariants.length === 0) return;
+  private async remember(enabled: boolean, write: (options: HistoryOptions) => Promise<void>): Promise<void> {
+    if (!enabled) return;
     try {
       await write({
         maxEntries: this.options.invariants?.maxEntries ?? DEFAULT_HISTORY_MAX_ENTRIES,
@@ -1499,7 +1645,9 @@ export class Gate {
     }
     if (exec.history) {
       const h = exec.history;
-      await this.remember((opts) => appendHistoryEvent(env.store, h, outcome.ok, env.clock.now(), this.ids, opts));
+      await this.remember(true, (opts) =>
+        appendHistoryEvent(env.store, h, outcome.ok, env.clock.now(), this.ids, opts),
+      );
     }
     await this.executedReceipt(env, exec, outcome.ok, outcome.errorType);
     return out;
@@ -1523,19 +1671,10 @@ export class Gate {
       ok,
       ...(!ok && errorTypeName !== undefined ? { error_type: errorTypeName } : {}),
     };
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        await env.receipts.append(entry);
-        return;
-      } catch (e) {
-        if (attempt === 3) {
-          this.reportError(
-            new HitlError("hitl.receipt_lost", "The executed receipt could not be written", { cause: e }),
-          );
-          return;
-        }
-        await sleepOn(env.clock, 25 * 4 ** attempt).catch(() => undefined);
-      }
+    try {
+      await env.receipts.append(entry, { attempts: 4, backoffMs: 25 });
+    } catch (e) {
+      this.reportError(new HitlError("hitl.receipt_lost", "The executed receipt could not be written", { cause: e }));
     }
   }
 
@@ -1546,9 +1685,10 @@ export class Gate {
     if (a.status === "approved") await this.rememberGrants(env, a);
     for (const hook of this.decidedHooks) {
       try {
-        await hook(a);
+        await hook(structuredClone(a));
       } catch (e) {
-        this.log("warn", "an on_decided hook threw", { error: errorType(e), approval_id: a.id });
+        this.log("warn", "an on_decided hook threw; retrying", { error: errorType(e), approval_id: a.id });
+        this.track(this.retryHook(env, hook, a, e));
       }
     }
     if (env.fake) return;
@@ -1563,6 +1703,50 @@ export class Gate {
         this.reportError(new HitlError("hitl.channel_failed", `Could not update the ${name} message`, { cause: e }));
       }
     }
+  }
+
+  private readonly background = new Set<Promise<void>>();
+
+  private track(p: Promise<void>): void {
+    this.background.add(p);
+    void p.finally(() => this.background.delete(p));
+  }
+
+  /**
+   * Resolves when background work (hook retries) has finished. Call it before shutting down; with a FakeClock,
+   * advance the clock first, since retries sleep on it.
+   */
+  async idle(): Promise<void> {
+    while (this.background.size > 0) await Promise.allSettled([...this.background]);
+  }
+
+  /** At-least-once `on_decided`: retried with doubling backoff on the clock, then `hitl.hook_failed`. */
+  private async retryHook(
+    env: Env,
+    hook: (approval: Approval) => void | Promise<void>,
+    a: Approval,
+    first: unknown,
+  ): Promise<void> {
+    const attempts = Math.max(1, Math.floor(this.options.hookRetry?.attempts ?? 5));
+    let delay = parseDuration(this.options.hookRetry?.backoff ?? "1s");
+    let last = first;
+    for (let attempt = 2; attempt <= attempts; attempt++) {
+      await sleepOn(env.clock, delay).catch(() => undefined);
+      delay = Math.min(delay * 2, 300_000);
+      try {
+        await hook(structuredClone(a));
+        return;
+      } catch (e) {
+        last = e;
+        this.log("warn", "an on_decided hook threw; retrying", { error: errorType(e), approval_id: a.id, attempt });
+      }
+    }
+    this.reportError(
+      new HitlError("hitl.hook_failed", `An on_decided hook failed ${attempts} times for ${a.id}`, {
+        cause: last,
+        details: { approval_id: a.id, attempts },
+      }),
+    );
   }
 
   private async rememberGrants(env: Env, a: Approval): Promise<void> {
@@ -1592,7 +1776,7 @@ export class Gate {
   }
 
   private async respondIn(
-    env: Env,
+    env0: Env,
     approvalId: string,
     input: ReviewInput,
     options: RespondOptions,
@@ -1607,9 +1791,20 @@ export class Gate {
       );
     }
     const reviewId = input.id ?? this.ids.next("rev");
+    let env = env0;
     for (let i = 0; i < MAX_CAS_RETRIES; i++) {
       const a = await this.load(env, approvalId);
       if (!a) return { status: "not_found" };
+      // Membership, edits and re-evaluation use the policy of the approval's own tenant.
+      if (!this.policyValue && env.tenant !== a.tenant) {
+        try {
+          env = await this.envFor(a.tenant);
+        } catch (e) {
+          if (!(e instanceof PolicyUnavailable)) throw e;
+          const err = this.policyUnavailable(e);
+          return { status: "rejected", approval: a, code: err.code, message: err.message };
+        }
+      }
       const review: Review = {
         ...input,
         id: reviewId,
@@ -1628,6 +1823,7 @@ export class Gate {
           const edited: Action = { ...a.action, args: f.args };
           const digest = actionDigest(edited, f.digest, a.bound_paths, a.nonce ?? undefined);
           const d = this.evaluateWith(
+            env,
             edited,
             await this.facts(env, edited, {
               action: edited,
@@ -1654,14 +1850,14 @@ export class Gate {
       const actorIdentity = actorId !== undefined ? await this.identity(actorId) : null;
       const ctx = {
         now: env.clock.now(),
-        approvers: this.policyValue.approvers,
+        approvers: env.policy.approvers,
         defaultChannel: this.defaultChannelName(),
         codeApprovers: new Set(this.approverMap.keys()),
         reviewerIdentity,
         actorIdentity,
         trusted: options.trusted === true,
         useByMs: this.useByMs(a),
-        hostReviewed: this.hostReviewed(),
+        hostReviewed: this.hostReviewed(env),
         ...(edit ? { edit } : {}),
       };
       let outcome = applyReview(a, review, ctx);
@@ -1699,10 +1895,10 @@ export class Gate {
     };
   }
 
-  private hostReviewed(): Set<string> {
+  private hostReviewed(env: Env): Set<string> {
     const out = new Set<string>();
     if (!this.options.reviewer) return out;
-    for (const a of this.policyValue.approvers.values())
+    for (const a of env.policy.approvers.values())
       if (a.permission !== undefined || (a.members?.length ?? 0) > 0) out.add(a.name);
     return out;
   }
@@ -1711,7 +1907,7 @@ export class Gate {
   private async askReviewer(env: Env, name: string, identity: string, approval: Approval): Promise<boolean> {
     const reviewer = this.options.reviewer;
     if (!reviewer) return false;
-    const spec = this.policyValue.approvers.get(name);
+    const spec = env.policy.approvers.get(name);
     const ref: ApproverRef = {
       name,
       ...(spec?.permission !== undefined ? { permission: spec.permission } : {}),
@@ -1825,7 +2021,8 @@ export class Gate {
 
   /** The request a channel renders for one approver of an approval (for custom channels and re-delivery). */
   request(approval: Approval, approver: string): ReturnType<typeof approvalRequest> {
-    return approvalRequest(approval, approver, this.policyValue.approvers.get(approver));
+    const policy = this.policyValue ?? this.lastResolved.get(approval.tenant);
+    return approvalRequest(approval, approver, policy?.approvers.get(approver));
   }
 
   // ---------------------------------------------------------------- tools

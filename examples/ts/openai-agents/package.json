@@ -1,0 +1,10 @@
+{
+  "name": "@viewportai/hitl-example-openai-agents",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@openai/agents": "0.22.0",
+    "@viewportai/hitl": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

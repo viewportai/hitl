@@ -18,10 +18,12 @@ import type {
   HistoryEntry,
   HitlStore,
   Page,
+  ReceiptReadOptions,
   ReceiptStore,
   ReserveInput,
   ReserveResult,
 } from "../store/types.js";
+import { receiptRead } from "../store/types.js";
 import type { Approval, Grant } from "../types.js";
 
 /** The statement surface shared by `node:sqlite` and `better-sqlite3`. */
@@ -43,6 +45,11 @@ export interface SqliteOptions {
   driver?: "node:sqlite" | "better-sqlite3";
   /** Milliseconds to wait for another process's write lock. Default 5000. */
   busyTimeoutMs?: number;
+  /**
+   * Open read-only (Console H2): the file must exist, no migrations run, and every write raises
+   * `HitlError("hitl.read_only")`. For dashboards and auditors that must never change the store.
+   */
+  readonly?: boolean;
 }
 
 const SCHEMA = `
@@ -98,25 +105,36 @@ CREATE TABLE IF NOT EXISTS hitl_receipts (
   entry_digest TEXT NOT NULL,
   doc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hitl_tenant_receipts (
+  tenant TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  entry_digest TEXT NOT NULL,
+  doc TEXT NOT NULL,
+  PRIMARY KEY (tenant, seq)
+);
 `;
 
 type Listener = (a: Approval) => void;
 /** In-process wake-ups for stores sharing one file; other processes are seen by polling. */
 const listeners = new Map<string, Map<string, Set<Listener>>>();
 
-async function openDatabase(path: string, driver: SqliteOptions["driver"]): Promise<SqliteDatabase> {
+async function openDatabase(path: string, driver: SqliteOptions["driver"], readonly: boolean): Promise<SqliteDatabase> {
   if (driver !== "better-sqlite3") {
     try {
-      const mod = (await import("node:sqlite")) as unknown as { DatabaseSync: new (p: string) => SqliteDatabase };
-      return new mod.DatabaseSync(path);
+      const mod = (await import("node:sqlite")) as unknown as {
+        DatabaseSync: new (p: string, o?: Record<string, unknown>) => SqliteDatabase;
+      };
+      return readonly ? new mod.DatabaseSync(path, { readOnly: true }) : new mod.DatabaseSync(path);
     } catch (e) {
       if (driver === "node:sqlite")
         throw new HitlError("hitl.store_unavailable", "node:sqlite is not available (Node >= 22.13)", { cause: e });
     }
   }
   try {
-    const mod = (await import("better-sqlite3")) as unknown as { default: new (p: string) => SqliteDatabase };
-    return new mod.default(path);
+    const mod = (await import("better-sqlite3")) as unknown as {
+      default: new (p: string, o?: Record<string, unknown>) => SqliteDatabase;
+    };
+    return readonly ? new mod.default(path, { readonly: true, fileMustExist: true }) : new mod.default(path);
   } catch (e) {
     throw new HitlError(
       "hitl.store_unavailable",
@@ -142,8 +160,9 @@ export class SqliteStore implements HitlStore {
   ) {
     this.receipts = {
       append: (r, head) => this.appendReceipt(r, head),
-      head: () => this.receiptHead(),
+      head: (chain) => this.receiptHead(chain),
       read: (from) => this.readReceipts(from),
+      chains: () => this.receiptChains(),
     };
   }
 
@@ -152,10 +171,20 @@ export class SqliteStore implements HitlStore {
     this.opening ??= (async () => {
       let db = this.options.database;
       if (!db) {
-        if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
-        db = await openDatabase(this.path, this.options.driver);
+        if (this.path !== ":memory:" && !this.readOnly) mkdirSync(dirname(this.path), { recursive: true });
+        try {
+          db = await openDatabase(this.path, this.options.driver, this.readOnly);
+        } catch (e) {
+          if (e instanceof HitlError) throw e;
+          throw new HitlError("hitl.store_unavailable", `Could not open ${this.path}`, { cause: e });
+        }
       }
       db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(this.options.busyTimeoutMs ?? 5000))}`);
+      if (this.readOnly) {
+        db.exec("PRAGMA query_only = ON");
+        this.db = db;
+        return db;
+      }
       if (this.path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
       db.exec("PRAGMA synchronous = NORMAL");
       db.exec(SCHEMA);
@@ -174,8 +203,18 @@ export class SqliteStore implements HitlStore {
     return s;
   }
 
+  /** True when opened with `{ readonly: true }`. */
+  get readOnly(): boolean {
+    return this.options.readonly === true;
+  }
+
+  private writable(): void {
+    if (this.readOnly) throw new HitlError("hitl.read_only", `The sqlite store ${this.path} was opened read-only`);
+  }
+
   /** Run `fn` inside `BEGIN IMMEDIATE`: the write lock is taken up front, so read-check-write is atomic. */
   private async tx<T>(fn: (db: SqliteDatabase) => T): Promise<T> {
+    this.writable();
     const db = await this.conn();
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -224,6 +263,17 @@ export class SqliteStore implements HitlStore {
     return row ? parse<Approval>(row) : null;
   }
 
+  async findByKeyPrefix(prefix: string, limit: number): Promise<Approval[]> {
+    // A range over the UNIQUE index (BINARY collation compares UTF-8 bytes), then an exact prefix check.
+    return this.st(
+      await this.conn(),
+      "SELECT doc FROM hitl_approvals WHERE idempotency_key >= ? AND idempotency_key < ? ORDER BY requested_at DESC, id DESC LIMIT ?",
+    )
+      .all(prefix, `${prefix}\u{10FFFF}`, limit)
+      .map((r) => parse<Approval>(r))
+      .filter((a) => a.idempotency_key.startsWith(prefix));
+  }
+
   async update(next: Approval, expectedVersion: number): Promise<Approval | Conflict> {
     const out = await this.tx((db): Approval | Conflict => {
       if (next.version <= expectedVersion) {
@@ -250,8 +300,16 @@ export class SqliteStore implements HitlStore {
       params.push(query.status);
     }
     if (query.tenant !== undefined) {
-      where.push("tenant IS ?");
-      params.push(query.tenant);
+      const list: readonly (string | null)[] = Array.isArray(query.tenant)
+        ? query.tenant
+        : [query.tenant as string | null];
+      const named = list.filter((t): t is string => t !== null);
+      const parts = [
+        ...(named.length > 0 ? [`tenant IN (${named.map(() => "?").join(", ")})`] : []),
+        ...(list.includes(null) ? ["tenant IS NULL"] : []),
+      ];
+      where.push(parts.length > 0 ? `(${parts.join(" OR ")})` : "0");
+      params.push(...named);
     }
     if (query.tool) {
       where.push("tool = ?");
@@ -334,10 +392,12 @@ export class SqliteStore implements HitlStore {
   }
 
   async commit(id: string): Promise<void> {
+    this.writable();
     this.st(await this.conn(), "UPDATE hitl_limits SET state = 'committed' WHERE id = ?").run(id);
   }
 
   async release(id: string): Promise<void> {
+    this.writable();
     this.st(await this.conn(), "DELETE FROM hitl_limits WHERE id = ? AND state = 'reserved'").run(id);
   }
 
@@ -348,6 +408,7 @@ export class SqliteStore implements HitlStore {
   // ---------------------------------------------------------------- grants
 
   async putGrant(grant: Grant): Promise<void> {
+    this.writable();
     this.st(
       await this.conn(),
       "INSERT OR REPLACE INTO hitl_grants (id, tenant, scope_key, tool, expires_at, revoked_at, doc) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -429,6 +490,7 @@ export class SqliteStore implements HitlStore {
   }
 
   async deleteExecution(key: string): Promise<void> {
+    this.writable();
     this.st(await this.conn(), "DELETE FROM hitl_executions WHERE key = ? AND status = 'consumed'").run(key);
   }
 
@@ -468,38 +530,74 @@ export class SqliteStore implements HitlStore {
 
   // ---------------------------------------------------------------- receipts
 
+  /** The default chain lives in `hitl_receipts`; tenant chains in `hitl_tenant_receipts` keyed by (tenant, seq). */
   private async appendReceipt(receipt: Receipt, expectedHead: string | null): Promise<Receipt | Conflict> {
+    const tenant = receipt.tenant ?? null;
     return this.tx((db) => {
-      const head = this.st(db, "SELECT entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1").get() as
-        | { entry_digest: string }
-        | undefined;
+      const head = (
+        tenant === null
+          ? this.st(db, "SELECT entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1").get()
+          : this.st(db, "SELECT entry_digest FROM hitl_tenant_receipts WHERE tenant = ? ORDER BY seq DESC LIMIT 1").get(
+              tenant,
+            )
+      ) as { entry_digest: string } | undefined;
       if ((head?.entry_digest ?? null) !== expectedHead) return { conflict: true as const, current: null };
-      this.st(db, "INSERT INTO hitl_receipts (seq, entry_digest, doc) VALUES (?, ?, ?)").run(
-        receipt.seq,
-        receipt.entry_digest,
-        JSON.stringify(receipt),
-      );
+      if (tenant === null)
+        this.st(db, "INSERT INTO hitl_receipts (seq, entry_digest, doc) VALUES (?, ?, ?)").run(
+          receipt.seq,
+          receipt.entry_digest,
+          JSON.stringify(receipt),
+        );
+      else
+        this.st(db, "INSERT INTO hitl_tenant_receipts (tenant, seq, entry_digest, doc) VALUES (?, ?, ?, ?)").run(
+          tenant,
+          receipt.seq,
+          receipt.entry_digest,
+          JSON.stringify(receipt),
+        );
       return receipt;
     });
   }
 
-  private async receiptHead(): Promise<{ seq: number; digest: string } | null> {
-    const row = this.st(
-      await this.conn(),
-      "SELECT seq, entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1",
-    ).get() as { seq: number; entry_digest: string } | undefined;
+  private async receiptHead(chain: string | null = null): Promise<{ seq: number; digest: string } | null> {
+    const db = await this.conn();
+    const row = (
+      chain === null
+        ? this.st(db, "SELECT seq, entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1").get()
+        : this.st(
+            db,
+            "SELECT seq, entry_digest FROM hitl_tenant_receipts WHERE tenant = ? ORDER BY seq DESC LIMIT 1",
+          ).get(chain)
+    ) as { seq: number; entry_digest: string } | undefined;
     return row ? { seq: Number(row.seq), digest: row.entry_digest } : null;
   }
 
-  private async *readReceipts(fromSeq = 1): AsyncIterable<Receipt> {
+  private async *readReceipts(from?: number | ReceiptReadOptions): AsyncIterable<Receipt> {
+    const o = receiptRead(from);
     const db = await this.conn();
-    let next = fromSeq;
-    for (;;) {
-      const rows = this.st(db, "SELECT doc FROM hitl_receipts WHERE seq >= ? ORDER BY seq LIMIT 500").all(next);
+    let next = o.fromSeq;
+    let left = o.limit;
+    while (left > 0) {
+      const page = Math.min(500, left);
+      const rows =
+        o.chain === null
+          ? this.st(db, "SELECT doc FROM hitl_receipts WHERE seq >= ? ORDER BY seq LIMIT ?").all(next, page)
+          : this.st(db, "SELECT doc FROM hitl_tenant_receipts WHERE tenant = ? AND seq >= ? ORDER BY seq LIMIT ?").all(
+              o.chain,
+              next,
+              page,
+            );
       for (const r of rows) yield parse<Receipt>(r);
-      if (rows.length < 500) return;
+      left -= rows.length;
+      if (rows.length < page) return;
       next = (parse<Receipt>(rows[rows.length - 1]).seq as number) + 1;
     }
+  }
+
+  private async receiptChains(): Promise<string[]> {
+    return this.st(await this.conn(), "SELECT DISTINCT tenant FROM hitl_tenant_receipts ORDER BY tenant")
+      .all()
+      .map((r) => (r as { tenant: string }).tenant);
   }
 
   async close(): Promise<void> {

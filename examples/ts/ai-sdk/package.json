@@ -1,0 +1,10 @@
+{
+  "name": "@viewportai/hitl-example-ai-sdk",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@viewportai/hitl": "workspace:*",
+    "ai": "7.0.182",
+    "zod": "4.6.7"
+  }
+}

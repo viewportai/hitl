@@ -97,9 +97,6 @@ ActionFn: TypeAlias = Callable[[ClaudeToolCall], "ActionFields | None"]
 class _Ticket:
     tool_use_id: str
     session_id: str | None
-    requested: Any
-    """The args the model asked for. The approval is keyed by that action; an approver's edits are what Claude
-    passes to the handler, and redeeming the requested action yields exactly those granted args."""
 
 
 @dataclass(slots=True)
@@ -341,7 +338,7 @@ def hooks(
                 await auth.failed(TypeError("tool input must be an object"))
                 return _deny("Not approved: tool input must be an object")
             if self_consuming:
-                _issue_ticket(state, call.tool_name, args, _Ticket(tuid, call.session_id, call.input))
+                _issue_ticket(state, call.tool_name, args, _Ticket(tuid, call.session_id))
             elif auth.consumed:
                 state.unsettled[tuid] = auth
             return {
@@ -441,7 +438,7 @@ class GatedCanUseTool:
                 await auth.failed(TypeError("tool input must be an object"))
                 return PermissionResultDeny(message="Not approved: tool input must be an object")
             if self_consuming:
-                _issue_ticket(self._state, tool_name, args, _Ticket(tuid, None, input_data))
+                _issue_ticket(self._state, tool_name, args, _Ticket(tuid, None))
             elif auth.consumed:
                 self._state.unsettled[tuid] = auth
             permissions = _session_permissions(tool_name, auth.approval, context.suggestions)
@@ -525,7 +522,7 @@ def _wrap_tool(gate: Gate, state: _State, d: SdkMcpTool[Any], name: str, action:
                 return _error_result("Not approved: the call differs from what was approved")
             call = ClaudeToolCall(
                 tool_name=name,
-                input=ticket.requested if ticket is not None else args,
+                input=args,  # the granted args: an approver's edit redeems by its granted digest
                 tool_use_id=ticket.tool_use_id if ticket is not None else "",
                 session_id=ticket.session_id if ticket is not None else None,
             )

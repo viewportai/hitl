@@ -1,0 +1,37 @@
+---
+title: Vercel AI SDK
+description: Gate AI SDK tools with the call-level toolApproval option; approvals round-trip as tool-approval parts in the message list.
+---
+
+TypeScript only (the AI SDK is a TypeScript library).
+
+```sh
+npm install @viewportai/hitl ai zod     # ai >= 7
+```
+
+Verified against ai 7.0.182. The example uses `MockLanguageModelV4`, so it runs with no key.
+
+## Spread approval() into the call
+
+`approval(gate, tools)` returns `{ tools, toolApproval }`: your tools with an execution-time check wrapped around
+each `execute`, and the call-level `toolApproval` function (tool-level `needsApproval` is deprecated in AI SDK 7).
+Allowed calls run, denied calls return the policy reason to the model as the tool result, and asks end the call with
+a `tool-approval-request` part.
+
+<include lang="ts" meta='title="main.ts"'>../../examples/ts/ai-sdk/main.ts#setup</include>
+
+<include lang="ts" meta='title="main.ts"'>../../examples/ts/ai-sdk/main.ts#first-call</include>
+
+## Continue after a decision
+
+The AI SDK is stateless: the state is the message list. Once the approval is decided through any channel,
+`responses(gate, messages, gated)` appends `tool-approval-response` parts that carry the store's decision, and the
+next call runs the tool, which consumes the approval once.
+
+<include lang="ts" meta='title="main.ts"'>../../examples/ts/ai-sdk/main.ts#next-call</include>
+
+`responses()` answers only requests that have no tool result yet, and strips approval responses a client put in the
+messages: the decision always comes from the store. Approval keys use the `toolCallId`.
+
+Provider-executed tools ignore `toolApproval` in the AI SDK; the adapter warns about them when you call
+`approval()`.

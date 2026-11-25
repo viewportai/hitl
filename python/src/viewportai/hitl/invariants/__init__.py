@@ -1,6 +1,6 @@
 """Runtime invariants (``invariant/v1`` in policies): pure checks plus the store side (history, limit usage)."""
 
-from .._invariants_schema import (
+from ._compiled import (
     APPROVAL_STATUSES,
     INVARIANT_SCOPES,
     CompiledInvariant,
@@ -10,6 +10,8 @@ from .._invariants_schema import (
     InvariantScope,
     LimitSpec,
     SamePair,
+    compile_invariant,
+    compile_selector,
     parse_invariants,
 )
 from ._evaluate import InvariantFacts, InvariantResult, action_event, check_invariants, invariant_amount, resolve_path
@@ -43,6 +45,8 @@ __all__ = [
     "action_event",
     "append_history_event",
     "check_invariants",
+    "compile_invariant",
+    "compile_selector",
     "history_for",
     "invariant_amount",
     "invariant_limit_key",

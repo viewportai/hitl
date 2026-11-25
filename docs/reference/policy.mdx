@@ -1,0 +1,92 @@
+---
+title: Policy schema
+description: Every key of a hitl/policy/v1 document, with types, defaults and what the gate does with it.
+---
+
+The JSON Schema ships in the package (`@viewportai/hitl/schemas/policy/v1.json`) and is published at
+`https://getviewport.com/schemas/hitl/policy/v1.json`. Point your editor at it:
+
+```yaml
+# yaml-language-server: $schema=https://getviewport.com/schemas/hitl/policy/v1.json
+```
+
+## Top level
+
+| Key | Type | Meaning |
+|---|---|---|
+| `version` | `1` | Optional. The schema version |
+| `default` | `allow`, `ask`, `deny` | Effect when no rule matches. Default `deny`. `viewport-hitl check` warns on `allow` |
+| `approvers` | map of name to approver | Named routing for `ask` rules |
+| `risk` | list of scorer names | Scorers registered in code; their scores add up, clamped to 0..100 |
+| `rules` | map of rule id to rule | The rules. Ids are unique and appear in decisions, receipts and events |
+| `invariants` | list of `invariant/v1` | Rules over history ([Invariants](../concepts/invariants)) |
+| `tests` | list of tests | Run by `viewport-hitl test` and the pytest plugin |
+
+Several files (`policies/*.yaml`) merge: rules and approvers are unioned and a duplicate id is a load error; the
+effective `default` is the most restrictive. Files under `policies/tenants/<tenant>/` add rules only for actions with
+that `tenant`, so a tenant can tighten the base policy but never loosen it.
+
+## Rule
+
+| Key | Type | Meaning |
+|---|---|---|
+| `allow` / `ask` / `deny` | tool name, glob or list | Exactly one. The effect and the tools it applies to |
+| `when` | Matcher | Applies only when it matches the action document `{ args, actor, resource, tenant, context, risk }` |
+| `unless` | Matcher | Does not apply when it matches |
+| `limit` | limit | Applies only when this action would go over the limit |
+| `reason` | string | Shown to approvers; returned to the model on refusal |
+| `approver` | name or list | `ask` only. Each name is a requirement that must be met. Default `default` (the terminal, or the only channel) |
+| `quorum` | integer | `ask` only. Approvals needed per requirement |
+| `timeout` | duration | `ask` only. Overrides the approver's |
+| `on_timeout` | `deny`, `allow` | `ask` only. Default `deny`. `allow` is flagged by `check` as fail-open |
+| `edits` | boolean | `ask` only. Approvers may approve edited arguments, which the policy re-evaluates |
+
+A mapping whose values are all bare effects is shorthand: `rules: { "lookup_*": allow, issue_refund: ask }` is one
+rule per entry, with the pattern as its id.
+
+## Approver
+
+| Key | Type | Meaning |
+|---|---|---|
+| `channel` | channel name | Where requests go (`slack`, `webhook`, `cli`, `web`, or your channel's name) |
+| `to` | string or JSONPath | Destination on the channel (`"#finance-approvals"`), or a path into the action (`$.context.account_owner`) |
+| `members` | list | Who may answer, as channel identities (`slack:U01ABC`, `webhook:<channel>:<by>`). Omitted: anyone the channel authenticates |
+| `quorum` | integer | Approvals needed. One deny still ends the approval |
+| `timeout` | duration | How long the request stays open. Default: the gate's `default_timeout` (1h) |
+| `on_timeout` | `deny`, `allow` | Default `deny` |
+| `self_approval` | boolean | Allow the actor to approve their own action. Default `false` |
+| `escalate` | approver name | Reserved: validated, but timed escalation is not in this release |
+
+## Limit
+
+| Key | Type | Meaning |
+|---|---|---|
+| `max` | number | The ceiling |
+| `per` | duration | Sliding window: `30s`, `15m`, `1h`, `24h`, `7d` |
+| `sum` | JSONPath | Sum this field instead of counting (`$.args.amount`). Not a number: indeterminate, so the rule applies |
+| `by` | JSONPath | Partition key (`$.actor.id`). Limits are always partitioned by tenant too |
+| `unit` | `usd`, `count`, `units` | What `sum` measures |
+
+The rule applies when usage plus this action would exceed `max`. Usage is reserved atomically when the action is about
+to run and committed when it succeeds.
+
+## Invariant
+
+| Key | Meaning |
+|---|---|
+| `name` | Required. Decisions name it `invariant:<name>` |
+| `each` | Selector for the actions it governs: `tool`, `args`, `ok`, `approval`, `event`, `where` |
+| `never`, `after`, `not_after` | Selectors over earlier events |
+| `limit` | `{ max, by?, per?, sum? }` over matching events |
+| `same` | Paths that must be equal between the action and the earlier event |
+| `scope` | `thread` (default), `session`, `actor`, `tenant` |
+| `effect` | `deny` (default) or `ask` |
+| `followed_by` | Not enforceable before the fact: a load error here, an assertion in Viewport Evals |
+
+## Test
+
+Each test has an `action`, an `expect` (an effect, or `{ effect, rules?, approvers? }`), an optional `name`, and
+optional `facts`: store state such as limit usage by rule id (`usage: { daily-refund-budget: 450 }`) or grants, so
+tests stay pure. From the quickstart policy:
+
+<include lang="yaml" meta='title="policies/refunds.yaml"'>../../examples/python/refund-threshold/policies/refunds.yaml</include>

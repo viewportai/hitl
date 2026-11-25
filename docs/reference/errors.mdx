@@ -1,0 +1,76 @@
+---
+title: Errors and codes
+description: The four error types, when each is raised, and every hitl.* code you can see on an error, a refusal or a review.
+---
+
+Outcomes are values. `authorize` returns an Authorization for denied, expired and pending actions; `respond` returns
+`conflict` or `rejected` instead of raising. Exceptions are for gated calls that must stop the tool, and for misuse
+or a broken world. Every error has a stable `code` and a `docs_url` / `docsUrl`.
+
+| Error | Code | Raised when |
+|---|---|---|
+| `PolicyError` (a core `SpecError`) | `hitl.policy_invalid` | A policy fails the schema or lint-as-error, with file, line and column. At construction or `reload()` |
+| `ActionDenied` | `hitl.denied` | A gated function, tool or `raise_for_status()` was not granted. `.status` says why (`denied`, `expired`, `cancelled`); `.authorization` carries the decision, message and code |
+| `ApprovalPending` | `hitl.approval_pending` | Suspend mode: the call waits for a person. `.approval` is the pending approval. Adapters turn it into the framework's interrupt |
+| `HitlError` | `hitl.<reason>` | Misuse or a broken world (below) |
+
+## Refusal codes
+
+Set on `Authorization.code` (and on `ActionDenied.authorization`) when an action is refused for a reason other than a
+plain policy or human deny.
+
+| Code | Meaning |
+|---|---|
+| `hitl.no_approver` | An `ask` with no approver or channel that can answer, or a delivery that failed |
+| `hitl.store_unavailable` | The store failed or could not be reached |
+| `hitl.receipt_failed` | A receipt required before execution could not be written |
+| `hitl.invalid_args` | The arguments failed the tool's input schema |
+| `hitl.already_used` | The approval was already consumed |
+| `hitl.not_approved` | `redeem` found no approval for this exact action (for example, arguments changed after approval) |
+| `hitl.policy_changed` | The current policy denies at consume what was approved earlier |
+| `hitl.digest_mismatch` | The arguments about to run are not the ones approved |
+| `hitl.limit_contention` | A limit reservation could not be made under contention |
+| `hitl.approval_stale` | An approved approval was not used before its `use_by`; ask again |
+
+## Review codes
+
+On a `rejected` RespondResult. The channel shows them to the person who answered.
+
+| Code | Meaning |
+|---|---|
+| `hitl.not_a_member` | The reviewer is not in the approver's `members` |
+| `hitl.self_approval` | The reviewer is the actor the agent acts for |
+| `hitl.digest_mismatch` | The review echoed a digest other than the one under review |
+| `hitl.edits_not_allowed` | An edit on a rule without `edits: true` |
+| `hitl.expired` | The approval expired before the answer arrived |
+| `hitl.already_decided` | The approval was already decided |
+
+## Inbound request codes
+
+Returned by `gate.webhooks()` with a 4xx status, before any review is read.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `hitl.signature_missing` | 401 | Signature headers are absent |
+| `hitl.signature_invalid` | 401 | No signature matches the raw body |
+| `hitl.signature_stale` | 401 | The timestamp is outside the 5 minute window |
+| `hitl.link_expired` | 401 | A signed link is past its expiry |
+| `hitl.method_not_allowed` | 405 | Not a POST |
+| `hitl.request_invalid`, `hitl.review_invalid` | 400 | Unreadable body or review |
+
+## HitlError codes
+
+| Code | Raised when |
+|---|---|
+| `hitl.key_required` | Suspend mode with no `call_id` and no `key`: the gate refuses to guess |
+| `hitl.action_invalid` | An action without a tool name |
+| `hitl.policy_input` | Something that is not a policy was passed as one |
+| `hitl.channel_config`, `hitl.channel_failed` | A channel is misconfigured, or Slack or a webhook endpoint failed |
+| `hitl.checkpointer_required` | The LangGraph middleware ran without a checkpointer |
+| `hitl.adapter_options` | Invalid adapter options |
+| `hitl.receipts_unavailable` | `receipts=True` on a store without receipts |
+| `hitl.not_found` | `cancel` of an approval that does not exist |
+| `hitl.contention` | A transition kept losing compare-and-set races |
+| `hitl.too_many_interruptions` | An OpenAI Agents run kept pausing for approvals |
+| `hitl.receipt_lost` | The `executed` receipt could not be written after retries. Reported through `on_error`, never raised |
+| `hitl.hook_failed`, `hitl.history_failed` | An `on_decided` hook or the invariant history failed. Reported through `on_error` |

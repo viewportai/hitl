@@ -220,3 +220,26 @@ describe("channel utilities and config", () => {
     expect(await verifyStandardWebhook("s", new Headers(), "", 0)).toMatchObject({ code: "hitl.signature_missing" });
   });
 });
+
+describe("policy issue hints", () => {
+  it("say did-you-mean exactly once (in the suggestion, not the message)", async () => {
+    const { formatIssue } = await import("@viewportai/core");
+    const { Policy } = await import("../src/policy/policy.js");
+    const issuesOf = (doc: Record<string, unknown>) => {
+      try {
+        Policy.fromObject(doc);
+      } catch (e) {
+        return (e as { issues: Parameters<typeof formatIssue>[0][] }).issues;
+      }
+      return [];
+    };
+    const lines = [
+      ...issuesOf({ rules: { r: { allow: "x" } }, rsk: [] }),
+      ...issuesOf({ rules: { r: { ask: "x", approver: "finanse" } }, approvers: { finance: { channel: "cli" } } }),
+    ].map((i) => formatIssue(i));
+    expect(lines).toHaveLength(2);
+    for (const l of lines) expect(l.match(/Did you mean/g) ?? []).toHaveLength(1);
+    expect(lines.join("\n")).toMatch(/Did you mean "risk"/);
+    expect(lines.join("\n")).toMatch(/Did you mean "finance"/);
+  });
+});

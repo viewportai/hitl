@@ -1,0 +1,58 @@
+---
+title: Viewport HITL
+description: Human approval and policy gates before agent side effects, in Python and TypeScript.
+---
+
+**Status: In development.** Nothing is published yet. The packages below build and pass their tests in the
+repository; install lines work once the first release ships.
+
+Viewport HITL puts a policy and, when needed, a person between an agent and its side effects. You declare in YAML
+what an agent may do alone, what needs a human, and what it may never do. The gate enforces it at the tool
+boundary, asks the right people through the right channel (Slack, a signed webhook, the terminal, your own), keeps
+the request durable while it waits, binds the answer to the exact arguments that were approved, and writes a
+hash-chained receipt for every step.
+
+| | Python | TypeScript |
+|---|---|---|
+| Package | `viewport-hitl` (import `from viewportai import hitl`) | `@viewportai/hitl` |
+| Runtime | Python 3.11+ | Node 22+ |
+| CLI | `viewport-hitl` | `npx @viewportai/hitl` |
+
+## 30 seconds
+
+A policy file. Refunds run on their own; refunds over $50 need a human; anything no rule mentions is denied.
+
+<include lang="yaml" meta='title="policies/refunds.yaml"'>../examples/python/quickstart/policies/refunds.yaml</include>
+
+Gate the function. It keeps its signature.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/quickstart/main.py#quickstart</include>
+<include lang="ts" meta='tab="TypeScript"'>../examples/ts/quickstart/main.ts#quickstart</include>
+
+The $900 refund asks you in the terminal. With no terminal and no channel configured, the ask fails closed: the
+call is denied with `hitl.no_approver`.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/quickstart/main.py#ask</include>
+<include lang="ts" meta='tab="TypeScript"'>../examples/ts/quickstart/main.ts#ask</include>
+
+## Why
+
+- **Policies people can read.** Rules are YAML with `allow`, `ask` and `deny`. The most restrictive matching rule
+  wins, so order never matters and a broad allow can never mask a narrow deny.
+- **Approvals bound to what runs.** An approval covers one exact action (a canonical digest of tool, arguments,
+  actor and the context the policy reads). Different arguments need a new approval. Each approval runs once.
+- **Fails closed.** Errors, timeouts, unknown results, store failures and missing approvers all deny.
+- **Native to each agent framework.** LangGraph interrupts, Claude Agent SDK hooks, OpenAI Agents SDK
+  interruptions and Vercel AI SDK tool approvals, with an execution-time check behind each.
+- **Auditable.** Every decision, request, answer and execution is a hash-chained receipt you can verify offline.
+
+## Where next
+
+- [Quickstart](./quickstart): a refund agent with a human on the support desk, end to end.
+- [Concepts](./concepts/actions-and-policies): actions, policies, approvals, channels, receipts, invariants.
+- [Guides](./guides/langgraph): LangGraph, Claude Agent SDK, OpenAI Agents SDK, Vercel AI SDK, Pydantic AI.
+- [Reference](./reference/policy): the policy schema, the Gate API, errors and the CLI.
+
+Every code sample on these pages is pulled from a runnable example in
+[`examples/`](https://github.com/viewportai/hitl/tree/main/examples). Each runs with no API keys and checks its own
+outcome in CI.

@@ -9,7 +9,7 @@ const HELP = `viewport-hitl <command>
   check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
   explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
   test [paths]                                               run tests: blocks and *.test.yaml
-  receipts verify <file.jsonl|store.sqlite|postgres://...> [--anchor sha256:...]
+  receipts verify <file.jsonl|store.sqlite|postgres://...> [--chain TENANT] [--anchor sha256:...]
   pending --store <path|dsn> [paths]
   approve <approval_id> --store <path|dsn> [--by ID] [--reason TEXT] [paths...]
   deny <approval_id> --store <path|dsn> [--by ID] [--message TEXT] [paths...]
@@ -32,6 +32,7 @@ async function main(argv: string[]): Promise<number> {
       actor: { type: "string" },
       tenant: { type: "string" },
       anchor: { type: "string" },
+      chain: { type: "string" },
       store: { type: "string" },
       by: { type: "string" },
       reason: { type: "string" },
@@ -64,7 +65,10 @@ async function main(argv: string[]): Promise<number> {
       return test(positionals);
     case "receipts":
       if (positionals[0] !== "verify" || !positionals[1]) throw new Error("usage: receipts verify <file|store>");
-      return receiptsVerify(positionals[1], values.anchor ? { anchor: values.anchor } : {});
+      return receiptsVerify(positionals[1], {
+        ...(values.anchor ? { anchor: values.anchor } : {}),
+        ...(values.chain !== undefined ? { chain: values.chain } : {}),
+      });
     case "pending":
       return pending(need(values.store, "--store"), positionals);
     case "approve":

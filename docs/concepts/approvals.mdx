@@ -1,0 +1,95 @@
+---
+title: Approvals
+description: The approval lifecycle, wait and suspend modes, consume, edits, expiry and who may answer.
+---
+
+When the policy says `ask`, the gate creates an **Approval**: a durable record bound to the action digest, with one
+requirement per approver the matched rules named. It delivers the request to each approver's channel and records
+every answer as a **Review**.
+
+## Lifecycle
+
+```text
+                  pending
+     ┌───────────┬───┴──────────┬───────────────┐
+ every approver  any deny      deadline        cancel(reason)
+ approved        (a veto)      passed
+     │           │              │               │
+ approved      denied        expired         cancelled
+     │
+ consume: same digest, current policy, limits, used once
+```
+
+- `pending` is the only open status. Single use is a field (`consumed_at`), not a status.
+- Every transition is a compare-and-set on the record's `version`. Two simultaneous answers cannot both win: the
+  loser gets `conflict` with the current approval.
+- `gate.respond(approval_id, review)` is idempotent by review id (a Slack action id, a webhook id). A repeat returns
+  `duplicate` and never counts twice.
+- One deny ends the approval, whatever the quorum.
+- A review is `rejected` when its author is not a listed member (`hitl.not_a_member`), approves their own action
+  (`hitl.self_approval`, through the `identities` resolver you give the gate), or echoes a digest other than the one
+  under review.
+
+`respond` returns a value, never an exception for these outcomes: `accepted`, `duplicate`, `conflict`, `rejected`
+or `not_found`.
+
+## Wait and suspend
+
+**Wait** (the gate default): the call creates the approval, delivers it and waits for a terminal status. The answer
+can come from the same process or from another one through the shared store. The quickstart's refund waits while
+the support desk answers:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#large</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#large</include>
+
+**Suspend**: `authorize(action, wait=False)` (or `mode="suspend"` on the gate) returns `pending` at once. Your host
+saves its state and stops. After someone answers, the host asks again for the same action and the gate finds the
+same approval by its idempotency key (adapter, scope, call id and action digest), so nothing is delivered twice and
+nothing waits in memory. Suspend mode needs a call id or a caller `key`; without one the gate refuses to guess
+(`hitl.key_required`). Each [framework guide](../guides/langgraph) shows the native version of this.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#suspend</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#suspend</include>
+
+## Consume: the last check
+
+Right before the side effect, the gate **consumes** the approval:
+
+1. The args about to run must digest to the approved action (or to the approver's edit).
+2. The current policy is evaluated again with fresh facts. A deny wins (the policy changed, a limit filled, a grant
+   was revoked); new requirements send the approval back to `pending`.
+3. Limits are reserved.
+4. `consumed_at` is set by compare-and-set. A second consume fails with `hitl.already_used`.
+
+Allowed actions go through steps 1 to 3 as well. In the marketing example the resumed call consumes the approval and
+sends; the example then repeats the same call and the gate refuses it, because the approval was used.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#send</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#send</include>
+
+## Edits
+
+A rule with `edits: true` lets an approver approve different arguments (`edited_args`). The edit is a new action:
+the policy evaluates it, and the tool runs with exactly the edited arguments, never the proposed ones.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit</include>
+
+An edit cannot escape the policy. If the edited arguments hit a `deny` rule, the approval is denied; if they need
+another approver, it stays `pending` until that approver answers.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit-escapes</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit-escapes</include>
+
+## Expiry
+
+Each approval has a deadline: the rule's or approver's `timeout`, else the gate's `default_timeout` (1 hour). Past
+it, the approval is `expired` and `on_timeout` applies (`deny` by default). Expiry is applied lazily whenever the
+approval is read, and `gate.sweep()` expires overdue approvals in bulk. Every timed wait sleeps on the gate's clock,
+so a `FakeClock` moves four hours in a test with no real waiting:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#wait</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#wait</include>
+
+An approved but unused approval also has a `use_by` deadline (the approver's timeout from the decision). Consuming
+after it asks again, with the new approval linked through `superseded_by`.

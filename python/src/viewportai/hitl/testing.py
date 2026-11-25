@@ -382,6 +382,26 @@ async def _creates_idempotently(store: HitlStore, writers: int) -> None:
     assert await store.find_by_key("missing") is None
 
 
+async def _finds_by_key_prefix(store: HitlStore, writers: int) -> None:
+    find = getattr(store, "find_by_key_prefix", None)
+    if find is None:
+        return  # optional: a store without it refuses edited args at redeem
+    base = f"x:s_%:c\u00e9{time.time_ns()}:"
+    mine = [
+        (
+            await store.create_or_get(
+                sample_approval(idempotency_key=f"{base}sha256:{i}", requested_at=f"2026-01-0{i + 1}T00:00:00.000Z")
+            )
+        ).approval
+        for i in range(3)
+    ]
+    await store.create_or_get(sample_approval(idempotency_key=base[:-1] + "0:sha256:other"))
+    await store.create_or_get(sample_approval(idempotency_key=base.replace("_%", "ab") + "sha256:like"))
+    found = cast("list[Approval]", await find(base, 16))
+    assert [a.id for a in found] == [a.id for a in reversed(mine)], "prefix lookup: only this prefix, newest first"
+    assert len(cast("list[Approval]", await find(base, 2))) == 2, "prefix lookup honors the limit"
+
+
 async def _one_create_under_race(store: HitlStore, writers: int) -> None:
     key = f"race:{time.time_ns()}"
     results = await asyncio.gather(*(store.create_or_get(sample_approval(idempotency_key=key)) for _ in range(writers)))
@@ -587,6 +607,7 @@ async def _watch(store: HitlStore, writers: int) -> None:
 _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("creates idempotently by key and reads back unknown fields", _creates_idempotently),
     ("creates exactly one approval under concurrent create_or_get", _one_create_under_race),
+    ("finds one call's approvals by key prefix, newest first, when it supports it", _finds_by_key_prefix),
     ("compare-and-set: stale versions conflict with the current record", _cas),
     ("exactly one of many concurrent writers wins a CAS race", _one_cas_winner),
     ("lists newest first with filters and pages, and finds overdue approvals", _lists_and_expiry),

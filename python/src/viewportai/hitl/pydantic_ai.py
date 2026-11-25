@@ -11,7 +11,8 @@ Pending approvals use Pydantic AI's deferred tools: the gated call raises ``Appr
 ``DeferredToolRequests``. Policy denials are tool failures the model sees (``ToolFailed``), never a human's problem.
 ``DeferredToolResults`` come from the caller, so they are never trusted as decisions: ``results()`` builds them from
 the store, and on resume the toolset redeems the approval right before the function runs (args digest, current
-policy, limits, single use). An approver's edits are applied there, from the store, not from ``override_args``.
+policy, limits, single use). An approver's edits are applied there, from the store: ``override_args`` redeem
+only when they are exactly the approved args or the approver's edit.
 """
 
 from __future__ import annotations

@@ -125,6 +125,14 @@ class MemoryStore:
             raw = self._approvals.get(aid) if aid is not None else None
         return Approval.model_validate_json(raw) if raw is not None else None
 
+    async def find_by_key_prefix(self, prefix: str, limit: int) -> builtins.list[Approval]:
+        """Approvals whose ``idempotency_key`` starts with ``prefix``, newest first, at most ``limit``."""
+        with self._lock:
+            raws = [self._approvals[aid] for key, aid in self._by_key.items() if key.startswith(prefix)]
+        rows = [Approval.model_validate_json(r) for r in raws]
+        rows.sort(key=lambda a: (a.requested_at, a.id), reverse=True)
+        return rows[:limit]
+
     async def update(self, approval: Approval, expected_version: int) -> Approval | Conflict:
         with self._lock:
             raw = self._approvals.get(approval.id)

@@ -1,0 +1,8 @@
+{
+  "name": "@viewportai/hitl-example-quickstart",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@viewportai/hitl": "workspace:*"
+  }
+}

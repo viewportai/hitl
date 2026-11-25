@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // make examples: run every example with no API keys and fail on any non-zero exit.
 //
-// Convention (one directory per example, the directory name is the example's name):
+// Convention (one directory per example, the directory name is the example's name; docs pull `#region` blocks from
+// main.* by reference, see scripts/check-docs.mjs):
 //
 //   examples/ts/<name>/
-//     README.md      what it shows and how to run it
 //     main.ts        the single entry point; erasable TypeScript only (no enums, namespaces or parameter
-//                    properties), relative imports spelled with `.ts`, because it runs under Node type stripping
+//                    properties), relative imports spelled with `.ts`, because it runs under Node type stripping.
+//                    Its header comment says what it shows. Type-checked first with examples/ts/tsconfig.json
 //     package.json   { "name": "@viewportai/hitl-example-<name>", "private": true, "type": "module",
 //                      "dependencies": { "@viewportai/hitl": "workspace:*", ... } } so the package resolves
 //                    through the pnpm workspace (pnpm-workspace.yaml lists examples/ts/*)
@@ -14,11 +15,12 @@
 //     needs:         `make build` first, since @viewportai/hitl resolves to ts/dist
 //
 //   examples/python/<name>/
-//     README.md
-//     main.py        the single entry point; imports only viewport-hitl, its extras and the standard library
+//     main.py        the single entry point; imports only viewport-hitl, its extras and the standard library.
+//                    Linted first with ruff (examples/python/ruff.toml extends the package config)
 //     run as:        uv run --project <repo>/python --all-extras python main.py   (cwd: the example directory)
 //
-// Every example: exits 0 within 120 s, needs no API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY and every *_API_KEY
+// Every example asserts its own outcome and exits non-zero when it does not hold. Every example: exits 0 within
+// 120 s, needs no API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY and every *_API_KEY
 // are removed from its environment), makes no network calls (fakes or recorded fixtures), never reads stdin
 // (stdin is closed), and writes scratch files only under its own `.viewport/` directory (gitignored) or a temp dir.
 //
@@ -37,12 +39,15 @@ const languages = [
     lang: "ts",
     entry: "main.ts",
     extra: ["package.json"],
+    // Strict types for every example (the same compiler and @types the package uses).
+    check: () => ["corepack", ["pnpm", "--dir", join(repoRoot, "ts"), "exec", "tsc", "-p", "../examples/ts"]],
     cmd: () => ["node", ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "main.ts"]],
   },
   {
     lang: "python",
     entry: "main.py",
     extra: [],
+    check: () => ["uv", ["run", "--project", pyProject, "ruff", "check", join(repoRoot, "examples", "python")]],
     cmd: () => ["uv", ["run", "--project", pyProject, "--all-extras", "python", "main.py"]],
   },
 ];
@@ -64,17 +69,29 @@ for (const l of languages) {
     else log(`== ${msg}: skipped locally, fails in CI`);
     continue;
   }
+  if (selected.length > 0) {
+    const [cmd, args] = l.check();
+    const res = await run(cmd, args, { cwd: repoRoot, env: keylessEnv(), timeoutMs: TIMEOUT_MS, capture: true });
+    if (res.code === 0) log(`ok    ${l.lang} examples type/lint check`);
+    else {
+      problems.push(`${l.lang}: examples type/lint check failed`);
+      fail(`FAIL  ${l.lang} examples type/lint check\n  $ ${cmd} ${args.join(" ")}`);
+      fail(`${res.stdout}${res.stderr}`.trimEnd().replace(/^/gm, "  | "));
+    }
+  }
   for (const name of selected) {
     const dir = join(base, name);
     const label = `${l.lang}/${name}`;
-    const missing = ["README.md", l.entry, ...l.extra].filter((f) => !existsSync(join(dir, f)));
+    const missing = [l.entry, ...l.extra].filter((f) => !existsSync(join(dir, f)));
     if (missing.length) {
       problems.push(`${label}: missing ${missing.join(", ")}`);
       continue;
     }
     const [cmd, args] = l.cmd();
     const started = Date.now();
-    const res = await run(cmd, args, { cwd: dir, env: keylessEnv(), timeoutMs: TIMEOUT_MS, capture: true });
+    // PYDANTIC_AI_NO_BANNER: Pydantic AI prints an observability banner on first run.
+    const env = keylessEnv({ PYDANTIC_AI_NO_BANNER: "1" });
+    const res = await run(cmd, args, { cwd: dir, env, timeoutMs: TIMEOUT_MS, capture: true });
     const secs = ((Date.now() - started) / 1000).toFixed(1);
     ran++;
     if (res.code === 0 && !res.timedOut) {

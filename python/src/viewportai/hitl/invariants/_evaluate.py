@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 from viewportai.core import deep_equal, format_number, query_path
 
-from .._invariants_schema import CompiledInvariant, EventDoc, InvariantKind, InvariantScope
+from ._compiled import CompiledInvariant, EventDoc, InvariantKind, InvariantScope
 
 if TYPE_CHECKING:
     from .._types import Action

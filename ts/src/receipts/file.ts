@@ -1,5 +1,5 @@
 import { HitlError } from "../errors.js";
-import type { Conflict, ReceiptStore } from "../store/types.js";
+import { type Conflict, type ReceiptReadOptions, type ReceiptStore, receiptRead } from "../store/types.js";
 import type { Receipt } from "./chain.js";
 
 interface Fs {
@@ -11,6 +11,7 @@ interface Fs {
   unlinkSync(p: string): void;
   mkdirSync(p: string, o: { recursive: boolean }): void;
   statSync(p: string): { size: number; mtimeMs: number };
+  readdirSync(p: string): string[];
   readSync(fd: number, buf: Uint8Array, off: number, len: number, pos: number): number;
 }
 
@@ -28,17 +29,37 @@ function fs(): Fs {
 
 const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
+/** A tenant as a file name: percent-encoded, with `.` encoded too, so no tenant can name `..` or another path. */
+const fileName = (tenant: string): string => `${encodeURIComponent(tenant).replace(/\./g, "%2E")}.jsonl`;
+
 /**
  * Append-only JSONL receipts. Compare-and-set on the head uses an exclusive lock file, so several processes can
- * append to one file safely.
+ * append to one file safely. The default chain is `path`; each tenant's chain is its own file under
+ * `<path without .jsonl>.tenants/`, with its own lock, so tenants never wait on each other.
  */
 export class FileReceipts implements ReceiptStore {
   private readonly lock: string;
-  constructor(readonly path: string) {
+  private readonly tenants = new Map<string, FileReceipts>();
+  private readonly tenantDir: string;
+  constructor(
+    readonly path: string,
+    private readonly single = false,
+  ) {
     this.lock = `${path}.lock`;
+    this.tenantDir = `${path.replace(/\.jsonl?$/, "")}.tenants`;
     const f = fs();
     const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
     if (dir) f.mkdirSync(dir, { recursive: true });
+  }
+
+  private chain(tenant: string | null | undefined): FileReceipts {
+    if (tenant === null || tenant === undefined || this.single) return this;
+    let c = this.tenants.get(tenant);
+    if (!c) {
+      c = new FileReceipts(`${this.tenantDir}/${fileName(tenant)}`, true);
+      this.tenants.set(tenant, c);
+    }
+    return c;
   }
 
   private withLock<T>(fn: () => T): T {
@@ -103,21 +124,40 @@ export class FileReceipts implements ReceiptStore {
   }
 
   async append(receipt: Receipt, expectedHead: string | null): Promise<Receipt | Conflict> {
-    return this.withLock(() => {
-      const head = this.last()?.entry_digest ?? null;
+    const target = this.chain(receipt.tenant);
+    return target.withLock(() => {
+      const head = target.last()?.entry_digest ?? null;
       if (head !== expectedHead) return { conflict: true as const, current: null };
-      fs().appendFileSync(this.path, `${JSON.stringify(receipt)}\n`);
+      fs().appendFileSync(target.path, `${JSON.stringify(receipt)}\n`);
       return receipt;
     });
   }
 
-  async head(): Promise<{ seq: number; digest: string } | null> {
-    const l = this.last();
+  async head(chain: string | null = null): Promise<{ seq: number; digest: string } | null> {
+    const l = this.chain(chain).last();
     return l ? { seq: l.seq, digest: l.entry_digest } : null;
   }
 
-  async *read(fromSeq = 1): AsyncIterable<Receipt> {
-    for (const r of this.all()) if (r.seq >= fromSeq) yield r;
+  async *read(from?: number | ReceiptReadOptions): AsyncIterable<Receipt> {
+    const o = receiptRead(from);
+    let n = 0;
+    for (const r of this.chain(o.chain).all()) {
+      if (n >= o.limit) return;
+      if (r.seq >= o.fromSeq) {
+        n++;
+        yield r;
+      }
+    }
+  }
+
+  async chains(): Promise<string[]> {
+    const f = fs();
+    if (this.single || !f.existsSync(this.tenantDir)) return [];
+    return f
+      .readdirSync(this.tenantDir)
+      .filter((n) => n.endsWith(".jsonl"))
+      .map((n) => decodeURIComponent(n.slice(0, -6)))
+      .sort();
   }
 }
 

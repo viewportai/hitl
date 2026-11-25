@@ -1,0 +1,47 @@
+---
+title: OpenAI Agents SDK
+description: Gate OpenAI Agents SDK function tools; approvals flow through the SDK's interruptions and resume from a saved RunState.
+---
+
+```sh
+pip install "viewport-hitl[openai-agents]"          # openai-agents >= 0.26
+npm install @viewportai/hitl @openai/agents zod     # @openai/agents >= 0.22
+```
+
+Verified against openai-agents 0.26.0 (Python) and @openai/agents 0.22.0 (TypeScript). The example uses a scripted
+`Model`, so it runs with no key.
+
+## Gate the tools
+
+`tools(gate, [...])` takes function tools (or core tools) and sets, per tool, `needs_approval` / `needsApproval`
+while an approval is pending, a tool input guardrail that refuses anything the gate did not grant (policy denials
+never reach a person or the tool), and an execution wrapper that consumes the approval right before the function
+runs.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#agent</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#agent</include>
+
+## Run, suspend, resume
+
+`run(agent, input, gate=...)` runs the agent and settles each interruption from the gate. In wait mode (the default)
+it waits for every decision and returns the final result. With `wait=False` it returns `Suspended` while an approval
+is pending: save `state.to_string()` / `state.toString()` anywhere.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#suspend</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#suspend</include>
+
+`resume(agent, saved, gate=...)` restores the state and decides every pending item again from the gate's store
+before the run continues. The SDK documents the serialized state as unauthenticated, so approvals written into it
+are ignored. Resuming the same saved state twice does not run the tool twice.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#resume</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#resume</include>
+
+## Hosted and local MCP
+
+- Hosted MCP tools (TypeScript): `hostedMcpTool({ requireApproval: "always", onApproval: onApproval(gate) })` waits
+  for the decision and consumes it. Or leave `onApproval` unset and let the calls flow through interruptions like
+  function tools.
+- Approval keys default to the provider's call id. Pass a `scope` function (a conversation or group id per call) to
+  `tools(...)` and `run(...)` to partition them, and an `action` function to set the actor, tenant or context from
+  the run context.

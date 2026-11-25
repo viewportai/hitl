@@ -38,9 +38,21 @@ export type Reviewer = (approver: ApproverRef, identity: string, approval: Appro
 
 export type GateMode = "wait" | "suspend";
 
+/**
+ * Resolves the policy for one tenant (`null`: an action without a tenant). Returns a `Policy`, a path or list of
+ * paths, or an inline document. Parsed policies are cached by content (a `Policy`'s digest, a document's JCS digest,
+ * a path), never by tenant. A resolver that throws, times out or returns something invalid denies that tenant's
+ * actions with `hitl.policy_unavailable`.
+ */
+export type PolicyResolver = (tenant: string | null) => PolicyInput | Promise<PolicyInput>;
+
 export interface GateOptions {
   /** A path, folder, list, inline document, shorthand mapping or `Policy`. Default: `policies/` (Node). */
   policy?: PolicyInput;
+  /** Per-tenant policies (CR-HITL-6). Replaces `policy`: pass one or the other. */
+  policyResolver?: PolicyResolver;
+  /** Per resolver call. Default 5000 ms, on the gate's clock. */
+  policyResolverTimeoutMs?: number;
   /** Overrides the policy files' `default`. */
   default?: Effect;
   /** Approvals, limits and grants. Default: `memory()`. */
@@ -72,7 +84,13 @@ export interface GateOptions {
   redact?: (args: unknown, action: Readonly<Action>) => unknown;
   /** What to tell the model on refusal. */
   denyMessage?: (authorization: Authorization) => string;
+  /**
+   * Runs after every terminal transition, at least once: a hook that throws is retried with backoff on the gate's
+   * clock (`hookRetry`), so hooks must be idempotent (key on `approval.id`). The shipped resumers are.
+   */
   onDecided?: (approval: Approval) => void | Promise<void>;
+  /** Retries for failed `onDecided` hooks. Default `{ attempts: 5, backoff: "1s" }` (doubling, capped at 5m). */
+  hookRetry?: { attempts?: number; backoff?: string };
   /** `hitl.receipt_lost` and other errors that cannot fail the call. */
   onError?: (error: HitlError) => void;
   logger?: Logger;
@@ -181,6 +199,8 @@ export interface ToolCallOptions extends AuthorizeOptions {
 
 const OPTION_KEYS = new Set([
   "policy",
+  "policyResolver",
+  "policyResolverTimeoutMs",
   "store",
   "channels",
   "approvers",
@@ -196,6 +216,7 @@ const OPTION_KEYS = new Set([
   "redact",
   "denyMessage",
   "onDecided",
+  "hookRetry",
   "onError",
   "logger",
   "sink",

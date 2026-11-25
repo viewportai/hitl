@@ -23,7 +23,7 @@ from ._normalize import (
 )
 
 if TYPE_CHECKING:
-    from .._invariants_schema import CompiledInvariant
+    from ..invariants._compiled import CompiledInvariant
 
 PolicyInput: TypeAlias = "str | Path | Sequence[str | Path] | Mapping[str, Any] | Policy"
 """A path, a folder, a list of either, an inline document, shorthand, or a ``Policy``."""

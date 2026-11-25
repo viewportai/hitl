@@ -1,0 +1,20 @@
+# Refunds up to $50 run on their own. Larger ones wait for someone on the support desk.
+approvers:
+  support:
+    channel: support-desk
+    members: ["desk:dana", "desk:omar"]
+    timeout: 4h
+
+rules:
+  refunds: { allow: issue_refund }
+  large-refunds:
+    ask: issue_refund
+    when: { args: { amount: { gt: 50 } } }
+    approver: support
+    reason: Refunds over $50 need a human
+
+tests:
+  - action: { tool: issue_refund, args: { order_id: A-1001, amount: 20 } }
+    expect: allow
+  - action: { tool: issue_refund, args: { order_id: A-1002, amount: 900 } }
+    expect: { effect: ask, rules: [large-refunds] }

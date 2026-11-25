@@ -1,0 +1,16 @@
+# A support agent may look up orders and refund small amounts. Larger refunds go to the support leads in Slack.
+approvers:
+  support-leads:
+    channel: slack
+    to: "#support-approvals"
+    members: ["slack:ULEAD"]
+    timeout: 4h
+
+rules:
+  lookups: { allow: lookup_order }
+  refunds: { allow: issue_refund }
+  large-refunds:
+    ask: issue_refund
+    when: { args: { amount: { gt: 50 } } }
+    approver: support-leads
+    reason: Refunds over $50 need a support lead

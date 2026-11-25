@@ -1,0 +1,84 @@
+---
+title: Channels and webhook security
+description: How approval requests reach people (Slack, signed webhooks, the terminal, your own) and how answers are verified.
+---
+
+A **channel** shows an approval request to people and carries their answer back. Approvers name their channel in
+the policy (`channel: slack`), so the YAML stays readable and secrets stay in code or the environment.
+
+| Channel | Python | TypeScript | Answers arrive |
+|---|---|---|---|
+| Terminal | `hitl.cli()` | `cli()` from `@viewportai/hitl/cli` | In process, when stdin is a terminal |
+| Slack | `hitl.slack(token=, signing_secret=)` | `slack({ token, signingSecret })` from `@viewportai/hitl/slack` | Block Kit buttons, at `gate.webhooks()` |
+| Webhook | `hitl.webhook(url=, secret=)` | `webhook({ url, secret })` from `@viewportai/hitl/webhook` | Signed POSTs, at `gate.webhooks()` |
+| Signed links | `hitl.web(base_url=, secret=)` | `web({ baseUrl, secret })` from `@viewportai/hitl/web` | Single-use approve and deny links, at `gate.webhooks()` |
+| Your own | any object with `name` and `deliver` | any object with `name` and `deliver` | `gate.respond(...)` |
+
+With no channel configured, the gate uses the terminal when stdin is a TTY. With no terminal either, an `ask` is
+denied with `hitl.no_approver`. The signed-links channel signs and verifies the links; the approval page itself
+ships in a later release.
+
+## Slack and a signed webhook
+
+The marketing example sends one approval to two approvers: marketing on a Slack card, and a compliance service
+through a Standard Webhooks signed POST. HTTP is injectable (`fetch` in TypeScript, `transport` in Python), which
+is how the example records what Slack and the compliance service receive without a network.
+
+<include lang="yaml" meta='title="policies/campaigns.yaml"'>../../examples/python/marketing-send/policies/campaigns.yaml</include>
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#gate</include>
+
+`gate.webhooks()` is one inbound handler for every channel: an ASGI app in Python (`app.mount("/hitl", ...)`, or
+`await app.handle(method, path, headers, body)` for any other server) and a Fetch `(Request) => Promise<Response>`
+handler in TypeScript. It routes by the channel name in the path: `/hitl/slack`, `/hitl/compliance`.
+
+The run suspends and both requests go out:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#ask</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#ask</include>
+
+The receiving service verifies every request before trusting it:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#compliance-receives</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#compliance-receives</include>
+
+Marketing presses Approve. The reviewer is `slack:<user id>` from the verified payload, so `members` can list Slack
+users:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#slack-answers</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#slack-answers</include>
+
+A request signed with the wrong secret is rejected with 401 and never reaches the approval:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#forged</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#forged</include>
+
+Compliance answers with a signed reply. The webhook secret authenticates the channel, not a person, so the
+reviewer is recorded as `webhook:<channel name>:<by>` (here `webhook:compliance:bot`) and can never pose as a Slack
+member:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#compliance-answers</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#compliance-answers</include>
+
+## What the gate checks on every inbound request
+
+- The signature over the **raw body**, before anything parses it: Slack's `v0` signature, or Standard Webhooks
+  (`webhook-id`, `webhook-timestamp`, `webhook-signature`), compared in constant time.
+- The timestamp is inside a 5 minute window. Older requests fail with `hitl.signature_stale`.
+- Replays: the review id comes from the request (Slack's action id, the `webhook-id`), so a replay is a `duplicate`
+  and never a second answer.
+- The digest the reviewer echoes must be the digest under review, so an answer cannot be moved to other arguments.
+- Membership, self-approval and expiry, as for any review.
+
+Bodies over 1 MB are refused with 413. Text that came from the model is escaped on Slack cards (no injected links or
+mentions). The channel's own replies are minimal: Slack gets a 200 and, for a refused answer, an ephemeral message.
+
+## Your own channel
+
+A channel is an object with a `name` and, optionally, `deliver(request)` (show it), `update(approval, deliveries)`
+(reflect the outcome), `prompt(request)` (answer in process) and `receiver()` (accept signed callbacks). The
+quickstart's support desk is the smallest useful one:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#desk</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#desk</include>

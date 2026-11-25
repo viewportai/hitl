@@ -252,6 +252,15 @@ class PostgresStore:
         row = await self._one(f"SELECT doc FROM {self.tables['approvals']} WHERE idempotency_key = %s", (key,))
         return Approval.model_validate(_doc(row[0])) if row else None
 
+    async def find_by_key_prefix(self, prefix: str, limit: int) -> builtins.list[Approval]:
+        """Approvals whose ``idempotency_key`` starts with ``prefix``, newest first, at most ``limit``."""
+        rows = await self._all(
+            f"SELECT doc FROM {self.tables['approvals']} WHERE starts_with(idempotency_key, %s) "
+            "ORDER BY requested_at DESC, id DESC LIMIT %s",
+            (prefix, limit),
+        )
+        return [Approval.model_validate(_doc(r[0])) for r in rows]
+
     async def update(self, approval: Approval, expected_version: int) -> Approval | Conflict:
         t = self.tables["approvals"]
         if approval.version > expected_version:

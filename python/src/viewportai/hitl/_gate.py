@@ -170,6 +170,15 @@ class InvariantOptions:
 
 
 @dataclass(frozen=True, slots=True)
+class HookRetry:
+    """Retries for ``on_decided`` hooks that raise: ``attempts`` in all (the first call included), waiting
+    ``backoff`` (a Duration) and doubling, capped at 5m, on the gate's clock. Then ``hitl.hook_failed``."""
+
+    attempts: int = 5
+    backoff: str = "1s"
+
+
+@dataclass(frozen=True, slots=True)
 class PolicyInfo:
     digest: str
     files: tuple[str, ...]
@@ -279,6 +288,7 @@ class Gate:
         redact: Callable[[Any, Action], Any] | None = None,
         deny_message: Callable[[Authorization], str] | None = None,
         on_decided: Callable[[Approval], object] | None = None,
+        hook_retry: HookRetry | None = None,
         on_error: Callable[[HitlError], object] | None = None,
         logger: logging.Logger | None = None,
         sink: SinkLike | None = None,
@@ -321,6 +331,9 @@ class Gate:
         self._invariant_options = invariants or InvariantOptions()
         self._fake = _fake
         self._decided_hooks: list[Callable[[Approval], object]] = [on_decided] if on_decided else []
+        self._hook_retry = hook_retry or HookRetry()
+        parse_duration(self._hook_retry.backoff)  # fail at construction, not at the first retry
+        self._background: set[asyncio.Task[None]] = set()
         self._warned: set[str] = set()
         self._observed: dict[tuple[str, ...], None] = {}
         self._terminal: Channel | bool | None = False
@@ -347,7 +360,12 @@ class Gate:
             store = FileReceipts(r)
         else:
             store = r
-        return ReceiptLog(store, lambda: self._ids.next("rcp"), lambda: iso_timestamp(self._clock.now()))
+        return ReceiptLog(
+            store,
+            lambda: self._ids.next("rcp"),
+            lambda: iso_timestamp(self._clock.now()),
+            sleep=lambda ms: sleep_on(self._clock, ms),
+        )
 
     def _load_policy(self) -> Policy:
         policy = (
@@ -411,8 +429,9 @@ class Gate:
         return register
 
     def on_decided(self, fn: Callable[[Approval], object]) -> Callable[[], None]:
-        """Run ``fn`` (sync or async) after every terminal transition, wherever ``respond`` ran. Returns an
-        unsubscribe function. Hooks never change outcomes."""
+        """Run ``fn`` (sync or async) after every terminal transition, wherever ``respond`` ran, at least once: a
+        hook that raises is retried in the background with backoff on the gate's clock (``hook_retry``), so hooks
+        must be idempotent (key on ``approval.id``). Returns an unsubscribe function. Hooks never change outcomes."""
         self._decided_hooks.append(fn)
         return lambda: self._decided_hooks.remove(fn) if fn in self._decided_hooks else None
 
@@ -838,6 +857,8 @@ class Gate:
             )
             key = f"{base_key}:{frozen.digest}"
             approval = await self._find_current(env, key)
+            if approval is None and not opts.create and not (discriminator or "").startswith("nonce"):
+                approval = await self._find_edited(env, f"{base_key}:", action)
             if approval is None and not opts.create:
                 return self._refuse(
                     action,
@@ -870,6 +891,26 @@ class Gate:
             d = refusal(self._policy.digest, "Limit usage changed while authorizing; try again", a0.risk or 0)
             return self._refuse(a0, d, "hitl.limit_contention", d.reason)
         return await self._authorize(env, a0, opts)
+
+    async def _find_edited(self, env: _Env, prefix: str, action: Action) -> Approval | None:
+        """Redeem with an approver's edited args: the approval of the same call (``prefix``) whose
+        ``granted_digest`` is the digest of these args. Nothing matching: None (the caller refuses; nothing is created).
+        """
+        find = getattr(env.store, "find_by_key_prefix", None)
+        if find is None:
+            return None  # a store without prefix lookup refuses edited args at redeem (fail closed)
+        candidates = cast("list[Approval]", await self._io(find(prefix, 16)))
+        for c in candidates:
+            current = await self._find_current(env, c.idempotency_key)
+            if current is None or not current.granted_digest:
+                continue
+            try:
+                presented = self._digest_for(action, current)
+            except ViewportError:
+                continue
+            if presented == current.granted_digest:
+                return current
+        return None
 
     async def _find_current(self, env: _Env, key: str) -> Approval | None:
         """Follow ``superseded_by`` from the approval stored under ``key``."""
@@ -1108,6 +1149,10 @@ class Gate:
         with span("viewport.hitl.approval.wait", {"viewport.hitl.approval_id": approval_id}):
             try:
                 while True:
+                    # Subscribe before reading: a decision landing between the read and the wait still wakes us.
+                    if watcher is not None and pending_next is None:
+                        pending_next = asyncio.ensure_future(anext(watcher))
+                        await asyncio.sleep(0)  # let the watcher register its listener
                     a = await self._load(env, approval_id)
                     if a is None:
                         raise _StoreFailure(HitlError("hitl.not_found", f"approval {approval_id} disappeared"))
@@ -1115,8 +1160,6 @@ class Gate:
                         return a
                     until_expiry = parse_iso(a.expires_at) - env.clock.now()
                     ms = max(1.0, min(delay, until_expiry + 1 if until_expiry > 0 else 1))
-                    if watcher is not None and pending_next is None:
-                        pending_next = asyncio.ensure_future(anext(watcher))
                     waits: set[asyncio.Future[Any]] = {asyncio.ensure_future(sleep_on(env.clock, ms))}
                     if pending_next is not None:
                         waits.add(pending_next)
@@ -1543,17 +1586,12 @@ class Gate:
         entry["ok"] = ok
         if not ok and error_type is not None:
             entry["error_type"] = error_type
-        for attempt in range(4):
-            try:
-                await env.receipts.append(entry)
-                return
-            except Exception as e:
-                if attempt == 3:
-                    err = HitlError("hitl.receipt_lost", "The executed receipt could not be written")
-                    err.__cause__ = e
-                    self._report(err)
-                    return
-                await sleep_on(env.clock, 25 * 4**attempt)
+        try:
+            await env.receipts.append(entry, attempts=4, backoff_ms=25)
+        except Exception as e:
+            err = HitlError("hitl.receipt_lost", "The executed receipt could not be written")
+            err.__cause__ = e
+            self._report(err)
 
     # ---------------------------------------------------------------- receipts
 
@@ -1629,8 +1667,9 @@ class Gate:
         for hook in list(self._decided_hooks):
             try:
                 await _maybe(hook(a))
-            except Exception:
-                self._logger.warning("an on_decided hook raised (approval %s)", a.id, exc_info=True)
+            except Exception as e:
+                self._logger.warning("an on_decided hook raised; retrying (approval %s)", a.id, exc_info=True)
+                self._track(self._retry_hook(env, hook, a, e))
         if env.fake is not None:
             return
         by_channel: dict[str, list[Delivery]] = {}
@@ -1646,6 +1685,43 @@ class Gate:
                 err = HitlError("hitl.channel_failed", f"Could not update the {name} message")
                 err.__cause__ = e
                 self._report(err)
+
+    def _track(self, coro: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.ensure_future(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def idle(self) -> None:
+        """Return when background work (``on_decided`` retries) has finished. Await it before shutting down; with
+        a FakeClock, advance the clock first, since retries sleep on it. ``gate.sync`` forms do this for you."""
+        loop = asyncio.get_running_loop()
+        while mine := [t for t in self._background if t.get_loop() is loop]:
+            await asyncio.gather(*mine, return_exceptions=True)
+
+    async def _retry_hook(self, env: _Env, hook: Callable[[Approval], object], a: Approval, first: Exception) -> None:
+        """At-least-once ``on_decided``: retried with doubling backoff on the clock, then ``hitl.hook_failed``."""
+        attempts = max(1, int(self._hook_retry.attempts))
+        delay = parse_duration(self._hook_retry.backoff)
+        last: Exception = first
+        for attempt in range(2, attempts + 1):
+            with contextlib.suppress(Exception):
+                await sleep_on(env.clock, delay)
+            delay = min(delay * 2, 300_000)
+            try:
+                await _maybe(hook(a))
+                return
+            except Exception as e:
+                last = e
+                self._logger.warning(
+                    "an on_decided hook raised; retrying (approval %s, attempt %d)", a.id, attempt, exc_info=True
+                )
+        err = HitlError(
+            "hitl.hook_failed",
+            f"An on_decided hook failed {attempts} times for {a.id}",
+            details={"approval_id": a.id, "attempts": attempts},
+        )
+        err.__cause__ = last
+        self._report(err)
 
     async def _remember_grants(self, env: _Env, a: Approval) -> None:
         for r in a.reviews:
@@ -2121,7 +2197,7 @@ class GatedFunction(_GatedBase[P, R]):
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         call = cast("Callable[..., Coroutine[Any, Any, R]]", self.tool)
-        return run_sync(call(*args, **kwargs))
+        return _drained(self._gate, call(*args, **kwargs))
 
 
 class AsyncGatedFunction(_GatedBase[P, R]):
@@ -2145,17 +2221,93 @@ class _Decorator:
 # ---------------------------------------------------------------- sync forms
 
 
-class SyncGate:
-    """Blocking forms of the gate's IO methods, for sync code (Flask handlers, scripts)."""
+def _drained(gate: Gate, coro: Coroutine[Any, Any, R]) -> R:
+    """Run ``coro`` and then the hook retries it started, on the same loop, so none is cut off when it closes."""
+
+    async def run() -> R:
+        try:
+            return await coro
+        finally:
+            await gate.idle()
+
+    return run_sync(run())
+
+
+class SyncGrants:
+    """Blocking forms of ``gate.grants``."""
 
     def __init__(self, gate: Gate) -> None:
         self._gate = gate
+
+    def revoke(self, grant_id: str) -> bool:
+        return run_sync(self._gate.grants.revoke(grant_id))
+
+    def list(self, action: Action | Mapping[str, Any]) -> builtins.list[Grant]:
+        return run_sync(self._gate.grants.list(action))
+
+
+class SyncGate:
+    """Blocking forms of every async gate operation, for sync code (Flask handlers, scripts, workers). Forms that can
+    decide an approval also finish any ``on_decided`` retries they started before returning (at-least-once).
+
+    A sync host that executes durably passes ``execution_key`` (or ``adapter`` plus a ``call_id``) to ``redeem``
+    or ``authorize``, executes, then settles from any process sharing the store::
+
+        auth = gate.sync.redeem(action, adapter="worker", scope=job_id)
+        if auth.granted:
+            run(auth.args)
+            gate.sync.settle(auth.execution_key, ok=True)  # or gate.sync.succeeded(auth) in this process
+    """
+
+    def __init__(self, gate: Gate) -> None:
+        self._gate = gate
+        self.grants = SyncGrants(gate)
+        """``gate.sync.grants.revoke(grant_id)`` and ``gate.sync.grants.list(action)``."""
 
     def evaluate(self, action: Action | Mapping[str, Any]) -> Decision:
         return run_sync(self._gate.evaluate(action))
 
     def authorize(self, action: Action | Mapping[str, Any], **options: Any) -> Authorization:  # noqa: ANN401
-        return run_sync(self._gate.authorize(action, **options))
+        """``gate.authorize`` with the same keyword options."""
+        return _drained(self._gate, self._gate.authorize(action, **options))
+
+    def redeem(
+        self,
+        action: Action | Mapping[str, Any],
+        *,
+        key: str | None = None,
+        adapter: str | None = None,
+        scope: str | None = None,
+        input_schema: Mapping[str, Any] | None = None,
+        sink: SinkLike | None = None,
+        tool_call_id: str | None = None,
+        execution_key: str | None = None,
+    ) -> Authorization:
+        """``gate.redeem``: consume the existing approval for this action (or its approved edit); never creates."""
+        return run_sync(
+            self._gate.redeem(
+                action,
+                key=key,
+                adapter=adapter,
+                scope=scope,
+                input_schema=input_schema,
+                sink=sink,
+                tool_call_id=tool_call_id,
+                execution_key=execution_key,
+            )
+        )
+
+    def settle(self, execution_key: str, *, ok: bool, error_type: str | None = None) -> ExecutionSettled:
+        """``gate.settle``: settle an execution by key from any process sharing the store (D1). Idempotent."""
+        return run_sync(self._gate.settle(execution_key, ok=ok, error_type=error_type))
+
+    def succeeded(self, authorization: Authorization) -> None:
+        """``await authorization.succeeded()`` for sync code: commit reservations, write the ``executed`` receipt."""
+        run_sync(authorization.succeeded())
+
+    def failed(self, authorization: Authorization, error: BaseException | None = None) -> None:
+        """``await authorization.failed(error)`` for sync code: release reservations, record the error type."""
+        run_sync(authorization.failed(error))
 
     def respond(
         self,
@@ -2165,24 +2317,30 @@ class SyncGate:
         trusted: bool = False,
         via: DecidedVia | None = None,
     ) -> RespondResult:
-        return run_sync(self._gate.respond(approval_id, review, trusted=trusted, via=via))
+        return _drained(self._gate, self._gate.respond(approval_id, review, trusted=trusted, via=via))
 
     def cancel(self, approval_id: str, reason: str, *, by: str = "system") -> Approval:
-        return run_sync(self._gate.cancel(approval_id, reason, by=by))
+        return _drained(self._gate, self._gate.cancel(approval_id, reason, by=by))
 
     def get(self, approval_id: str) -> Approval | None:
         return run_sync(self._gate.get(approval_id))
 
     def pending(
-        self, *, tenant: str | TenantFilter | None = ANY_TENANT, tool: str | None = None
+        self, *, tenant: str | TenantFilter | None = ANY_TENANT, tool: str | None = None, limit: int = 50
     ) -> builtins.list[Approval]:
+        """Every pending approval, newest first (``limit`` is the page size)."""
+
         async def collect() -> builtins.list[Approval]:
-            return [a async for a in self._gate.pending(tenant=tenant, tool=tool)]
+            return [a async for a in self._gate.pending(tenant=tenant, tool=tool, limit=limit)]
 
         return run_sync(collect())
 
     def sweep(self, limit: int = 500) -> int:
-        return run_sync(self._gate.sweep(limit))
+        return _drained(self._gate, self._gate.sweep(limit))
+
+    def idle(self) -> None:
+        """``gate.idle``. Sync forms already finish the hook retries they start before returning."""
+        run_sync(self._gate.idle())
 
 
 __all__ = [
@@ -2192,11 +2350,13 @@ __all__ = [
     "GateMode",
     "GatedFunction",
     "Grants",
+    "HookRetry",
     "IdentityResolver",
     "InvariantOptions",
     "PolicyInfo",
     "Reviewer",
     "Scorer",
     "SyncGate",
+    "SyncGrants",
     "gated_by",
 ]

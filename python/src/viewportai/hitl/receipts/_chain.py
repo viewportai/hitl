@@ -3,11 +3,13 @@ keys). Raw args never appear: ``args_digest`` binds them. Pinned by ``spec/confo
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping
+import asyncio
+import time
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
-from viewportai.core import ViewportError, canonical_digest
+from viewportai.core import ViewportError, canonical_digest, iso_timestamp, new_id
 
 from .._conflict import Conflict
 from .._errors import HitlError
@@ -48,18 +50,82 @@ def seal(entry: Mapping[str, Any], prev: ChainHead | None, receipt_id: str, at: 
     return body
 
 
+async def _real_sleep(ms: float) -> None:
+    await asyncio.sleep(ms / 1000)
+
+
 class ReceiptLog:
-    """Appends to a receipt store, retrying on head conflicts (another writer appended first)."""
+    """Appends to a receipt store: compare-and-set on the chain head, retrying on head conflicts (another writer
+    appended first). One logical append keeps one receipt id across retries, and after a store error the log checks
+    whether that id already landed (a lost acknowledgement) before sealing again, so a retry never duplicates an
+    entry. ``ids`` and ``now`` default to fresh ``rcp_`` ids and the wall clock; ``sleep`` (ms) waits between
+    retries (the gate passes its clock's)."""
 
-    def __init__(self, store: ReceiptStore, ids: Callable[[], str], now: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        store: ReceiptStore,
+        ids: Callable[[], str] | None = None,
+        now: Callable[[], str] | None = None,
+        *,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
         self.store = store
-        self._ids = ids
-        self._now = now
+        self._ids = ids or (lambda: new_id("rcp"))
+        self._now = now or (lambda: iso_timestamp(time.time() * 1000))
+        self._sleep = sleep or _real_sleep
 
-    async def append(self, entry: Mapping[str, Any]) -> Receipt:
+    async def append(self, entry: Mapping[str, Any], *, attempts: int = 1, backoff_ms: float = 25) -> Receipt:
+        """Seal and append ``entry``. ``attempts`` bounds retries when the store raises (head conflicts retry on
+        their own), with ``backoff_ms`` doubling between them."""
+        rid = self._ids()
+        attempts = max(1, int(attempts))
+        delay = backoff_ms
+        tried: list[int] = []
+        attempt = 1
+        while True:
+            try:
+                landed = await self._landed(rid, tried)
+                if landed is not None:
+                    return landed
+                return await self._append_once(entry, rid, tried)
+            except Exception as e:
+                if isinstance(e, HitlError) and e.code == "hitl.receipt_contention":
+                    raise
+                # The write may have landed with its acknowledgement lost: that is a success, not a failure.
+                try:
+                    landed = await self._landed(rid, tried)
+                except Exception:
+                    landed = None
+                if landed is not None:
+                    return landed
+                if attempt >= attempts:
+                    raise
+                await self._sleep(delay)
+                delay *= 2
+                attempt += 1
+
+    async def _landed(self, rid: str, tried: Sequence[int]) -> Receipt | None:
+        """The entry with ``rid``, when one of the attempted sequence numbers holds it."""
+        for seq in tried:
+            it = self.store.read(seq)
+            try:
+                async for r in it:
+                    if r.get("seq") == seq and r.get("id") == rid:
+                        return r
+                    break
+            finally:
+                close = getattr(it, "aclose", None)
+                if close is not None:
+                    await close()
+        return None
+
+    async def _append_once(self, entry: Mapping[str, Any], rid: str, tried: list[int]) -> Receipt:
         for _ in range(25):
             head = await self.store.head()
-            receipt = seal(entry, head, self._ids(), self._now())
+            receipt = seal(entry, head, rid, self._now())
+            seq = receipt["seq"]
+            if seq not in tried:
+                tried.append(seq)
             out = await self.store.append(receipt, head.digest if head else None)
             if not isinstance(out, Conflict):
                 return out

@@ -59,6 +59,7 @@ export {
   type IdentityResolver,
   type Logger,
   type PolicyInfo,
+  type PolicyResolver,
   type RespondOptions,
   type Reviewer,
   type Scorer,
@@ -78,12 +79,17 @@ export type { ApproverSpec, LimitSpec, PolicyTest, Rule } from "./policy/normali
 export { Policy, type PolicyInput, type PolicyOptions } from "./policy/policy.js";
 export { type PolicyTestResult, runPolicyTests } from "./policy/tests.js";
 export {
+  type AppendOptions,
   digestReceipt,
+  type OperatorAction,
+  operatorActionEntry,
   type Receipt,
+  type ReceiptAction,
   type ReceiptEntry,
   type ReceiptFields,
   type ReceiptKind,
   ReceiptLog,
+  type ReceiptLogOptions,
   seal,
   type VerifyResult,
   verifyReceipts,
@@ -102,11 +108,12 @@ export type {
   HitlStore,
   LimitStore,
   Page,
+  ReceiptReadOptions,
   ReceiptStore,
   ReserveInput,
   ReserveResult,
 } from "./store/types.js";
-export { isConflict } from "./store/types.js";
+export { isConflict, receiptRead, tenantMatches } from "./store/types.js";
 export type {
   Action,
   Actor,

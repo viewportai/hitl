@@ -727,3 +727,90 @@ async def test_pending_event_at_suspension_links_the_terminal_event() -> None:
         ("approved", a.approval.id, "ask"),
     ]
     assert "decided_by" not in events[0]
+
+
+# ---------------------------------------------------------------- regressions from the adapter builds
+
+
+async def test_a_decision_between_the_wait_read_and_the_subscription_is_not_lost() -> None:
+    import inspect
+
+    class Racy(hitl.MemoryStore):
+        decide: Any = None
+
+        async def get(self, approval_id: str) -> hitl.Approval | None:
+            a = await super().get(approval_id)
+            frames, f = [], inspect.currentframe()
+            while f is not None:
+                frames.append(f.f_code.co_name)
+                f = f.f_back
+            if self.decide is not None and "_wait_for_decision" in frames:
+                decide, self.decide = self.decide, None
+                await decide()  # lands after the read, before the wait
+            return a
+
+    store = Racy()
+    gate, _ = gate_with(REFUNDS, channels=[Inbox()], store=store)
+    pending = await gate.authorize(ACTION, wait=False, consume=False)
+    assert pending.approval is not None
+    approval_id = pending.approval.id
+
+    async def decide() -> None:
+        await gate.respond(approval_id, hitl.approve(by="inbox:dana"))
+
+    store.decide = decide
+    # The fake clock never advances: only the watcher can wake the waiter.
+    r = await asyncio.wait_for(gate.authorize(ACTION), 5)
+    assert r.status == "approved"
+
+
+EDITS_POLICY: dict[str, Any] = {
+    "rules": {"large": {"ask": "issue_refund", "when": {"args": {"amount": {"gt": 10}}}, "edits": True}},
+    "default": "allow",
+}
+
+
+async def test_redeem_with_the_approvers_edited_args_once() -> None:
+    gate, _ = gate_with(EDITS_POLICY, channels=[Inbox()])
+    action = {"tool": "issue_refund", "args": {"amount": 900}, "call_id": "c1"}
+    pending = await gate.authorize(action, wait=False, consume=False, adapter="x", scope="s")
+    assert pending.approval is not None
+    await gate.respond(pending.approval.id, hitl.approve(by="inbox:dana", edited_args={"amount": 40}))
+    edited = {**action, "args": {"amount": 40}}
+    r = await gate.redeem(edited, adapter="x", scope="s")
+    assert r.status == "approved"
+    assert r.args == {"amount": 40}
+    await r.succeeded()
+    again = await gate.redeem(edited, adapter="x", scope="s")
+    assert not again.granted and again.code == "hitl.already_used"
+
+
+async def test_redeem_with_args_matching_neither_is_refused_and_creates_nothing() -> None:
+    inbox = Inbox()
+    gate, _ = gate_with(EDITS_POLICY, channels=[inbox])
+    action = {"tool": "issue_refund", "args": {"amount": 900}, "call_id": "c1"}
+    pending = await gate.authorize(action, wait=False, consume=False, adapter="x", scope="s")
+    assert pending.approval is not None
+    await gate.respond(pending.approval.id, hitl.approve(by="inbox:dana", edited_args={"amount": 40}))
+    r = await gate.redeem({**action, "args": {"amount": 41}}, adapter="x", scope="s")
+    assert r.code == "hitl.not_approved"
+    # Another call's edit never redeems this one.
+    other = await gate.redeem({**action, "call_id": "c2", "args": {"amount": 40}}, adapter="x", scope="s")
+    assert other.code == "hitl.not_approved"
+    assert len((await gate.store.list()).items) == 1
+    assert len(inbox.requests) == 1
+    orig = await gate.redeem(action, adapter="x", scope="s")
+    assert orig.args == {"amount": 40}
+
+
+async def test_redeem_with_edited_args_needs_a_store_with_prefix_lookup() -> None:
+    class Plain(hitl.MemoryStore):
+        find_by_key_prefix = None  # type: ignore[assignment]  # pyright: ignore[reportAssignmentType]
+
+    gate, _ = gate_with(EDITS_POLICY, channels=[Inbox()], store=Plain())
+    action = {"tool": "issue_refund", "args": {"amount": 900}, "call_id": "c1"}
+    pending = await gate.authorize(action, wait=False, consume=False, adapter="x", scope="s")
+    assert pending.approval is not None
+    await gate.respond(pending.approval.id, hitl.approve(by="inbox:dana", edited_args={"amount": 40}))
+    r = await gate.redeem({**action, "args": {"amount": 40}}, adapter="x", scope="s")
+    assert r.code == "hitl.not_approved"

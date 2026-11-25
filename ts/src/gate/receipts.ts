@@ -70,6 +70,7 @@ export function responseEntry(a: Approval, r: Review, code?: string): ReceiptEnt
   return {
     kind: "approval_response",
     approval_id: a.id,
+    ...(a.tenant !== null ? { tenant: a.tenant } : {}),
     review_id: r.id,
     answer: r.answer,
     by: r.by,

@@ -1,0 +1,6 @@
+rules:
+  refunds: { allow: issue_refund }
+  large-refunds:
+    ask: issue_refund
+    when: { args: { amount: { gt: 50 } } }
+    reason: Refunds over $50 need a human

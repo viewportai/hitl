@@ -1,0 +1,60 @@
+---
+title: Claude Agent SDK
+description: Gate Claude Agent SDK tool calls with a PreToolUse hook, and verify your own MCP tools right before they run.
+---
+
+```sh
+pip install "viewport-hitl[claude-agent-sdk]"                  # claude-agent-sdk >= 0.2.189
+npm install @viewportai/hitl @anthropic-ai/claude-agent-sdk     # >= 0.3.300
+```
+
+Verified against claude-agent-sdk 0.2.189 (Python) and @anthropic-ai/claude-agent-sdk 0.3.332 (TypeScript). The
+example calls the hook callbacks and the tool handler exactly as the SDK would, so it needs no model, no key and no
+Claude Code CLI.
+
+## Wire it in
+
+Two pieces:
+
+- `hooks(gate, only=...)` returns `PreToolUse` (plus `PostToolUse` and `PostToolUseFailure`) hooks. PreToolUse is
+  the only layer that sees every tool call, so it is where the gate decides. `only` (a glob or a list) gates just
+  those tools and leaves built-ins such as Read and Bash to Claude's own permissions; without it every tool is gated
+  and the policy must cover the built-ins.
+- `tools(gate, [...], server=...)` wraps your SDK MCP tool handlers, so right before a handler runs, its arguments
+  must be the ones the hook approved, and the approval is consumed once.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/claude-agent-sdk/main.py#options</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/claude-agent-sdk/main.ts#options</include>
+
+Policies name SDK MCP tools as Claude sees them: `mcp__<server>__<tool>`.
+
+## What the hook answers
+
+- **allow**: `permissionDecision: "allow"` with `updatedInput` set to the frozen (or edited) arguments.
+- **deny**: `permissionDecision: "deny"` with the reason, which Claude sees.
+- **ask**: in wait mode (the default) the hook waits for the decision, then answers allow or deny.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/claude-agent-sdk/main.py#hook</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/claude-agent-sdk/main.ts#hook</include>
+
+## The execution-time check
+
+The SDK then calls your MCP handler with `updatedInput`. The wrapper accepts exactly the approved call and refuses
+anything else, so arguments changed between the hook and the handler never run:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/claude-agent-sdk/main.py#handler</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/claude-agent-sdk/main.ts#handler</include>
+
+## Details that matter
+
+- The hooks set `on_failure="block"` / `onFailure: "block"`: by default the SDK lets a tool run when its hook throws.
+  The gate's hook fails closed.
+- The hook timeout defaults to one hour (`timeout=` in seconds). A PreToolUse hook that times out blocks the call.
+- `mode="suspend"` returns `defer`: the run ends with `stop_reason: "tool_deferred"` and `resumer(...)` resumes the
+  session once the approval is decided. Claude honors `defer` only in non-interactive runs with one tool call in the
+  turn; with several calls in flight the hook waits instead, so it never fails open.
+- Built-in tools have no handler to wrap: for them the hook consumes the approval and `PostToolUse` settles limits
+  and the `executed` receipt.
+- `can_use_tool(gate)` / `canUseTool(gate)` is the alternative for apps that use Claude's own permission prompt
+  flow. It waits in process. Calls approved by allow rules or the permission mode never reach it, which is why the
+  hook is the default.

@@ -17,10 +17,12 @@ import type {
   HistoryEntry,
   HitlStore,
   Page,
+  ReceiptReadOptions,
   ReceiptStore,
   ReserveInput,
   ReserveResult,
 } from "../store/types.js";
+import { receiptRead } from "../store/types.js";
 import type { Approval, Grant } from "../types.js";
 
 interface QueryResult {
@@ -45,11 +47,16 @@ export interface PostgresOptions {
   prefix?: string;
   /** Pool size when the store creates the pool. Default 10. */
   max?: number;
+  /**
+   * Open read-only (Console H2): no migrations, every write raises `HitlError("hitl.read_only")`, and a pool the
+   * store creates runs with `default_transaction_read_only`. Pair it with a read-only database role.
+   */
+  readonly?: boolean;
 }
 
 const CHANNEL = "viewport_hitl_approvals";
 
-async function makePool(dsn: string, max: number): Promise<PgPool> {
+async function makePool(dsn: string, max: number, readonly: boolean): Promise<PgPool> {
   try {
     const mod = (await import("pg")) as unknown as {
       default?: { Pool: new (o: unknown) => PgPool };
@@ -57,7 +64,11 @@ async function makePool(dsn: string, max: number): Promise<PgPool> {
     };
     const Pool = mod.default?.Pool ?? mod.Pool;
     if (!Pool) throw new Error("pg.Pool not found");
-    return new Pool({ connectionString: dsn, max });
+    return new Pool({
+      connectionString: dsn,
+      max,
+      ...(readonly ? { options: "-c default_transaction_read_only=on" } : {}),
+    });
   } catch (e) {
     throw new HitlError("hitl.store_unavailable", "The postgres store needs the pg package: npm install pg", {
       cause: e,
@@ -78,6 +89,7 @@ export class PostgresStore implements HitlStore {
     limits: string;
     grants: string;
     receipts: string;
+    tenantReceipts: string;
     history: string;
     executions: string;
   };
@@ -95,22 +107,31 @@ export class PostgresStore implements HitlStore {
       limits: `${prefix}limits`,
       grants: `${prefix}grants`,
       receipts: `${prefix}receipts`,
+      tenantReceipts: `${prefix}tenant_receipts`,
       history: `${prefix}history`,
       executions: `${prefix}executions`,
     };
     this.ownsPool = typeof source === "string";
     this.receipts = {
       append: (r, head) => this.appendReceipt(r, head),
-      head: () => this.receiptHead(),
+      head: (chain) => this.receiptHead(chain),
       read: (from) => this.readReceipts(from),
+      chains: () => this.receiptChains(),
     };
   }
 
   private pool(): Promise<PgPool> {
     if (this.poolValue) return Promise.resolve(this.poolValue);
     this.ready ??= (async () => {
-      const pool = typeof this.source === "string" ? await makePool(this.source, this.options.max ?? 10) : this.source;
-      const { approvals, limits, grants, receipts, history, executions } = this.t;
+      const pool =
+        typeof this.source === "string"
+          ? await makePool(this.source, this.options.max ?? 10, this.readOnly)
+          : this.source;
+      if (this.readOnly) {
+        this.poolValue = pool;
+        return pool;
+      }
+      const { approvals, limits, grants, receipts, tenantReceipts, history, executions } = this.t;
       await this.inTx(pool, async (c) => {
         await c.query("SELECT pg_advisory_xact_lock(hashtext('viewport_hitl_migrate'))");
         await c.query(`
@@ -128,6 +149,8 @@ export class PostgresStore implements HitlStore {
             revoked_at TEXT, doc JSONB NOT NULL);
           CREATE INDEX IF NOT EXISTS ${grants}_lookup ON ${grants} (tool, scope_key);
           CREATE TABLE IF NOT EXISTS ${receipts} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, doc JSONB NOT NULL);
+          CREATE TABLE IF NOT EXISTS ${tenantReceipts} (
+            tenant TEXT NOT NULL, seq BIGINT NOT NULL, entry_digest TEXT NOT NULL, doc JSONB NOT NULL, PRIMARY KEY (tenant, seq));
           CREATE TABLE IF NOT EXISTS ${history} (
             seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, at DOUBLE PRECISION NOT NULL, doc JSONB NOT NULL);
           CREATE INDEX IF NOT EXISTS ${history}_scope ON ${history} (scope, at, seq);
@@ -165,7 +188,17 @@ export class PostgresStore implements HitlStore {
   }
 
   private async tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
+    this.writable();
     return this.inTx(await this.pool(), fn);
+  }
+
+  /** True when opened with `{ readonly: true }`. */
+  get readOnly(): boolean {
+    return this.options.readonly === true;
+  }
+
+  private writable(): void {
+    if (this.readOnly) throw new HitlError("hitl.read_only", "The postgres store was opened read-only");
   }
 
   private async q(sql: string, params: unknown[] = []): Promise<QueryResult> {
@@ -173,6 +206,7 @@ export class PostgresStore implements HitlStore {
   }
 
   async createOrGet(approval: Approval): Promise<{ approval: Approval; created: boolean }> {
+    this.writable();
     const r = await this.q(
       `INSERT INTO ${this.t.approvals} (id, idempotency_key, status, tenant, tool, requested_at, expires_at, version, doc)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (idempotency_key) DO NOTHING RETURNING doc`,
@@ -204,7 +238,16 @@ export class PostgresStore implements HitlStore {
     return r.rows[0] ? doc<Approval>(r.rows[0]) : null;
   }
 
+  async findByKeyPrefix(prefix: string, limit: number): Promise<Approval[]> {
+    const r = await this.q(
+      `SELECT doc FROM ${this.t.approvals} WHERE starts_with(idempotency_key, $1) ORDER BY requested_at DESC, id DESC LIMIT $2`,
+      [prefix, limit],
+    );
+    return r.rows.map((row) => doc<Approval>(row));
+  }
+
   async update(next: Approval, expectedVersion: number): Promise<Approval | Conflict> {
+    this.writable();
     if (next.version > expectedVersion) {
       const r = await this.q(
         `UPDATE ${this.t.approvals} SET status = $3, tenant = $4, expires_at = $5, version = $6, doc = $7 WHERE id = $1 AND version = $2 RETURNING doc`,
@@ -226,7 +269,17 @@ export class PostgresStore implements HitlStore {
       return `$${params.length}`;
     };
     if (query.status) where.push(`status = ${p(query.status)}`);
-    if (query.tenant !== undefined) where.push(`tenant IS NOT DISTINCT FROM ${p(query.tenant)}`);
+    if (query.tenant !== undefined) {
+      const list: readonly (string | null)[] = Array.isArray(query.tenant)
+        ? query.tenant
+        : [query.tenant as string | null];
+      const named = list.filter((t): t is string => t !== null);
+      const parts = [
+        ...(named.length > 0 ? [`tenant = ANY(${p(named)}::text[])`] : []),
+        ...(list.includes(null) ? ["tenant IS NULL"] : []),
+      ];
+      where.push(parts.length > 0 ? `(${parts.join(" OR ")})` : "FALSE");
+    }
     if (query.tool) where.push(`tool = ${p(query.tool)}`);
     if (query.cursor) {
       const [at, id] = decodeCursor(query.cursor);
@@ -315,10 +368,12 @@ export class PostgresStore implements HitlStore {
   }
 
   async commit(id: string): Promise<void> {
+    this.writable();
     await this.q(`UPDATE ${this.t.limits} SET state = 'committed' WHERE id = $1`, [id]);
   }
 
   async release(id: string): Promise<void> {
+    this.writable();
     await this.q(`DELETE FROM ${this.t.limits} WHERE id = $1 AND state = 'reserved'`, [id]);
   }
 
@@ -329,6 +384,7 @@ export class PostgresStore implements HitlStore {
   // ---------------------------------------------------------------- grants
 
   async putGrant(g: Grant): Promise<void> {
+    this.writable();
     await this.q(
       `INSERT INTO ${this.t.grants} (id, tenant, scope_key, tool, expires_at, revoked_at, doc) VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (id) DO UPDATE SET tenant = EXCLUDED.tenant, scope_key = EXCLUDED.scope_key, tool = EXCLUDED.tool,
@@ -348,6 +404,7 @@ export class PostgresStore implements HitlStore {
   }
 
   async revokeGrant(id: string, nowIso: string): Promise<boolean> {
+    this.writable();
     const r = await this.q(
       `UPDATE ${this.t.grants} SET revoked_at = $2, doc = jsonb_set(doc, '{revoked_at}', to_jsonb($2::text)) WHERE id = $1 AND revoked_at IS NULL`,
       [id, nowIso],
@@ -358,6 +415,7 @@ export class PostgresStore implements HitlStore {
   // ---------------------------------------------------------------- executions
 
   async putExecution(e: Execution): Promise<{ execution: Execution; created: boolean }> {
+    this.writable();
     const x = this.t.executions;
     const r = await this.q(
       `INSERT INTO ${x} (key, status, consumed_at, doc) VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO NOTHING RETURNING doc`,
@@ -378,6 +436,7 @@ export class PostgresStore implements HitlStore {
     key: string,
     o: { ok: boolean; error_type?: string; settled_at: string },
   ): Promise<{ execution: Execution; changed: boolean } | null> {
+    this.writable();
     const patch = {
       status: "settled",
       ok: o.ok,
@@ -394,6 +453,7 @@ export class PostgresStore implements HitlStore {
   }
 
   async deleteExecution(key: string): Promise<void> {
+    this.writable();
     await this.q(`DELETE FROM ${this.t.executions} WHERE key = $1 AND status = 'consumed'`, [key]);
   }
 
@@ -433,35 +493,74 @@ export class PostgresStore implements HitlStore {
 
   // ---------------------------------------------------------------- receipts
 
+  /** Default chain: `<prefix>receipts`; tenant chains: `<prefix>tenant_receipts`. One advisory lock per chain. */
   private async appendReceipt(receipt: Receipt, expectedHead: string | null): Promise<Receipt | Conflict> {
+    const tenant = receipt.tenant ?? null;
     return this.tx(async (c) => {
-      await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`viewport_hitl_receipts:${this.t.receipts}`]);
-      const head = await c.query(`SELECT entry_digest FROM ${this.t.receipts} ORDER BY seq DESC LIMIT 1`);
+      await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        `viewport_hitl_receipts:${this.t.receipts}:${tenant === null ? "" : `t:${tenant}`}`,
+      ]);
+      const head =
+        tenant === null
+          ? await c.query(`SELECT entry_digest FROM ${this.t.receipts} ORDER BY seq DESC LIMIT 1`)
+          : await c.query(
+              `SELECT entry_digest FROM ${this.t.tenantReceipts} WHERE tenant = $1 ORDER BY seq DESC LIMIT 1`,
+              [tenant],
+            );
       if (((head.rows[0]?.entry_digest as string | undefined) ?? null) !== expectedHead)
         return { conflict: true as const, current: null };
-      await c.query(`INSERT INTO ${this.t.receipts} (seq, entry_digest, doc) VALUES ($1, $2, $3)`, [
-        receipt.seq,
-        receipt.entry_digest,
-        JSON.stringify(receipt),
-      ]);
+      if (tenant === null)
+        await c.query(`INSERT INTO ${this.t.receipts} (seq, entry_digest, doc) VALUES ($1, $2, $3)`, [
+          receipt.seq,
+          receipt.entry_digest,
+          JSON.stringify(receipt),
+        ]);
+      else
+        await c.query(`INSERT INTO ${this.t.tenantReceipts} (tenant, seq, entry_digest, doc) VALUES ($1, $2, $3, $4)`, [
+          tenant,
+          receipt.seq,
+          receipt.entry_digest,
+          JSON.stringify(receipt),
+        ]);
       return receipt;
     });
   }
 
-  private async receiptHead(): Promise<{ seq: number; digest: string } | null> {
-    const r = await this.q(`SELECT seq, entry_digest FROM ${this.t.receipts} ORDER BY seq DESC LIMIT 1`);
+  private async receiptHead(chain: string | null = null): Promise<{ seq: number; digest: string } | null> {
+    const r =
+      chain === null
+        ? await this.q(`SELECT seq, entry_digest FROM ${this.t.receipts} ORDER BY seq DESC LIMIT 1`)
+        : await this.q(
+            `SELECT seq, entry_digest FROM ${this.t.tenantReceipts} WHERE tenant = $1 ORDER BY seq DESC LIMIT 1`,
+            [chain],
+          );
     const row = r.rows[0];
     return row ? { seq: Number(row.seq), digest: row.entry_digest as string } : null;
   }
 
-  private async *readReceipts(fromSeq = 1): AsyncIterable<Receipt> {
-    let next = fromSeq;
-    for (;;) {
-      const r = await this.q(`SELECT doc FROM ${this.t.receipts} WHERE seq >= $1 ORDER BY seq LIMIT 500`, [next]);
+  private async *readReceipts(from?: number | ReceiptReadOptions): AsyncIterable<Receipt> {
+    const o = receiptRead(from);
+    let next = o.fromSeq;
+    let left = o.limit;
+    while (left > 0) {
+      const page = Math.min(500, left);
+      const r =
+        o.chain === null
+          ? await this.q(`SELECT doc FROM ${this.t.receipts} WHERE seq >= $1 ORDER BY seq LIMIT $2`, [next, page])
+          : await this.q(
+              `SELECT doc FROM ${this.t.tenantReceipts} WHERE tenant = $1 AND seq >= $2 ORDER BY seq LIMIT $3`,
+              [o.chain, next, page],
+            );
       for (const row of r.rows) yield doc<Receipt>(row);
-      if (r.rows.length < 500) return;
+      left -= r.rows.length;
+      if (r.rows.length < page) return;
       next = doc<Receipt>(r.rows[r.rows.length - 1]).seq + 1;
     }
+  }
+
+  private async receiptChains(): Promise<string[]> {
+    const r = await this.q(`SELECT DISTINCT tenant FROM ${this.t.tenantReceipts} ORDER BY tenant`);
+    return r.rows.map((row) => row.tenant as string);
   }
 
   /** Drop this store's tables (tests and teardown). */

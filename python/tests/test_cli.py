@@ -166,3 +166,13 @@ def test_explain_usage(project: Path) -> None:
     assert c.out[0].startswith("ASK by rate")
     assert cli.run(["explain", "--tool", "send", "--usage", "rate"], c.io) == 2
     assert cli.run(["explain", "--tool", "send", "--usage", "rate=x"], c.io) == 2
+    c = Capture()
+    assert cli.run(["explain", "--tool", "send", "--usage", "rte=3"], c.io) == 2
+    assert c.err == ['--usage rte: no limit rule named "rte". Did you mean "rate"?']
+    c = Capture()
+    assert cli.run(["explain", "--tool", "send", "--usage", "r=3"], c.io) == 2, "a rule without a limit is refused"
+    assert c.err == ['--usage r: no limit rule named "r" (limit rules: rate)']
+    (project / "policies" / "refunds.yaml").write_text("rules:\n  r: { allow: send }\n")
+    c = Capture()
+    assert cli.run(["explain", "--tool", "send", "--usage", "rate=1"], c.io) == 2
+    assert c.err == ['--usage rate: no limit rule named "rate" (the policy has no limit rules)']

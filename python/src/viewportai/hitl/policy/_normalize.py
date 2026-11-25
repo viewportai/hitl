@@ -23,7 +23,7 @@ from viewportai.core import (
 )
 
 from .._errors import PolicyError
-from .._invariants_schema import CompiledInvariant, parse_invariants
+from ..invariants._compiled import CompiledInvariant, parse_invariants
 
 if TYPE_CHECKING:
     from .._types import Effect, OnTimeout
@@ -276,7 +276,7 @@ def _check_keys(issues: _Issues, obj: Mapping[str, object], allowed: Sequence[st
     for key in obj:
         if key not in allowed:
             s = suggest(key, allowed)
-            issues.add([*path, key], "unknown_key", f"unknown key{f'. Did you mean {_js(s)}?' if s else ''}", s)
+            issues.add([*path, key], "unknown_key", "unknown key", s)
 
 
 def _is_effect(v: object) -> bool:
@@ -726,12 +726,11 @@ def merge_documents(
         for name in r.approvers:
             if name not in approvers and name not in known:
                 near = suggest(name, [*approvers, *known])
-                hint = f'. Did you mean "{near}"?' if near else ""
                 issues.append(
                     _issue_at(
                         f"rules.{r.id}.approver",
                         "unknown_approver",
-                        f'unknown approver "{name}"{hint}. Define it under approvers: or register it in code',
+                        f'unknown approver "{name}". Define it under approvers: or register it in code',
                         r.source,
                         near,
                     )

@@ -1,0 +1,59 @@
+---
+title: Receipts
+description: A hash-chained, tamper-evident record of every decision, request, answer and execution, and how to verify it.
+---
+
+Turn receipts on with `receipts=` when you build the gate: a JSONL file path, a receipt store, or `true` to use the
+approval store's own receipts table (SQLite and Postgres have one).
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#gate</include>
+
+## What is recorded
+
+One chain per receipt store. Each entry has a `kind`:
+
+| Kind | Written when |
+|---|---|
+| `decision` | An action was evaluated (at authorize, and again at consume with `phase: consume`) |
+| `approval_requested` | An approval was created and delivered |
+| `approval_response` | A review arrived (accepted or not) |
+| `approval_decided` | The approval reached a terminal status |
+| `executed` | The tool ran, with the outcome (ok, or the error type) |
+
+The $20 and $900 refunds of the quickstart produce eight entries: `decision`, `executed` for the small one;
+`decision`, `approval_requested`, `approval_response`, `approval_decided`, then `decision`, `executed` at consume
+for the large one.
+
+Entries carry digests, never raw arguments: the action's `args_digest` and `action_digest`, the policy digest, the
+rules, the effect, the risk, and who decided. Each entry's `entry_digest` is a SHA-256 over its canonical JSON plus
+the previous entry's digest, so changing, removing or reordering any entry breaks every link after it.
+
+## Fail closed, then best effort
+
+An entry written **before** the side effect (a decision, a request) is required by default: if it cannot be
+written, the action is denied with `hitl.receipt_failed` (`receipts_required` / `receiptsRequired` turns this off).
+The `executed` entry comes after a side effect that cannot be undone, so it is retried with backoff on the gate's
+clock and then reported as `hitl.receipt_lost` through `on_error` / `onError`; the tool result is still returned.
+
+## Verify
+
+In code:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#verify</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#verify</include>
+
+From a shell, for a JSONL file, a SQLite store or a Postgres DSN:
+
+```sh
+viewport-hitl receipts verify .viewport/receipts.jsonl
+npx @viewportai/hitl receipts verify .viewport/receipts.jsonl --anchor sha256:9f2c...
+```
+
+Both recompute every digest and check sequence continuity and links. `--anchor` (or `anchor=` in code) also
+requires a digest you pinned earlier to be in the chain, so a rewritten history cannot pass as a fresh one. A
+broken chain exits 1 and names the first bad entry:
+
+```text
+BROKEN at seq 5: entry_digest does not match the entry (tampered or corrupted)
+```

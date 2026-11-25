@@ -1,0 +1,28 @@
+# Internal test sends go out on their own. A send to customers needs marketing (in Slack) and compliance (a
+# webhook to the compliance service). Both must approve.
+approvers:
+  marketing:
+    channel: slack
+    to: "#campaign-approvals"
+    members: ["slack:UMAYA"]
+    timeout: 24h
+  compliance:
+    channel: compliance # the webhook channel named "compliance"
+    members: ["webhook:compliance:bot"] # webhook reviewers are webhook:<channel>:<by>
+    timeout: 24h
+
+rules:
+  test-sends:
+    allow: send_campaign
+    when: { args: { audience: internal } }
+  customer-sends:
+    ask: send_campaign
+    unless: { args: { audience: internal } }
+    approver: [marketing, compliance]
+    reason: Customer sends need marketing and compliance
+
+tests:
+  - action: { tool: send_campaign, args: { campaign: spring-sale, audience: internal } }
+    expect: allow
+  - action: { tool: send_campaign, args: { campaign: spring-sale, audience: all-customers } }
+    expect: { effect: ask, rules: [customer-sends], approvers: [marketing, compliance] }

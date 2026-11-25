@@ -199,7 +199,7 @@ function checkKeys(
   for (const key of Object.keys(obj)) {
     if (!allowed.includes(key)) {
       const s = suggest(key, allowed);
-      issues.add([...path, key], "unknown_key", `unknown key${s ? `. Did you mean "${s}"?` : ""}`, s);
+      issues.add([...path, key], "unknown_key", "unknown key", s);
     }
   }
 }
@@ -665,7 +665,7 @@ export function mergeDocuments(docs: readonly PolicyDocument[], options: MergeOp
         issues.push({
           path: `rules.${r.id}.approver`,
           code: "unknown_approver",
-          message: `unknown approver "${a}"${s ? `. Did you mean "${s}"?` : ""}. Define it under approvers: or register it in code`,
+          message: `unknown approver "${a}". Define it under approvers: or register it in code`,
           ...(s ? { suggestion: s } : {}),
           ...(r.source ?? {}),
         });

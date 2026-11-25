@@ -17,9 +17,9 @@ from ._evaluate import MISSING_PATH, InvariantFacts, action_event, invariant_amo
 if TYPE_CHECKING:
     from viewportai.core import IdGenerator
 
-    from .._invariants_schema import CompiledInvariant, EventDoc, InvariantScope
     from .._types import Action, AuthorizationStatus
     from ..store import HistoryStore, LimitStore
+    from ._compiled import CompiledInvariant, EventDoc, InvariantScope
 
 DEFAULT_HISTORY_MAX_ENTRIES: Final = 10_000
 """Default cap on remembered events per scope; the oldest are dropped."""

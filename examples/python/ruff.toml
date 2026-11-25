@@ -1,0 +1,9 @@
+# Examples follow the package's lint rules, except what scripts need: asserts are how they check their own outcome,
+# print shows it, the CLI runs as a subprocess, and the secrets are placeholders for fakes.
+extend = "../../python/pyproject.toml"
+
+[lint]
+extend-ignore = ["S101", "S105", "S106", "S603", "T201", "INP001", "PT017"]
+
+[lint.per-file-ignores]
+"quickstart/main.py" = ["E402"]  # the quickstart region starts with its own import, after the chdir to its folder

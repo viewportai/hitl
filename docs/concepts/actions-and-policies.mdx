@@ -1,0 +1,69 @@
+---
+title: Actions and policies
+description: What the gate reviews (an Action) and how a YAML policy decides allow, ask or deny.
+---
+
+## Action
+
+An Action is one proposed side effect. The gate builds it from a tool call: the gated function, an adapter
+(LangGraph, Claude Agent SDK, OpenAI Agents SDK, Vercel AI SDK) or your own `gate.authorize(action)` call.
+
+```yaml
+tool: issue_refund
+args: { order_id: A-1002, amount: 900 }   # the tool's arguments, never transformed
+call_id: call_1                           # the framework's tool call id, when there is one
+actor: { id: "user:42", roles: [support] } # who the agent acts for
+resource: "order:A-1002"                  # optional
+tenant: acme                              # optional; partitions stores, grants, limits and policy overlays
+context: { thread_id: t-9, env: production }
+```
+
+The gate freezes `args` the moment it builds the Action: it serializes them as RFC 8785 canonical JSON (JCS) and
+works only with that frozen copy from then on. The **action digest** covers the tool, the args digest, the actor id,
+the resource, the tenant, the call id (or a per-call nonce) and the context paths any rule reads. Approvals bind to
+it: a staging approval never matches a production action, while context keys no rule reads (trace ids, timestamps)
+do not break a resume.
+
+## Policy
+
+A policy is one or more YAML documents (`hitl/policy/v1`). With no argument the gate loads `policies/*.yaml`; you
+can also pass a path, a folder, a list, or the same document inline.
+
+<include lang="yaml" meta='title="policies/campaigns.yaml"'>../../examples/python/marketing-send/policies/campaigns.yaml</include>
+
+Each rule has exactly one of `allow`, `ask` or `deny`, naming a tool, a glob (`"delete_*"`, `"*"`) or a list.
+`when` and `unless` are Viewport Matchers over the action document `{ args, actor, resource, tenant, context,
+risk }`: `gt`, `gte`, `lt`, `contains`, `regex`, `any_of`, `not` and the rest. An `ask` rule names its
+`approver` (one name, or a list where every approver must approve). The full schema is in the
+[policy reference](../reference/policy).
+
+Inline policies are the same document. This gate from the [approval-expires](https://github.com/viewportai/hitl/tree/main/examples)
+example declares its approver and rule in code:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#gate</include>
+
+A mapping whose values are all bare effects is shorthand for one rule per entry:
+`{"lookup_*": "allow", "issue_refund": "ask"}`.
+
+## Fail closed
+
+| Situation | Result |
+|---|---|
+| No rule matches | `default` (deny when unset) |
+| Invalid policy, unknown approver, duplicate rule id | `PolicyError` when the gate is built or reloaded; a failed reload keeps the old policy |
+| A condition cannot be evaluated (`gt` on a string) | Applies in `deny` and `ask` rules, not in `allow` rules |
+| A key the condition reads is missing | Not a match. Use `exists: true` to require it |
+| Arguments fail the tool's input schema | Denied (`hitl.invalid_args` or core's `core.tool_args_invalid`) before any rule runs |
+| A risk scorer throws or times out | Scores 100 |
+| `ask` with no reachable approver | Denied, `hitl.no_approver` |
+| Store unreachable | Denied, `hitl.store_unavailable` |
+| Timeout | `on_timeout`, default `deny` |
+| A receipt written before execution fails | Denied, `hitl.receipt_failed` |
+
+## Risk
+
+Rules can match on `risk`, an integer 0 to 100 computed before rules run from named scorers you register in code
+(`gate.scorer("pii-in-args", fn)` in both languages, or `scorers` when you build the gate) and list under `risk:`
+in the policy. Scores add up and clamp to 0..100. A scorer that throws or times out (1 s by default) scores 100,
+and a scorer the policy names but nobody registered scores 100 too.

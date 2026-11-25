@@ -163,6 +163,15 @@ tests:
     expect(explain([join(dir, "policies")], { tool: "send" }, b.io)).toBe(0);
     expect(b.out[0]).toMatch(/^ALLOW/);
     expect(explain([join(dir, "policies")], { tool: "send", usage: ["nope"] }, io().io)).toBe(2);
+    const typo = io();
+    expect(explain([join(dir, "policies")], { tool: "send", usage: ["budgt=5"] }, typo.io)).toBe(2);
+    expect(typo.err[0]).toMatch(/no limit rule named "budgt"\. Did you mean "budget"\?/);
+    const other = io();
+    expect(explain([join(dir, "policies")], { tool: "send", usage: ["sends=1"] }, other.io)).toBe(2);
+    expect(other.err[0]).toMatch(/no limit rule named "sends"/);
+    const far = io();
+    expect(explain([join(dir, "policies")], { tool: "send", usage: ["zzzzzzzz=1"] }, far.io)).toBe(2);
+    expect(far.err[0]).toMatch(/limit rules: budget/);
     const c = io();
     expect(test([join(dir, "policies")], c.io)).toBe(0);
     expect(c.out).toContain("pass over budget");

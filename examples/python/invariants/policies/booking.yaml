@@ -1,0 +1,14 @@
+# A booking agent may charge cards, record consent and send texts. Two invariants hold across the whole
+# conversation, whatever order the model calls tools in.
+rules:
+  booking-tools: { allow: [charge_card, record_consent, send_sms] }
+
+invariants:
+  - name: one charge per booking
+    each: { tool: charge_card }
+    limit: { max: 1, by: $.args.booking_id }
+
+  - name: no sms without consent
+    each: { tool: send_sms }
+    after: { tool: record_consent }
+    same: { $.args.customer_id: $.args.customer_id }

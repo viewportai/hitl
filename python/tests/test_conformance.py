@@ -20,7 +20,6 @@ from viewportai.core.yaml import load_yaml
 from viewportai import hitl
 from viewportai.hitl._digest import action_digest, freeze_args
 from viewportai.hitl._errors import PolicyError
-from viewportai.hitl._invariants_schema import parse_invariants
 from viewportai.hitl._time import parse_iso
 from viewportai.hitl._types import Action, Approval, Requirement, Review
 from viewportai.hitl.approval import EditCheck, ReviewContext, apply_review, cancel, expire_if_due
@@ -33,7 +32,7 @@ from viewportai.hitl.crypto import (
     verify_slack,
     verify_standard_webhook,
 )
-from viewportai.hitl.invariants import HistoryOptions, record_approval
+from viewportai.hitl.invariants import HistoryOptions, parse_invariants, record_approval
 from viewportai.hitl.policy import Facts, Policy, normalize_document
 from viewportai.hitl.receipts import ChainHead, digest_receipt, seal, verify_receipts
 
@@ -45,8 +44,8 @@ ROOT = Path(__file__).resolve().parents[2] / "spec" / "conformance"
 RESULTS: list[Doc] = []
 
 
-def _vectors(suite: str) -> list[tuple[str, Doc]]:
-    folder = ROOT / suite
+def _vectors(suite: str, root: Path | None = None) -> list[tuple[str, Doc]]:
+    folder = (root or ROOT) / suite
     if not folder.is_dir():
         return []
     return [
@@ -74,10 +73,10 @@ def _policy_of(spec: object) -> Policy:
     return Policy.from_documents(docs)
 
 
-def _cases(suite: str, key: str = "cases") -> list[Any]:
+def _cases(suite: str, key: str = "cases", root: Path | None = None) -> list[Any]:
     return [
         pytest.param(file, doc, c, id=f"{file}::{c['name']}")
-        for file, doc in _vectors(suite)
+        for file, doc in _vectors(suite, root)
         for c in cast("list[Doc]", doc.get(key, []))
     ]
 
@@ -312,8 +311,7 @@ def test_signatures(file: str, doc: Doc) -> None:
 INV_T0 = 1795597200000.0  # 2026-11-25T09:00:00.000Z
 
 
-@pytest.mark.parametrize(("file", "doc", "case"), _cases("invariants"))
-async def test_invariants(file: str, doc: Doc, case: Doc) -> None:
+async def _replay_invariants(case: Doc) -> list[Doc]:
     clock = FakeClock(INV_T0)
     store = hitl.MemoryStore()
     ids = SequentialIds()
@@ -351,11 +349,21 @@ async def test_invariants(file: str, doc: Doc, case: Doc) -> None:
         if inv.name in first:
             v["first_violation"] = first[inv.name]
         verdicts.append(v)
+    return verdicts
+
+
+# Invariant vectors live only in core (core/spec/conformance/invariants); labels stay invariants/<name>.yaml.
+CORE_ROOT = Path(__file__).resolve().parents[3] / "core" / "spec" / "conformance"
+
+
+@pytest.mark.parametrize(("file", "doc", "case"), _cases("invariants", root=CORE_ROOT))
+async def test_invariants(file: str, doc: Doc, case: Doc) -> None:
+    verdicts = await _replay_invariants(case)
     _record(file, case["name"], {"verdicts": verdicts})
     assert verdicts == case["expect"]
 
 
-@pytest.mark.parametrize(("file", "doc", "case"), _cases("invariants/invalid"))
+@pytest.mark.parametrize(("file", "doc", "case"), _cases("invariants/invalid", root=CORE_ROOT))
 def test_invariants_invalid(file: str, doc: Doc, case: Doc) -> None:
     with pytest.raises(SpecError) as err:
         parse_invariants(case["invariants"], at=["invariants"])
