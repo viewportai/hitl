@@ -38,6 +38,12 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
 
+  examples/ts/durable-settle:
+    dependencies:
+      '@viewportai/hitl':
+        specifier: workspace:*
+        version: link:../../../ts
+
   examples/ts/grants-and-edits:
     dependencies:
       '@viewportai/hitl':
@@ -69,6 +75,12 @@ importers:
         version: 4.6.7
 
   examples/ts/marketing-send:
+    dependencies:
+      '@viewportai/hitl':
+        specifier: workspace:*
+        version: link:../../../ts
+
+  examples/ts/multi-tenant:
     dependencies:
       '@viewportai/hitl':
         specifier: workspace:*

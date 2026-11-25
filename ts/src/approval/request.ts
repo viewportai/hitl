@@ -31,6 +31,7 @@ export function approvalRequest(approval: Approval, approver: string, spec: Appr
     approver,
     to: resolveTo(spec, approval),
     edits: approval.edits,
+    redacted: approval.redacted === true,
     answers: ["approve", "deny"],
   };
 }

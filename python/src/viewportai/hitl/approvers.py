@@ -93,8 +93,12 @@ class HumanApprover:
     channel: Channel | str
     name: str
     kind: Literal["human", "code"] = "human"
+    to: str | None = None
+    """Destination on the channel (``#finance-approvals``, an email address) when the policy gives none."""
 
     async def review(self, request: ApprovalRequest, ctx: ApproverContext) -> ReviewInput | Deferred:
+        if request.to is None and self.to is not None:
+            request = request.model_copy(update={"to": self.to})
         ch = ctx.channels.get(self.channel) if isinstance(self.channel, str) else self.channel
         if ch is None:
             raise LookupError(f'channel "{self.channel}" is not configured')
@@ -108,10 +112,11 @@ class HumanApprover:
         return Deferred((Delivered(channel=ch.name, ref=ref),))
 
 
-def human(channel: Channel | str, *, name: str | None = None) -> HumanApprover:
-    """A person answering through ``channel``. Deliveries are recorded and never repeated; interactive channels (the
-    terminal) prompt in place in wait mode."""
-    return HumanApprover(channel=channel, name=name or (channel if isinstance(channel, str) else channel.name))
+def human(channel: Channel | str, *, to: str | None = None, name: str | None = None) -> HumanApprover:
+    """A person answering through ``channel``, optionally at ``to`` (``#finance-approvals``, an email address; a
+    policy ``to:`` wins). Deliveries are recorded and never repeated; interactive channels (the terminal) prompt in
+    place in wait mode."""
+    return HumanApprover(channel=channel, name=name or (channel if isinstance(channel, str) else channel.name), to=to)
 
 
 ReviewFn: TypeAlias = Callable[[ApprovalRequest], "ReviewInput | Awaitable[ReviewInput]"]

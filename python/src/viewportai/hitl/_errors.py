@@ -10,6 +10,7 @@ from viewportai.core import SpecError, SpecIssue, ViewportError
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from ._authorization import Authorization
     from ._types import Approval, AuthorizationStatus
 
 
@@ -39,10 +40,11 @@ class ActionDenied(ViewportError):
     """A gated call that must stop the tool was not granted: policy deny, human deny, expiry or cancel
     (``hitl.denied``). ``.status`` says which; ``.authorization`` has the decision and the approval."""
 
-    authorization: AuthorizationLike
+    authorization: Authorization
+    """The full outcome: decision (rules, reason), refusal ``code``, approval."""
     status: AuthorizationStatus
 
-    def __init__(self, authorization: AuthorizationLike) -> None:
+    def __init__(self, authorization: Authorization) -> None:
         super().__init__("hitl.denied", authorization.message, details={"status": authorization.status})
         self.authorization = authorization
         self.status = authorization.status
@@ -52,10 +54,10 @@ class ApprovalPending(ViewportError):
     """Suspend mode: the action waits for a human (``hitl.approval_pending``). Hosts persist their state and stop;
     adapters translate it into the framework's interrupt."""
 
-    authorization: AuthorizationLike
+    authorization: Authorization
     approval: Approval
 
-    def __init__(self, authorization: AuthorizationLike, approval: Approval) -> None:
+    def __init__(self, authorization: Authorization, approval: Approval) -> None:
         super().__init__(
             "hitl.approval_pending", f"Waiting for approval {approval.id}", details={"approval_id": approval.id}
         )

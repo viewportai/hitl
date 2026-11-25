@@ -39,7 +39,7 @@ that `tenant`, so a tenant can tighten the base policy but never loosen it.
 | `quorum` | integer | `ask` only. Approvals needed per requirement |
 | `timeout` | duration | `ask` only. Overrides the approver's |
 | `on_timeout` | `deny`, `allow` | `ask` only. Default `deny`. `allow` is flagged by `check` as fail-open |
-| `edits` | boolean | `ask` only. Approvers may approve edited arguments, which the policy re-evaluates |
+| `edits` | `true`, `false`, `redacted` | `ask` only. Approvers may approve edited arguments, which the policy re-evaluates. `redacted` also allows edits when the request was redacted (TypeScript) |
 
 A mapping whose values are all bare effects is shorthand: `rules: { "lookup_*": allow, issue_refund: ask }` is one
 rule per entry, with the pattern as its id.
@@ -50,7 +50,7 @@ rule per entry, with the pattern as its id.
 |---|---|---|
 | `channel` | channel name | Where requests go (`slack`, `webhook`, `cli`, `web`, or your channel's name) |
 | `to` | string or JSONPath | Destination on the channel (`"#finance-approvals"`), or a path into the action (`$.context.account_owner`) |
-| `members` | list | Who may answer, as channel identities (`slack:U01ABC`, `webhook:<channel>:<by>`). Omitted: anyone the channel authenticates |
+| `members` | list, or `{ permission }` | Who may answer: channel identities (`slack:U01ABC`, `webhook:<channel>:<by>`, `console:<user>`), or a permission your gate's `reviewer` checks. Omitted: anyone the channel authenticates |
 | `quorum` | integer | Approvals needed. One deny still ends the approval |
 | `timeout` | duration | How long the request stays open. Default: the gate's `default_timeout` (1h) |
 | `on_timeout` | `deny`, `allow` | Default `deny` |

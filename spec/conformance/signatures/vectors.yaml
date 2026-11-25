@@ -40,3 +40,33 @@ link_tokens:
       - { name: valid, now: 1795600000000, expect: ok }
       - { name: expired, now: 1795600600000, expect: hitl.link_expired }
       - { name: wrong secret, now: 1795600000000, secret: other, expect: hitl.signature_invalid }
+# Status reads (Console H7): the signed payload is "GET approvals/<approval_id>" instead of a body.
+status_requests:
+  - name: whsec secret
+    secret: "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+    id: msg_s1
+    timestamp: 1795600000
+    approval_id: apr_1
+    expect_payload: "GET approvals/apr_1"
+    expect_signature: "v1,hwDvGimDWTAmW++1i2jRfDHitkyEUBky+sNFy5iPTcw="
+# Standard Webhooks asymmetric signatures (v1a, Ed25519 over "{id}.{timestamp}.{payload}"), as Console signs reviews
+# and status answers (H5, H7). Signatures were made with openssl from a fixed key; runners only verify.
+ed25519_webhooks:
+  - name: console review
+    public_key: "whpk_VP+FsvS3otVS2aunLuN5Betn9zmkO10eR/GItImwPUc="
+    id: msg_c1
+    timestamp: 1795600000
+    payload: '{"type":"approval.review","data":{"approval_id":"apr_1","answer":"approve","by":"dana","digest":"sha256:00"}}'
+    verify:
+      - { name: valid, now: 1795600000000, signature: "v1a,ZQm7ZY+j/VK2l7XqhUFcH6AOF8ZZmsUl88thttxbTY+DDD1mwKv350cvI31LyzLqp9Pa68FhbQ9eO2yIdn1tAg==", expect: ok }
+      - { name: among an hmac entry, now: 1795600000000, signature: "v1,bm9wZQ== v1a,ZQm7ZY+j/VK2l7XqhUFcH6AOF8ZZmsUl88thttxbTY+DDD1mwKv350cvI31LyzLqp9Pa68FhbQ9eO2yIdn1tAg==", expect: ok }
+      - { name: stale, now: 1795600301000, signature: "v1a,ZQm7ZY+j/VK2l7XqhUFcH6AOF8ZZmsUl88thttxbTY+DDD1mwKv350cvI31LyzLqp9Pa68FhbQ9eO2yIdn1tAg==", expect: hitl.signature_stale }
+      - { name: signature for another message, now: 1795600000000, signature: "v1a,r72/1BM+gk7cPCFGiLyYy1z2PrZj081A3zjbRnE+/moKjCrJQBszkfidJx26gDFyeHTGseqTj2/o6w9yZ6aiAQ==", expect: hitl.signature_invalid }
+      - { name: hmac only, now: 1795600000000, signature: "v1,ZQm7ZY+j/VK2l7XqhUFcH6AOF8ZZmsUl88thttxbTY+DDD1mwKv350cvI31LyzLqp9Pa68FhbQ9eO2yIdn1tAg==", expect: hitl.signature_invalid }
+  - name: console status read
+    public_key: "whpk_VP+FsvS3otVS2aunLuN5Betn9zmkO10eR/GItImwPUc="
+    id: msg_c2
+    timestamp: 1795600000
+    payload: "GET approvals/apr_1"
+    verify:
+      - { name: valid, now: 1795600000000, signature: "v1a,r72/1BM+gk7cPCFGiLyYy1z2PrZj081A3zjbRnE+/moKjCrJQBszkfidJx26gDFyeHTGseqTj2/o6w9yZ6aiAQ==", expect: ok }

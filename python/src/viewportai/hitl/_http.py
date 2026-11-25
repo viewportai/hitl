@@ -17,6 +17,9 @@ from ._errors import HitlError
 
 @dataclass(frozen=True, slots=True)
 class HttpResponse:
+    """What a ``Transport`` returns: the status and the body text. Pass ``transport=`` to Slack and webhook channels
+    to route their HTTP calls (proxies, retries, tests)."""
+
     status: int
     text: str
 

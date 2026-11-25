@@ -112,6 +112,16 @@ async def test_suspend_needs_a_key() -> None:
     assert e.value.code == "hitl.key_required"
     auth = await gate.authorize({"tool": "issue_refund", "args": {"amount": 900}}, key="job-7")
     assert auth.status == "denied" and auth.code == "hitl.no_approver"
+    # An action the policy allows outright needs no key.
+    assert (await gate.authorize({"tool": "issue_refund", "args": {"amount": 5}})).status == "allowed"
+
+
+async def test_action_denied_carries_the_full_authorization() -> None:
+    gate, _ = gate_with({"rules": {"no": {"deny": "x", "reason": "Never"}}})
+    auth = await gate.authorize({"tool": "x"})
+    with pytest.raises(hitl.ActionDenied) as e:
+        auth.raise_for_status()
+    assert e.value.authorization.decision.reason == "Never"
 
 
 async def test_suspend_then_respond_then_resume() -> None:
@@ -814,3 +824,40 @@ async def test_redeem_with_edited_args_needs_a_store_with_prefix_lookup() -> Non
     await gate.respond(pending.approval.id, hitl.approve(by="inbox:dana", edited_args={"amount": 40}))
     r = await gate.redeem({**action, "args": {"amount": 40}}, adapter="x", scope="s")
     assert r.code == "hitl.not_approved"
+
+
+async def test_a_waiter_consumes_after_the_respond_receipts_land() -> None:
+    inner = hitl.MemoryStore().receipts
+
+    class Slow:
+        async def append(self, receipt: Any, expected_head: str | None) -> Any:
+            await asyncio.to_thread(lambda: None)  # a file or network write yields to other tasks
+            return await inner.append(receipt, expected_head)
+
+        async def head(self) -> Any:
+            await asyncio.to_thread(lambda: None)
+            return await inner.head()
+
+        def read(self, from_seq: int = 1) -> Any:
+            return inner.read(from_seq)
+
+    inbox = Inbox()
+    gate, _ = gate_with(REFUNDS, channels=[inbox], receipts=Slow())
+    waiting = asyncio.ensure_future(gate.authorize(ACTION))
+    for _ in range(100):
+        if inbox.requests:
+            break
+        await asyncio.sleep(0)
+    await gate.respond(inbox.requests[0].approval_id, hitl.approve(by="inbox:dana"))
+    auth = await waiting
+    assert auth.status == "approved"
+    await auth.succeeded()
+    kinds = [r["kind"] async for r in inner.read()]
+    assert kinds == [
+        "decision",
+        "approval_requested",
+        "approval_response",
+        "approval_decided",
+        "decision",
+        "executed",
+    ], kinds

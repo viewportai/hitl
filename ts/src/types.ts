@@ -101,6 +101,8 @@ export interface Approval {
   consumed_at: string | null;
   message: string | null;
   edits: boolean;
+  /** The `redact` hook changed the stored args (Console H6). Absent on records written before it existed. */
+  redacted?: boolean;
   deliveries: Delivery[];
   resume: Record<string, unknown> | null;
   trace: Record<string, unknown> | null;

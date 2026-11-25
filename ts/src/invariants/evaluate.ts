@@ -18,6 +18,8 @@ export interface InvariantFacts {
    * approval selectors for this call id.
    */
   self?: "allowed" | "approved";
+  /** Id of the guarded `tool_call` event (the gate's `toolCallId`), for approvals correlated by `tool_call_id`. */
+  toolCallId?: string;
 }
 
 export interface InvariantResult {
@@ -90,6 +92,12 @@ export function checkInvariants(
     // after / not_after
     const history = facts.history?.[inv.scope];
     if (history === undefined) return r("violated", `no ${inv.scope} key for this action`);
+    if (inv.target && "approval" in inv.target.spec && inv.same.some(isCallPair)) {
+      const found = approvalByCall(inv, action, history, facts);
+      if (typeof found === "string") return r("violated", found);
+      if (inv.kind === "not_after") return found ? r("violated", "a matching earlier approval exists") : r("pass", "");
+      return found ? r("pass", "") : r("violated", "no approval for this call");
+    }
     const want = inv.same.map((p) => resolvePath(guarded, p.guarded));
     const missing = inv.same.find((_, i) => want[i] === undefined);
     if (missing !== undefined) return r("violated", `${missing.guarded} resolves nothing on this action`);
@@ -114,6 +122,73 @@ export function checkInvariants(
     if (inv.kind === "not_after") return found ? r("violated", "a matching earlier event exists") : r("pass", "");
     return found ? r("pass", "") : r("violated", "no matching earlier event");
   });
+}
+
+const isCallPair = (p: { guarded: string; other: string }) => p.guarded === "$.call_id" && p.other === "$.call_id";
+
+/**
+ * How an approval correlates with a call on `same: $.call_id` (core invariant/v1, shared with Evals):
+ * 1. both carry `call_id`: equal ids; 2. else the approval carries `tool_call_id`: equal to the call's event id;
+ * 3. the approval carries neither: by order (`order`); otherwise no match.
+ */
+function correlate(e: EventDoc, callId: unknown, eventId: unknown): boolean | "order" {
+  if (callId !== undefined && e.call_id !== undefined) return deepEqual(e.call_id, callId);
+  if (e.tool_call_id !== undefined) return eventId !== undefined && deepEqual(e.tool_call_id, eventId);
+  return e.call_id === undefined ? "order" : false;
+}
+
+/**
+ * `after` / `not_after` an approval selector with `same: $.call_id`. Ids correlate first; approvals with neither id
+ * are matched by order: each guarded call of the same tool, earliest first, takes the nearest earlier unmatched one
+ * (one approval covers one call). Returns whether this call has one, or why it is undecidable.
+ */
+function approvalByCall(
+  inv: CompiledInvariant,
+  action: Action,
+  history: readonly EventDoc[],
+  facts: InvariantFacts,
+): boolean | string {
+  const guarded = actionEvent(action);
+  const rest = inv.same.filter((p) => !isCallPair(p));
+  const want = rest.map((p) => resolvePath(guarded, p.guarded));
+  const missing = rest.find((_, i) => want[i] === undefined);
+  if (missing !== undefined) return `${missing.guarded} resolves nothing on this action`;
+  const self: EventDoc[] = facts.self
+    ? [
+        {
+          type: "approval",
+          tool_name: action.tool,
+          ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
+          ...(facts.toolCallId !== undefined ? { tool_call_id: facts.toolCallId } : {}),
+          status: facts.self,
+        },
+      ]
+    : [];
+  const events = [...history, ...self];
+  const candidate = (e: EventDoc) =>
+    e.type === "approval" &&
+    e.tool_name === action.tool &&
+    inv.target?.test(e) === "pass" &&
+    rest.every((p, i) => {
+      const v = resolvePath(e, p.other);
+      return v !== undefined && deepEqual(v, want[i]);
+    });
+  const byId = (callId: unknown, eventId: unknown) =>
+    events.some((e) => candidate(e) && correlate(e, callId, eventId) === true);
+  if (byId(action.call_id, facts.toolCallId)) return true;
+  // Order: replay earlier calls of this tool, each consuming the nearest earlier unmatched id-less approval.
+  const open: EventDoc[] = [];
+  for (const e of events) {
+    if (candidate(e) && e.call_id === undefined && e.tool_call_id === undefined) open.push(e);
+    else if (
+      e.type === "tool_call" &&
+      e.tool_name === action.tool &&
+      (inv.each?.test(e) ?? "fail") !== "fail" &&
+      !byId(e.call_id, e.id)
+    )
+      open.pop();
+  }
+  return open.length > 0;
 }
 
 /** What this action adds to a `limit` invariant: 1, or the `sum` path's value (undefined when not a number >= 0). */

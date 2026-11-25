@@ -12,7 +12,7 @@ viewport-hitl <command>
   check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
   explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
   test [paths]                                               run tests: blocks and *.test.yaml
-  receipts verify <file.jsonl|store.sqlite|postgres://...> [--anchor sha256:...]
+  receipts verify <file.jsonl|store.sqlite|postgres://...> [--chain TENANT] [--anchor sha256:...]
   pending --store <path|dsn> [paths]
   approve <approval_id> --store <path|dsn> [--by ID] [--reason TEXT] [paths...]
   deny <approval_id> --store <path|dsn> [--by ID] [--message TEXT] [paths...]
@@ -64,7 +64,9 @@ pass issue_refund -> ask (#2)
 ## receipts verify
 
 Recomputes every digest of a JSONL file, a SQLite store or a Postgres store and checks the chain. `--anchor`
-requires a digest you pinned earlier to be in it. See [Receipts](../concepts/receipts).
+requires a digest you pinned earlier to be in it. `--chain <tenant>` verifies one tenant's chain in a store
+(TypeScript CLI; without it, the default tenant-less chain). See [Receipts](../concepts/receipts) and
+[Tenants](../concepts/tenants).
 
 ## pending, approve, deny
 

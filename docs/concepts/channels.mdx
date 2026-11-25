@@ -12,6 +12,7 @@ the policy (`channel: slack`), so the YAML stays readable and secrets stay in co
 | Slack | `hitl.slack(token=, signing_secret=)` | `slack({ token, signingSecret })` from `@viewportai/hitl/slack` | Block Kit buttons, at `gate.webhooks()` |
 | Webhook | `hitl.webhook(url=, secret=)` | `webhook({ url, secret })` from `@viewportai/hitl/webhook` | Signed POSTs, at `gate.webhooks()` |
 | Signed links | `hitl.web(base_url=, secret=)` | `web({ baseUrl, secret })` from `@viewportai/hitl/web` | Single-use approve and deny links, at `gate.webhooks()` |
+| Viewport Console | not yet | `console()` from `@viewportai/hitl/console` | Ed25519-signed reviews, at `gate.webhooks()` |
 | Your own | any object with `name` and `deliver` | any object with `name` and `deliver` | `gate.respond(...)` |
 
 With no channel configured, the gate uses the terminal when stdin is a TTY. With no terminal either, an `ask` is
@@ -61,6 +62,10 @@ member:
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#compliance-answers</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#compliance-answers</include>
 
+The webhook channel signs what it sends with `secret` and verifies answers with `inbound_secret` / `inboundSecret`
+(default: the same secret, or `VIEWPORT_HITL_WEBHOOK_INBOUND_SECRET`). Separate them so a service that only
+receives your requests cannot sign answers.
+
 ## What the gate checks on every inbound request
 
 - The signature over the **raw body**, before anything parses it: Slack's `v0` signature, or Standard Webhooks
@@ -74,10 +79,37 @@ member:
 Bodies over 1 MB are refused with 413. Text that came from the model is escaped on Slack cards (no injected links or
 mentions). The channel's own replies are minimal: Slack gets a 200 and, for a refused answer, an ephemeral message.
 
+## Viewport Console
+
+`console()` from `@viewportai/hitl/console` sends approvals to a self-hosted Viewport Console. It is configured by one
+setting, `VIEWPORT_HITL_CONSOLE_URL` (`<scheme>://<source_id>:<delivery_secret>@<host>[/<base>]?k=<public key>`), or
+the same values as options (`url`, `publicKey`, `name`); explicit options win over the environment.
+
+- Deliveries are signed with the delivery secret (Standard Webhooks HMAC).
+- Reviews come back signed by Console's **Ed25519** key, which never leaves Console: the gate holds only the public
+  key, so a reader of your app's environment can deliver requests but cannot forge answers. The reviewer is forced
+  to `console:<user>`, every message carries a checked `type`, and a replay is a duplicate.
+- With no channels configured in code, the default approver uses Console when `VIEWPORT_HITL_CONSOLE_URL` is set,
+  then the terminal on a TTY, else it fails closed (`hitl.no_approver`). An environment variable never overrides
+  channels you configure in code.
+
+The Console channel is TypeScript only in this release.
+
+## Status pull
+
+Answers can be missed (a webhook that never arrived). Channels may implement `status(query)`, which the gate calls
+from the wait loop (on its clock) and from `sweep()` to pull reviews it has not seen; a review is applied once,
+whichever way it arrives. In the other direction, `gate.webhooks()` serves a signed
+`GET <base>/<channel>/approvals/<id>` with the approval's lifecycle (never its arguments) to the channel that was
+asked, verified with the channel's inbound secret and answered signed with its outbound secret. The webhook and
+Console channels support both directions; `statusRequest(...)` in `@viewportai/hitl/testing` builds a signed read
+for tests. TypeScript only in this release.
+
 ## Your own channel
 
 A channel is an object with a `name` and, optionally, `deliver(request)` (show it), `update(approval, deliveries)`
-(reflect the outcome), `prompt(request)` (answer in process) and `receiver()` (accept signed callbacks). The
+(reflect the outcome), `prompt(request)` (answer in process), `receiver()` (accept signed callbacks) and
+`status(query)` (pull missed answers, TypeScript). The
 quickstart's support desk is the smallest useful one:
 
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#desk</include>

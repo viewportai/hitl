@@ -146,6 +146,114 @@ export async function verifyStandardWebhook(
   return match ? { ok: true } : { ok: false, code: "hitl.signature_invalid", reason: "no webhook-signature matches" };
 }
 
+/**
+ * What a status read signs instead of a body (Console H7): `GET approvals/<approval_id>`. Binding the approval id
+ * means a captured signature cannot read another approval.
+ */
+export const statusRequestPayload = (approvalId: string): string => `GET approvals/${approvalId}`;
+
+// ---------------------------------------------------------------- Standard Webhooks, asymmetric (v1a, Ed25519)
+
+const keyText = (text: string): string =>
+  text
+    .trim()
+    .replace(/ /g, "+")
+    .replace(/^whpk_/, "")
+    .replace(/^whsk_/, "");
+
+/**
+ * An Ed25519 public key for verifying: a `CryptoKey`, 32 raw bytes, or text (`whpk_<base64>`, or bare base64 or
+ * base64url of the 32 raw bytes). Throws on anything else.
+ */
+export async function ed25519PublicKey(key: string | Uint8Array | CryptoKey): Promise<CryptoKey> {
+  if (typeof key === "object" && !(key instanceof Uint8Array)) {
+    if (key.algorithm?.name !== "Ed25519" || key.type !== "public")
+      throw new Error("expected an Ed25519 public CryptoKey");
+    return key;
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = typeof key === "string" ? fromBase64(keyText(key)) : key;
+  } catch {
+    throw new Error("the Ed25519 public key is not base64");
+  }
+  if (bytes.length !== 32) throw new Error(`an Ed25519 public key is 32 bytes, got ${bytes.length}`);
+  return subtle().importKey("raw", bytes as BufferSource, { name: "Ed25519" }, false, ["verify"]);
+}
+
+/** `whpk_<base64>` text for an Ed25519 public key (what Console prints and `?k=` carries, URL-encoded). */
+export async function ed25519PublicKeyText(key: CryptoKey): Promise<string> {
+  return `whpk_${toBase64(new Uint8Array(await subtle().exportKey("raw", key)))}`;
+}
+
+/** `v1a,<base64 Ed25519 signature over "{id}.{timestamp}.{payload}">` (Standard Webhooks asymmetric). */
+export async function signEd25519Webhook(
+  privateKey: CryptoKey,
+  id: string,
+  timestampS: number,
+  payload: string,
+): Promise<string> {
+  const sig = await subtle().sign("Ed25519", privateKey, encoder.encode(`${id}.${timestampS}.${payload}`));
+  return `v1a,${toBase64(new Uint8Array(sig))}`;
+}
+
+/** Headers for an Ed25519-signed Standard Webhooks message. */
+export async function ed25519WebhookHeaders(
+  privateKey: CryptoKey,
+  id: string,
+  timestampS: number,
+  payload: string,
+): Promise<Record<string, string>> {
+  return {
+    "webhook-id": id,
+    "webhook-timestamp": String(timestampS),
+    "webhook-signature": await signEd25519Webhook(privateKey, id, timestampS, payload),
+  };
+}
+
+/**
+ * Verify Ed25519 (`v1a,`) Standard Webhooks headers over the raw payload: timestamp inside the window, then any
+ * `v1a,` signature in the space-separated list verifying under `publicKey`. HMAC (`v1,`) entries never count.
+ */
+export async function verifyEd25519Webhook(
+  publicKey: CryptoKey,
+  headers: { get(name: string): string | null },
+  payload: string,
+  nowMs: number,
+  toleranceS = DEFAULT_TOLERANCE_S,
+): Promise<SignatureCheck> {
+  const id = headers.get("webhook-id");
+  const ts = headers.get("webhook-timestamp");
+  const sig = headers.get("webhook-signature");
+  if (!id || !ts || !sig)
+    return {
+      ok: false,
+      code: "hitl.signature_missing",
+      reason: "missing webhook-id, webhook-timestamp or webhook-signature",
+    };
+  if (!/^[0-9]{1,12}$/.test(ts))
+    return { ok: false, code: "hitl.signature_invalid", reason: "webhook-timestamp is not a number" };
+  if (Math.abs(nowMs / 1000 - Number(ts)) > toleranceS)
+    return { ok: false, code: "hitl.signature_stale", reason: "webhook-timestamp is outside the tolerance window" };
+  const data = encoder.encode(`${id}.${ts}.${payload}`);
+  for (const candidate of sig.split(" ")) {
+    if (!candidate.startsWith("v1a,")) continue;
+    let bytes: Uint8Array;
+    try {
+      bytes = fromBase64(candidate.slice(4));
+    } catch {
+      continue;
+    }
+    if (bytes.length !== 64) continue;
+    try {
+      if (await subtle().verify("Ed25519", publicKey, bytes as BufferSource, data as BufferSource)) return { ok: true };
+    } catch {
+      // a malformed signature is a mismatch
+    }
+  }
+  return { ok: false, code: "hitl.signature_invalid", reason: "no v1a webhook-signature verifies" };
+}
+
 // ---------------------------------------------------------------- Slack request signing
 
 /** Slack v0 signature: `v0=` + hex HMAC-SHA256 over `v0:{timestamp}:{raw_body}`. */

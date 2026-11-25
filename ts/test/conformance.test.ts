@@ -11,10 +11,13 @@ import { loadYaml } from "@viewportai/core/yaml";
 import { afterAll, describe, expect, it } from "vitest";
 import { applyReview, cancel, expireIfDue, type ReviewContext } from "../src/approval/lifecycle.js";
 import {
+  ed25519PublicKey,
   type LinkClaims,
   signLinkToken,
   signSlack,
   signStandardWebhook,
+  statusRequestPayload,
+  verifyEd25519Webhook,
   verifyLinkToken,
   verifySlack,
   verifyStandardWebhook,
@@ -291,6 +294,30 @@ describe("signatures vectors", () => {
         });
       }
     }
+    for (const s of list(doc.status_requests)) {
+      it(`status requests: ${s.name}`, async () => {
+        const payload = statusRequestPayload(String(s.approval_id));
+        const sig = await signStandardWebhook(String(s.secret), String(s.id), Number(s.timestamp), payload);
+        record(file, `status requests: ${s.name}`, { payload, signature: sig });
+        expect(payload).toBe(s.expect_payload);
+        expect(sig).toBe(s.expect_signature);
+      });
+    }
+    for (const s of list(doc.ed25519_webhooks)) {
+      for (const v of list(s.verify)) {
+        it(`ed25519 webhooks: ${s.name} / ${v.name}`, async () => {
+          const headers = new Headers({
+            "webhook-id": String(s.id),
+            "webhook-timestamp": String(s.timestamp),
+            "webhook-signature": String(v.signature),
+          });
+          const key = await ed25519PublicKey(String(s.public_key));
+          const r = await verifyEd25519Webhook(key, headers, String(s.payload), Number(v.now));
+          record(file, `ed25519 webhooks: ${s.name} / ${v.name}`, { result: code(r) });
+          expect(code(r)).toBe(v.expect);
+        });
+      }
+    }
     for (const s of list(doc.link_tokens)) {
       it(`link tokens: ${s.name}`, async () => {
         const token = await signLinkToken(String(s.secret), s.claims as unknown as LinkClaims);
@@ -332,12 +359,22 @@ describe("invariants vectors", () => {
             context: { thread_id: "t" },
           };
           if (e.type === "approval") {
-            await recordApproval(store, gate.policy.invariants, action, e.status as "approved", clock.now(), ids, {
-              maxEntries: 10_000,
-              retentionMs: null,
-            });
+            await recordApproval(
+              store,
+              gate.policy.invariants,
+              action,
+              e.status as "approved",
+              clock.now(),
+              ids,
+              { maxEntries: 10_000, retentionMs: null },
+              typeof e.tool_call_id === "string" ? e.tool_call_id : undefined,
+            );
           } else if (e.type === "tool_call") {
-            const auth = await gate.authorize(action, { wait: false, key: `event-${i}` });
+            const auth = await gate.authorize(action, {
+              wait: false,
+              key: `event-${i}`,
+              ...(typeof e.id === "string" ? { toolCallId: e.id } : {}),
+            });
             for (const rule of auth.decision.rules) {
               const name = rule.startsWith("invariant:") ? rule.slice(10) : undefined;
               if (name !== undefined && !first.has(name)) first.set(name, i);
@@ -366,7 +403,11 @@ describe("invariants vectors", () => {
           err = e;
         }
         expect(err).toBeInstanceOf(SpecError);
-        const issues = (err as SpecError).issues.map((x) => ({ path: x.path, code: x.code }));
+        const issues = (err as SpecError).issues.map((x) => ({
+          path: x.path,
+          code: x.code,
+          ...(x.suggestion !== undefined ? { suggestion: x.suggestion } : {}),
+        }));
         record(file, `invalid: ${c.name}`, { issues });
         for (const want of list(c.issues)) expect(issues).toContainEqual(want);
       });

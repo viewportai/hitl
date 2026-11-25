@@ -8,13 +8,20 @@ The twin of ``ts/src/gate.ts``.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import concurrent.futures
 import contextlib
+import contextvars
 import functools
 import inspect
+import json
 import logging
 import math
 import os
 import sys
+import threading
+import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, ParamSpec, TypeAlias, TypeVar, cast, overload
@@ -35,6 +42,7 @@ from viewportai.core import (
     compile_matcher,
     current_span_id,
     iso_timestamp,
+    jcs_digest,
     parse_duration,
     tool_middleware,
     wrap_tool,
@@ -143,6 +151,12 @@ MAX_CAS_RETRIES: Final = 16
 
 _log = logging.getLogger("viewportai.hitl")
 
+_BACKGROUND: contextvars.ContextVar[Callable[[Coroutine[Any, Any, None]], None] | None] = contextvars.ContextVar(
+    "viewport_hitl_background", default=None
+)
+"""Set inside ``gate.sync`` calls: background work goes to the SyncGate's long-lived loop, not the call's own loop
+(which closes when the call returns)."""
+
 
 @dataclass(frozen=True, slots=True)
 class ApproverRef:
@@ -185,12 +199,36 @@ class PolicyInfo:
     rules: int
 
 
+PolicyResolver: TypeAlias = Callable[[str | None], "PolicyInput | Awaitable[PolicyInput]"]
+"""Resolves the policy for one tenant (``None``: an action without a tenant), sync or async. Returns a ``Policy``, a
+path or list of paths, or an inline document. Parsed policies are cached by content (a ``Policy``'s digest, a
+document's JCS digest, a path), never by tenant. A resolver that raises, times out or returns something invalid
+denies that tenant's actions with ``hitl.policy_unavailable``."""
+
+_NO_POLICY = Policy.from_object({"default": "deny"})
+"""Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything."""
+
+
 @dataclass(frozen=True, slots=True)
 class _Env:
     store: HitlStore
     clock: Clock
     receipts: ReceiptLog | None
     fake: FakeScope | None
+    policy: Policy = _NO_POLICY
+    """The policy in force for this call: the gate's, or the one resolved for ``tenant``."""
+    resolved: bool = False
+    """True when ``policy`` was resolved for ``tenant`` (a gate with ``policy_resolver``)."""
+    tenant: str | None = None
+
+
+class _PolicyUnavailable(Exception):
+    """The policy resolver failed for a tenant: that tenant's actions are denied (``hitl.policy_unavailable``)."""
+
+    def __init__(self, tenant: str | None, cause: BaseException) -> None:
+        super().__init__(f"The policy for tenant {'(none)' if tenant is None else json.dumps(tenant)} is unavailable")
+        self.tenant = tenant
+        self.cause = cause
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +310,8 @@ class Gate:
         policy: PolicyInput | None = None,
         /,
         *,
+        policy_resolver: PolicyResolver | None = None,
+        policy_resolver_timeout_ms: float = 5000,
         default: Effect | None = None,
         store: HitlStore | None = None,
         channels: Sequence[Channel] = (),
@@ -334,11 +374,20 @@ class Gate:
         self._hook_retry = hook_retry or HookRetry()
         parse_duration(self._hook_retry.backoff)  # fail at construction, not at the first retry
         self._background: set[asyncio.Task[None]] = set()
+        self._recording: dict[str, list[asyncio.Future[None]]] = {}
         self._warned: set[str] = set()
         self._observed: dict[tuple[str, ...], None] = {}
         self._terminal: Channel | bool | None = False
         self._receipt_log = self._make_receipts(receipts)
-        self._policy = self._load_policy()
+        if policy_resolver is not None and policy is not None:
+            raise HitlError("hitl.gate_options", "pass policy or policy_resolver, not both")
+        self._policy_resolver = policy_resolver
+        self._policy_resolver_timeout_ms = policy_resolver_timeout_ms
+        self._policy_cache: dict[str, Policy] = {}
+        """Resolved policies by content key (Policy digest, document JCS digest, path), never by tenant."""
+        self._last_resolved: dict[str | None, Policy] = {}
+        """The last policy resolved per tenant, for the synchronous ``request()`` only."""
+        self._policy: Policy | None = None if policy_resolver is not None else self._load_policy()
         self.grants = Grants(self)
         """Remembered approvals: ``await gate.grants.revoke(grant_id)``, ``await gate.grants.list(action)``."""
         self.sync = SyncGate(self)
@@ -368,11 +417,15 @@ class Gate:
         )
 
     def _load_policy(self) -> Policy:
+        return self._build_policy(self._policy_input)
+
+    def _build_policy(self, source: PolicyInput | None) -> Policy:
+        """Load and validate any policy input with the gate's options (approvers, scorers, reviewer)."""
         policy = (
-            self._policy_input
-            if isinstance(self._policy_input, Policy)
+            source
+            if isinstance(source, Policy)
             else Policy.resolve(
-                self._policy_input,
+                source,
                 default=self._default,
                 known_approvers=self._approvers.keys(),
                 known_scorers=self._scorers.keys() if self._scorers_strict else None,
@@ -400,8 +453,86 @@ class Gate:
 
     @property
     def policy(self) -> Policy:
-        """The loaded policy."""
+        """The loaded policy. A gate with ``policy_resolver`` has one per tenant: use ``await gate.policy_for(t)``."""
+        if self._policy is None:
+            raise HitlError(
+                "hitl.policy_resolver", "This gate resolves a policy per tenant: use await gate.policy_for(tenant)"
+            )
         return self._policy
+
+    async def policy_for(self, tenant: str | None = None) -> Policy:
+        """The policy in force for ``tenant`` (resolved and cached when the gate has a ``policy_resolver``). Raises
+        ``HitlError("hitl.policy_unavailable")`` when the resolver fails."""
+        if self._policy is not None:
+            return self._policy
+        try:
+            return await self._resolve_policy(tenant, self._env().clock)
+        except _PolicyUnavailable as e:
+            raise self._policy_unavailable(e) from e.cause
+
+    async def _resolve_policy(self, tenant: str | None, clock: Clock) -> Policy:
+        """Call the resolver (with a timeout on the clock), then reuse a cached parse by content."""
+        resolver = cast("PolicyResolver", self._policy_resolver)
+        try:
+            work: Awaitable[object] = (
+                cast("Awaitable[object]", resolver(tenant))
+                if inspect.iscoroutinefunction(resolver)
+                else asyncio.to_thread(resolver, tenant)
+            )
+            got = await _maybe(await within(clock, self._policy_resolver_timeout_ms, work))
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except ClockTimeout as e:
+            raise _PolicyUnavailable(
+                tenant, HitlError("hitl.policy_unavailable", "the policy resolver timed out")
+            ) from e
+        except BaseException as e:
+            raise _PolicyUnavailable(tenant, e) from e
+        key: str | None
+        try:
+            if isinstance(got, Policy):
+                key = f"policy:{got.digest}"
+            elif isinstance(got, str | os.PathLike):
+                key = f"path:{json.dumps(os.fspath(cast('str | os.PathLike[str]', got)))}"
+            elif isinstance(got, list | tuple):
+                key = f"path:{json.dumps([os.fspath(x) for x in cast('Sequence[Any]', got)])}"
+            elif isinstance(got, Mapping):
+                key = f"doc:{jcs_digest(cast('Mapping[str, Any]', got))}"
+            else:
+                key = None
+        except Exception:
+            key = None
+        if key is None and not isinstance(got, Policy | Mapping):
+            raise _PolicyUnavailable(
+                tenant, TypeError("the policy resolver returned neither a Policy, a path nor a document")
+            )
+        policy = self._policy_cache.get(key) if key is not None else None
+        if policy is None:
+            try:
+                policy = self._build_policy(cast("PolicyInput", got))
+            except Exception as e:
+                raise _PolicyUnavailable(tenant, e) from e
+            if key is not None:
+                if len(self._policy_cache) >= 256:
+                    del self._policy_cache[next(iter(self._policy_cache))]
+                self._policy_cache[key] = policy
+        if len(self._last_resolved) >= 4096 and tenant not in self._last_resolved:
+            del self._last_resolved[next(iter(self._last_resolved))]
+        self._last_resolved[tenant] = policy
+        return policy
+
+    async def _env_for(self, tenant: str | None) -> _Env:
+        """The environment with the policy for ``tenant``. Raises ``_PolicyUnavailable`` when the resolver fails."""
+        base = self._env()
+        if self._policy is not None:
+            return base
+        return replace(base, policy=await self._resolve_policy(tenant, base.clock), resolved=True, tenant=tenant)
+
+    def _policy_unavailable(self, e: _PolicyUnavailable) -> HitlError:
+        err = HitlError("hitl.policy_unavailable", str(e), details={"tenant": e.tenant})
+        err.__cause__ = e.cause
+        self._report(err)
+        return err
 
     @property
     def channels(self) -> Mapping[str, Channel]:
@@ -436,22 +567,29 @@ class Gate:
         return lambda: self._decided_hooks.remove(fn) if fn in self._decided_hooks else None
 
     def reload(self) -> PolicyInfo:
-        """Reload policies. A failed reload raises ``PolicyError`` and keeps the old policy."""
+        """Reload policies. A failed reload raises ``PolicyError`` and keeps the old policy. A resolver gate drops its
+        cached parses instead (``digest`` is then empty)."""
+        self._policy_cache.clear()
+        self._last_resolved.clear()
+        if self._policy is None:
+            return PolicyInfo(digest="", files=(), rules=0)
         nxt = self._load_policy()
         self._policy = nxt
         return PolicyInfo(digest=nxt.digest, files=nxt.files, rules=len(nxt.rules))
 
     def request(self, approval: Approval, approver: str) -> ApprovalRequest:
         """The request a channel renders for one approver of an approval (custom channels, re-delivery)."""
-        return approval_request(approval, approver, self._policy.approvers.get(approver))
+        policy = self._policy if self._policy is not None else self._last_resolved.get(approval.tenant)
+        return approval_request(approval, approver, policy.approvers.get(approver) if policy is not None else None)
 
     # ---------------------------------------------------------------- environment
 
     def _env(self) -> _Env:
         fake = self._fake or current_fake()
+        policy = self._policy if self._policy is not None else _NO_POLICY
         if fake is not None:
-            return _Env(fake.store, fake.clock, None, fake)
-        return _Env(self._store, self._clock, self._receipt_log, None)
+            return _Env(fake.store, fake.clock, None, fake, policy)
+        return _Env(self._store, self._clock, self._receipt_log, None, policy)
 
     def _report(self, error: HitlError) -> None:
         self._logger.error(error.message, extra={"code": error.code})
@@ -499,9 +637,10 @@ class Gate:
             }
         )
 
-    async def _score(self, action: Action, clock: Clock) -> int:
+    async def _score(self, env: _Env, action: Action) -> int:
+        clock = env.clock
         total: float = action.risk if action.risk is not None else 0
-        for name in self._policy.risk:
+        for name in env.policy.risk:
             fn = self._scorers.get(name)
             if fn is None:
                 if name not in self._warned:
@@ -525,10 +664,10 @@ class Gate:
                 total += 100
         return max(0, min(100, round(total)))
 
-    def _freeze(self, action: Action, discriminator: str | None) -> _Frozen:
+    def _freeze(self, env: _Env, action: Action, discriminator: str | None) -> _Frozen:
         f = freeze_args(action.args)
         frozen = action.model_copy(update={"args": f.args})
-        bound = self._policy.bound_paths
+        bound = env.policy.bound_paths
         return _Frozen(frozen, f, action_digest(frozen, f.digest, bound, discriminator), discriminator, bound)
 
     def _digest_for(self, action: Action, approval: Approval) -> str:
@@ -540,16 +679,26 @@ class Gate:
         return f"{action.tenant if action.tenant is not None else '-'}|{rule.id}|{limit_partition(rule, action)}"
 
     async def _facts(
-        self, env: _Env, action: Action, frozen: _Frozen, self_status: Literal["approved"] | None = None
+        self,
+        env: _Env,
+        action: Action,
+        frozen: _Frozen,
+        self_status: Literal["approved"] | None = None,
+        tool_call_id: str | None = None,
     ) -> Facts:
         now = env.clock.now()
-        invariants = self._policy.invariants
+        invariants = env.policy.invariants
         inv_facts: InvariantFacts | None = None
         if invariants:
             loaded = await self._io(load_invariant_facts(env.store, env.store, invariants, action, now))
-            inv_facts = replace(loaded, own_outcomes=self._invariant_options.own_approvals, self_status=self_status)
+            inv_facts = replace(
+                loaded,
+                own_outcomes=self._invariant_options.own_approvals,
+                self_status=self_status,
+                tool_call_id=tool_call_id,
+            )
         usage: dict[str, float] = {}
-        for rule in self._policy.rules:
+        for rule in env.policy.rules:
             if rule.limit is None or not rule_scope_matches(rule, action):
                 continue
             usage[rule.id] = await self._io(env.store.usage(self._limit_key(rule, action), rule.limit.per_ms, now))
@@ -568,22 +717,25 @@ class Gate:
             invariants=inv_facts,
         )
 
-    def _evaluate_with(self, action: Action, facts: Facts) -> Decision:
-        return self._policy.evaluate(action, facts, default_timeout_ms=self._default_timeout_ms)
+    def _evaluate_with(self, env: _Env, action: Action, facts: Facts) -> Decision:
+        return env.policy.evaluate(action, facts, default_timeout_ms=self._default_timeout_ms)
 
     async def evaluate(self, action: Action | Mapping[str, Any]) -> Decision:
         """Policy only: loads facts (limit usage, grants), then runs the pure engine. Store failures deny."""
-        env = self._env()
         a = self._normalize(action)
-        a = a.model_copy(update={"risk": await self._score(a, env.clock)})
         try:
-            frozen = self._freeze(a, None)
+            env = await self._env_for(a.tenant)
+        except _PolicyUnavailable as e:
+            return refusal("", self._policy_unavailable(e).message, 0)
+        a = a.model_copy(update={"risk": await self._score(env, a)})
+        try:
+            frozen = self._freeze(env, a, None)
         except ViewportError as e:
-            return refusal(self._policy.digest, f"Invalid args: {e.message}", a.risk or 0)
+            return refusal(env.policy.digest, f"Invalid args: {e.message}", a.risk or 0)
         try:
-            return self._evaluate_with(frozen.action, await self._facts(env, frozen.action, frozen))
+            return self._evaluate_with(env, frozen.action, await self._facts(env, frozen.action, frozen))
         except _StoreFailure:
-            return refusal(self._policy.digest, "The approval store is unavailable", a.risk or 0)
+            return refusal(env.policy.digest, "The approval store is unavailable", a.risk or 0)
 
     # ---------------------------------------------------------------- authorize
 
@@ -637,14 +789,8 @@ class Gate:
         """The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never
         raises for denied, expired or pending outcomes. Raises ``HitlError("hitl.key_required")`` in suspend mode
         without a ``call_id`` or ``key``. Cancelling the task stops waiting; it does not cancel the approval."""
-        env = self._env()
         a0 = self._normalize(action)
         waiting = wait if wait is not None else self._mode == "wait"
-        if not waiting and a0.call_id is None and key is None:
-            raise HitlError(
-                "hitl.key_required",
-                "Suspend mode needs a call_id on the action or a caller key; the gate refuses to guess",
-            )
         opts = _Opts(
             wait=waiting,
             key=key,
@@ -656,8 +802,19 @@ class Gate:
             input_schema=input_schema,
             create=create,
             execution_key=execution_key if consume else None,
+            tool_call_id=tool_call_id,
         )
-        attrs: dict[str, Any] = {"gen_ai.tool.name": a0.tool, "viewport.hitl.policy_digest": self._policy.digest}
+        try:
+            env = await self._env_for(a0.tenant)
+        except _PolicyUnavailable as e:
+            err = self._policy_unavailable(e)
+            d = refusal("", err.message, 0)
+            base = self._env()
+            await self._receipt(base, self._decision_entry(a0, None, d, "authorize", err.code), required=False)
+            auth = self._refuse(a0, d, err.code, err.message)
+            self._observe(base, auth, opts, sink=sink, tool_call_id=tool_call_id or current_span_id())
+            return auth
+        attrs: dict[str, Any] = {"gen_ai.tool.name": a0.tool, "viewport.hitl.policy_digest": env.policy.digest}
         if a0.call_id is not None:
             attrs["gen_ai.tool.call.id"] = a0.call_id
         with span("viewport.hitl.gate", attrs) as sp:
@@ -683,15 +840,17 @@ class Gate:
         if auth.status != "pending":
             status = auth.status
             await self._remember(
+                bool(env.policy.invariants),
                 lambda o: record_approval(
                     env.store,
-                    self._policy.invariants,
+                    env.policy.invariants,
                     auth.action,
                     status,
                     now=env.clock.now(),
                     ids=self._ids,
                     options=o,
-                )
+                    tool_call_id=opts.tool_call_id,
+                ),
             )
         self._observe(env, auth, opts, sink=sink, tool_call_id=tool_call_id or current_span_id())
         return auth
@@ -747,6 +906,7 @@ class Gate:
             emit_approval(
                 tool=auth.action.tool,
                 call_id=auth.action.call_id,
+                tenant=auth.action.tenant,
                 tool_call_id=tool_call_id,
                 status=auth.status,
                 decision=auth.decision,
@@ -794,7 +954,7 @@ class Gate:
         return f"Not approved: {status}"
 
     async def _authorize(self, env: _Env, a0: Action, opts: _Opts) -> Authorization:
-        digest0 = self._policy.digest
+        digest0 = env.policy.digest
         # 1. Args that fail the tool's input schema are denied before any rule runs.
         if opts.input_schema:
             problem = _validate_args(opts.input_schema, a0.args)
@@ -804,7 +964,7 @@ class Gate:
                     env, self._decision_entry(a0, None, d, "authorize", "hitl.invalid_args"), required=False
                 )
                 return self._refuse(a0, d, "hitl.invalid_args", d.reason)
-        a0 = a0.model_copy(update={"risk": await self._score(a0, env.clock)})
+        a0 = a0.model_copy(update={"risk": await self._score(env, a0)})
         if a0.call_id is not None:
             discriminator: str | None = None
         elif opts.key is not None:
@@ -814,7 +974,7 @@ class Gate:
         else:
             discriminator = self._ids.next("nonce")
         try:
-            frozen = self._freeze(a0, discriminator)
+            frozen = self._freeze(env, a0, discriminator)
         except ViewportError as e:
             d = refusal(digest0, f"Invalid args: {e.message}", a0.risk or 0)
             return self._refuse(a0, d, "hitl.invalid_args", d.reason)
@@ -829,7 +989,26 @@ class Gate:
                     if existing is not None:
                         return await self._reenter(env, existing, action, frozen)
             # 2. Evaluate with fresh facts.
-            decision = self._evaluate_with(action, await self._facts(env, action, frozen))
+            base_key = (
+                opts.key
+                if opts.key is not None
+                else (
+                    f"{opts.adapter or 'gate'}:{opts.scope or '-'}:"
+                    f"{action.call_id if action.call_id is not None else discriminator}"
+                )
+            )
+            key = f"{base_key}:{frozen.digest}"
+            facts = await self._facts(env, action, frozen, None, opts.tool_call_id)
+            decision = self._evaluate_with(env, action, facts)
+            # A call with an approval of its own resolves (and consumes) that approval, with its granted args: a grant
+            # remembered by the same review never turns it into a plain allow of the original args.
+            own: Approval | None = None
+            if decision.effect == "allow" and any(r.startswith("grant:") for r in decision.rules):
+                own = await self._find_current(env, key)
+                if own is None and not (discriminator or "").startswith("nonce"):
+                    own = await self._find_edited(env, f"{base_key}:", action)
+                if own is not None:
+                    decision = self._evaluate_with(env, action, replace(facts, grants=[]))
             await self._receipt(env, self._decision_entry(action, frozen, decision, "authorize"), required=True)
             if decision.effect == "deny":
                 return self._refuse(action, decision, None, self._refusal_message(None, decision, "denied"))
@@ -840,23 +1019,19 @@ class Gate:
                 if reserved is None:
                     return await self._retry_over_limit(env, a0, opts)
                 put = await self._put_execution(
-                    env, opts.execution_key, action, frozen.digest, decision, None, reserved
+                    env, opts.execution_key, action, frozen.digest, decision, None, reserved, opts.tool_call_id
                 )
                 if not put.created:
                     await self._release_all(env, reserved)
                     return await self._reenter(env, put.execution, action, frozen)
                 return self._granted(put.execution, action, frozen.args.args, decision, None)
             # 3. Ask: find or create the approval for this exact action.
-            base_key = (
-                opts.key
-                if opts.key is not None
-                else (
-                    f"{opts.adapter or 'gate'}:{opts.scope or '-'}:"
-                    f"{action.call_id if action.call_id is not None else discriminator}"
+            if not opts.wait and action.call_id is None and opts.key is None:
+                raise HitlError(
+                    "hitl.key_required",
+                    "Suspend mode needs a call_id on the action or a caller key; the gate refuses to guess",
                 )
-            )
-            key = f"{base_key}:{frozen.digest}"
-            approval = await self._find_current(env, key)
+            approval = own if own is not None else await self._find_current(env, key)
             if approval is None and not opts.create and not (discriminator or "").startswith("nonce"):
                 approval = await self._find_edited(env, f"{base_key}:", action)
             if approval is None and not opts.create:
@@ -888,7 +1063,7 @@ class Gate:
     async def _retry_over_limit(self, env: _Env, a0: Action, opts: _Opts) -> Authorization:
         opts.limit_tries += 1
         if opts.limit_tries > 3:
-            d = refusal(self._policy.digest, "Limit usage changed while authorizing; try again", a0.risk or 0)
+            d = refusal(env.policy.digest, "Limit usage changed while authorizing; try again", a0.risk or 0)
             return self._refuse(a0, d, "hitl.limit_contention", d.reason)
         return await self._authorize(env, a0, opts)
 
@@ -1009,7 +1184,7 @@ class Gate:
         return usable[0] if len(usable) == 1 else None
 
     def _resolve_approver(self, env: _Env, name: str) -> tuple[Approver, ApproverSpec | None] | None:
-        spec = self._policy.approvers.get(name)
+        spec = env.policy.approvers.get(name)
         if env.fake is not None:
             return _FakeApprover(name, env.fake), spec
         coded = self._approvers.get(name)
@@ -1236,6 +1411,8 @@ class Gate:
         """Consume (DESIGN 5.2), the last check before the side effect: (1) the args about to run digest to the
         approved action, (2) the current policy re-evaluated with fresh facts still grants it, (3) limits are
         reserved, (4) ``consumed_at`` is set with compare-and-set. A stale approval past ``use_by`` is asked again."""
+        # A respond in this process still writing its receipts goes first: the chain reads decided, then consumed.
+        await self._after_recording(approval.id)
         now = env.clock.now()
         recorded = self._decision_from_record(approval)
         if approval.consumed_at is not None:
@@ -1249,7 +1426,7 @@ class Gate:
                 env,
                 action,
                 frozen,
-                self._evaluate_with(action, await self._facts(env, action, frozen)),
+                self._evaluate_with(env, action, await self._facts(env, action, frozen)),
                 f"{approval.idempotency_key}~{approval.id}",
                 opts,
             )
@@ -1280,7 +1457,11 @@ class Gate:
         run_action = action.model_copy(update={"args": run_args})
         # 2. Re-evaluate the current policy on what will run.
         fresh = self._evaluate_with(
-            run_action, await self._facts(env, run_action, self._freeze(run_action, approval.nonce), "approved")
+            env,
+            run_action,
+            await self._facts(
+                env, run_action, self._freeze(env, run_action, approval.nonce), "approved", opts.tool_call_id
+            ),
         )
         await self._receipt(
             env, {**self._decision_entry(run_action, None, fresh, "consume"), "approval_id": approval.id}, required=True
@@ -1320,6 +1501,7 @@ class Gate:
             self._decision_from_record(approval),
             approval.id,
             reserved,
+            opts.tool_call_id,
         )
         if not put.created:
             await self._release_all(env, reserved)
@@ -1363,9 +1545,10 @@ class Gate:
         decision: Decision,
         approval_id: str | None,
         reservations: Sequence[str],
+        tool_call_id: str | None = None,
     ) -> ExecutionPut:
         fields = self._action_fields(action, None)
-        history = history_for(self._policy.invariants, action)
+        history = history_for(env.policy.invariants, action, tool_call_id)
         execution = Execution(
             key=key if key is not None else self._ids.next("exe"),
             approval_id=approval_id,
@@ -1453,7 +1636,7 @@ class Gate:
         """Reserve every limit whose rule matches. Reservation ids, or ``None`` (exceeded) after releasing them."""
         ids: list[str] = []
         now = env.clock.now()
-        for rule in self._policy.rules:
+        for rule in env.policy.rules:
             if rule.limit is None or not rule_scope_matches(rule, action):
                 continue
             amount = limit_amount(rule, action) or 0
@@ -1474,10 +1657,10 @@ class Gate:
                 await self._release_all(env, ids)
                 return None
             ids.append(r.id)
-        if self._policy.invariants:
+        if env.policy.invariants:
             try:
                 inv_ids, exceeded = await reserve_invariants(
-                    env.store, self._policy.invariants, action, now, self._reservation_ttl_ms, approved_limits
+                    env.store, env.policy.invariants, action, now, self._reservation_ttl_ms, approved_limits
                 )
             except Exception as e:
                 await self._release_all(env, ids)
@@ -1488,9 +1671,9 @@ class Gate:
                 return None
         return ids
 
-    async def _remember(self, write: Callable[[HistoryOptions], Awaitable[None]]) -> None:
+    async def _remember(self, enabled: bool, write: Callable[[HistoryOptions], Awaitable[None]]) -> None:
         """Append invariant history; a failure is reported, never raised (the outcome already happened)."""
-        if not self._policy.invariants:
+        if not enabled:
             return
         o = self._invariant_options
         try:
@@ -1563,9 +1746,10 @@ class Gate:
         if ex.history is not None:
             h = ex.history
             await self._remember(
+                True,
                 lambda o: append_history_event(
                     env.store, h.scopes, h.event, ok=ok, now=env.clock.now(), ids=self._ids, options=o
-                )
+                ),
             )
         await self._executed_receipt(env, ex, ok, error_type)
         return out
@@ -1657,6 +1841,14 @@ class Gate:
             entry["granted_digest"] = a.granted_digest
         return entry
 
+    async def _after_recording(self, approval_id: str) -> None:
+        """Wait (briefly, in real time) for a respond in this process to finish writing its receipts."""
+        loop = asyncio.get_running_loop()
+        for fut in list(self._recording.get(approval_id, ())):
+            if fut.get_loop() is loop and not fut.done():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(fut), 5)
+
     async def _finalize(self, env: _Env, a: Approval) -> None:
         """After every terminal transition: receipt, grants, hooks, channel updates. Hooks never change outcomes."""
         if not is_terminal(a.status):
@@ -1687,6 +1879,10 @@ class Gate:
                 self._report(err)
 
     def _track(self, coro: Coroutine[Any, Any, None]) -> None:
+        handoff = _BACKGROUND.get()
+        if handoff is not None:
+            handoff(coro)
+            return
         task = asyncio.ensure_future(coro)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
@@ -1777,6 +1973,13 @@ class Gate:
             a = await self._load(env, approval_id)
             if a is None:
                 return RespondResult("not_found")
+            # Membership, edits and re-evaluation use the policy of the approval's own tenant.
+            if self._policy is None and not (env.resolved and env.tenant == a.tenant):
+                try:
+                    env = await self._env_for(a.tenant)
+                except _PolicyUnavailable as e:
+                    err = self._policy_unavailable(e)
+                    return RespondResult("rejected", a, code=err.code, message=err.message)
             fields = given.model_dump()
             fields.update(id=review_id, by=given.by, digest=given.digest or a.target_digest)
             if via is not None:
@@ -1791,7 +1994,7 @@ class Gate:
                     edited = a.action.model_copy(update={"args": f.args})
                     digest = action_digest(edited, f.digest, a.bound_paths, a.nonce)
                     d = self._evaluate_with(
-                        edited, await self._facts(env, edited, _Frozen(edited, f, digest, a.nonce, a.bound_paths))
+                        env, edited, await self._facts(env, edited, _Frozen(edited, f, digest, a.nonce, a.bound_paths))
                     )
                     edit = EditCheck(
                         args=f.args, digest=digest, effect=d.effect, requirements=d.requirements, reason=d.reason
@@ -1801,11 +2004,11 @@ class Gate:
                         "rejected", a, code="hitl.invalid_args", message=f"Edited args are not valid JSON: {e.message}"
                     )
             actor_id = a.action.actor.id if a.action.actor is not None else None
-            host_reviewed = self._host_reviewed()
+            host_reviewed = self._host_reviewed(env)
             ctx = ReviewContext(
                 now=env.clock.now(),
                 use_by_ms=self._use_by_ms(a),
-                approvers=self._policy.approvers,
+                approvers=env.policy.approvers,
                 default_channel=(ch.name if (ch := self._default_channel_obj()) is not None else None),
                 code_approvers=frozenset(self._approvers),
                 reviewer_identity=await self._identity(review.by),
@@ -1832,12 +2035,24 @@ class Gate:
             if outcome.kind == "rejected":
                 await self._receipt(env, self._response_entry(a, review, outcome.code), required=False)
                 return RespondResult("rejected", outcome.approval, code=outcome.code, message=outcome.message)
-            out = await self._io(env.store.update(outcome.approval, a.version))
-            if isinstance(out, Conflict):
-                continue
-            await self._receipt(env, self._response_entry(out, review), required=False)
-            if outcome.decided:
-                await self._finalize(env, out)
+            # A consume in this process that sees the new status lets these receipts land first, so the chain reads
+            # approval_response, approval_decided, then the consume.
+            recording: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._recording.setdefault(approval_id, []).append(recording)
+            try:
+                out = await self._io(env.store.update(outcome.approval, a.version))
+                if isinstance(out, Conflict):
+                    continue
+                await self._receipt(env, self._response_entry(out, review), required=False)
+                if outcome.decided:
+                    await self._finalize(env, out)
+            finally:
+                recording.set_result(None)
+                pending = self._recording.get(approval_id, [])
+                if recording in pending:
+                    pending.remove(recording)
+                if not pending:
+                    self._recording.pop(approval_id, None)
             return RespondResult("accepted", out, decided=outcome.decided)
         latest = await self._load(env, approval_id)
         if latest is None:
@@ -1851,6 +2066,7 @@ class Gate:
         entry: dict[str, Any] = {
             "kind": "approval_response",
             "approval_id": a.id,
+            **({"tenant": a.tenant} if a.tenant is not None else {}),
             "review_id": r.id,
             "answer": r.answer,
             "by": r.by,
@@ -1866,17 +2082,17 @@ class Gate:
             entry["status"] = a.status
         return entry
 
-    def _host_reviewed(self) -> frozenset[str]:
+    def _host_reviewed(self, env: _Env) -> frozenset[str]:
         if self._reviewer is None:
             return frozenset()
-        return frozenset(a.name for a in self._policy.approvers.values() if a.permission is not None or bool(a.members))
+        return frozenset(a.name for a in env.policy.approvers.values() if a.permission is not None or bool(a.members))
 
     async def _ask_reviewer(self, env: _Env, name: str, identity: str, approval: Approval) -> bool:
         """The host reviewer's yes; an error, timeout or anything but ``True`` is a no."""
         reviewer = self._reviewer
         if reviewer is None:
             return False
-        spec = self._policy.approvers.get(name)
+        spec = env.policy.approvers.get(name)
         ref = ApproverRef(
             name=name,
             permission=spec.permission if spec is not None else None,
@@ -2018,7 +2234,12 @@ class Gate:
             if ctx:
                 action["context"] = ctx
             known = {"wait", "key", "adapter", "scope", "consume", "resume", "trace", "sink"}
-            auth = await self.authorize(action, input_schema=schema, **{k: v for k, v in per.items() if k in known})
+            opts = {k: v for k, v in per.items() if k in known}
+            # Middlewares run inside the tool's recording span, so the open span is the ``tool_call`` event.
+            span_id = current_span_id()
+            if span_id is not None and "tool_call_id" not in opts:
+                opts["tool_call_id"] = span_id
+            auth = await self.authorize(action, input_schema=schema, **opts)
             auth.raise_for_status()
             try:
                 result = await next_(auth.args, call.context)
@@ -2115,7 +2336,8 @@ class Gate:
             return _json(500, {"error": "internal"})
 
     def __repr__(self) -> str:
-        return f"Gate(policy={self._policy!r}, store={self._store.name!r}, channels={list(self._channels)!r})"
+        policy = self._policy if self._policy is not None else "<per tenant>"
+        return f"Gate(policy={policy!r}, store={self._store.name!r}, channels={list(self._channels)!r})"
 
 
 @dataclass(slots=True)
@@ -2130,6 +2352,8 @@ class _Opts:
     input_schema: Mapping[str, Any] | None
     create: bool = True
     execution_key: str | None = None
+    tool_call_id: str | None = None
+    """The caller's tool call id (never the ambient span): the guarded event id for ``same: $.call_id``."""
     span: SpanLike = NOOP
     limit_tries: int = 0
 
@@ -2222,15 +2446,69 @@ class _Decorator:
 
 
 def _drained(gate: Gate, coro: Coroutine[Any, Any, R]) -> R:
-    """Run ``coro`` and then the hook retries it started, on the same loop, so none is cut off when it closes."""
+    """Run ``coro`` from sync code. Hook retries it starts move to the SyncGate's background loop, so the call
+    returns after the first attempt and the retries outlive the call's own loop."""
 
     async def run() -> R:
-        try:
-            return await coro
-        finally:
-            await gate.idle()
+        _BACKGROUND.set(gate.sync._submit)  # pyright: ignore[reportPrivateUsage]
+        return await coro
 
     return run_sync(run())
+
+
+class _BackgroundLoop:
+    """One daemon thread running an event loop, started on first use, for retries begun by sync calls."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._futures: set[concurrent.futures.Future[None]] = set()
+
+    def submit(self, coro: Coroutine[Any, Any, None]) -> None:
+        with self._lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                thread = threading.Thread(target=loop.run_forever, name="viewport-hitl-retries", daemon=True)
+                thread.start()
+                self._loop, self._thread = loop, thread
+                atexit.register(_drain_at_exit, weakref.ref(self))
+            fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            self._futures.add(fut)
+        fut.add_done_callback(self._futures.discard)
+
+    def idle(self, timeout: float | None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with self._lock:
+                pending = [f for f in self._futures if not f.done()]
+                loop = self._loop
+            if not pending:
+                return True
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            if loop is not None:
+                # Wake the loop: a FakeClock advanced from another thread resolves sleepers without waking it.
+                loop.call_soon_threadsafe(lambda: None)
+            concurrent.futures.wait(pending, timeout=0.01)
+
+    def close(self) -> None:
+        with self._lock:
+            loop, thread = self._loop, self._thread
+            self._loop = self._thread = None
+            futures = list(self._futures)
+        for f in futures:
+            f.cancel()
+        if loop is not None and thread is not None:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+            loop.close()
+
+
+def _drain_at_exit(ref: weakref.ref[_BackgroundLoop]) -> None:
+    bg = ref()
+    if bg is not None:
+        bg.idle(timeout=2.0)
 
 
 class SyncGrants:
@@ -2247,8 +2525,9 @@ class SyncGrants:
 
 
 class SyncGate:
-    """Blocking forms of every async gate operation, for sync code (Flask handlers, scripts, workers). Forms that can
-    decide an approval also finish any ``on_decided`` retries they started before returning (at-least-once).
+    """Blocking forms of every async gate operation, for sync code (Flask handlers, scripts, workers). An
+    ``on_decided`` hook's first attempt runs inline; its retries run on one background daemon thread (started on
+    first use) so a sync ``respond`` never blocks on a failing hook. ``idle()`` drains them, ``close()`` stops it.
 
     A sync host that executes durably passes ``execution_key`` (or ``adapter`` plus a ``call_id``) to ``redeem``
     or ``authorize``, executes, then settles from any process sharing the store::
@@ -2261,11 +2540,16 @@ class SyncGate:
 
     def __init__(self, gate: Gate) -> None:
         self._gate = gate
+        self._background = _BackgroundLoop()
         self.grants = SyncGrants(gate)
         """``gate.sync.grants.revoke(grant_id)`` and ``gate.sync.grants.list(action)``."""
 
     def evaluate(self, action: Action | Mapping[str, Any]) -> Decision:
         return run_sync(self._gate.evaluate(action))
+
+    def policy_for(self, tenant: str | None = None) -> Policy:
+        """``gate.policy_for``: the policy in force for ``tenant``."""
+        return run_sync(self._gate.policy_for(tenant))
 
     def authorize(self, action: Action | Mapping[str, Any], **options: Any) -> Authorization:  # noqa: ANN401
         """``gate.authorize`` with the same keyword options."""
@@ -2338,9 +2622,17 @@ class SyncGate:
     def sweep(self, limit: int = 500) -> int:
         return _drained(self._gate, self._gate.sweep(limit))
 
-    def idle(self) -> None:
-        """``gate.idle``. Sync forms already finish the hook retries they start before returning."""
-        run_sync(self._gate.idle())
+    def _submit(self, coro: Coroutine[Any, Any, None]) -> None:
+        self._background.submit(coro)
+
+    def idle(self, timeout: float | None = None) -> bool:
+        """Wait for hook retries started by sync calls (seconds; None: no bound). True when none is left. With a
+        FakeClock, advance it first: retries sleep on it. At exit, retries get a short bound (2s)."""
+        return self._background.idle(timeout)
+
+    def close(self) -> None:
+        """Stop the background retry loop, cancelling retries still waiting. Sync calls after it start a new one."""
+        self._background.close()
 
 
 __all__ = [
@@ -2354,6 +2646,7 @@ __all__ = [
     "IdentityResolver",
     "InvariantOptions",
     "PolicyInfo",
+    "PolicyResolver",
     "Reviewer",
     "Scorer",
     "SyncGate",

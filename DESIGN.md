@@ -1264,6 +1264,14 @@ Recorded here because the build found better shapes than the design text; each k
     (deduplicated by adapter, scope, tool, call id and status); `tool_call_id` comes from core `currentSpanId()`.
 
 
+14. Scope cuts found while documenting (v0.1 docs describe only what exists): receipts `include_args` /
+    `args_jcs` move to v0.2; `receipts verify --public-key` and signed checkpoints are v0.2 (as planned); timed
+    escalation (`escalate:`) is validated and reserved, not active; `init --tools` takes a file, not a module;
+    Python `openai_agents.require_approval(gate)` is not built because the SDK's local MCP `require_approval`
+    callable never sees args or a call id (pass MCP tools through `tools(gate, ...)` instead), and a Python hosted-MCP
+    `on_approval` is v0.2. The CLI one-off form is `npx @viewportai/hitl <command>`; it works from a packed tarball
+    once `@viewportai/core` is a published version (today a `link:` dependency).
+
 ## Durable execution (Harrison feedback, Nov 25; additive)
 
 Durable runtimes (DBOS, LangGraph, Temporal) run each step at least once and recover in other processes. HITL
@@ -1388,9 +1396,10 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (85 tests)
 - [x] Durable execution D1-D4: TS + Python, durable vectors 0 divergence; Harrison acceptance: CR-HITL-1 recovery and CR-HITL-3 pass at HEAD (settle needs gate.sync.settle + Harrison settle step)
 - [x] CR-HITL-4 (TS): explain --usage, facts in tests
-- [ ] Harrison backlog: CR-HITL-4, 6, 7, 9
-- [ ] Console H1-H8 (as decided above; webhook `by` namespacing is a security fix, do first)
-- [ ] Examples (no keys) both languages
-- [ ] README quickstarts, docs/ (index, quickstart, concepts, guides >= 2, reference), CHANGELOG
+- [x] CR-HITL-4 (both), CR-HITL-6 tenancy (TS; Python in progress)
+- [ ] CR-HITL-7 previewer, CR-HITL-9 benchmark (v0.1 if time)
+- [x] Console H1-H8 in TS (414 tests, 91.8%); Python port in progress. Note: TS `ReceiptAction | string` widening for `operator_action`
+- [x] Examples (no keys) both languages: 20 examples (`make examples` green)
+- [ ] README quickstarts, docs/ (index, quickstart, 8 concepts, 5 guides, 4 reference; `make docs` green); still to document: durable execution, tenancy, Console channel
 - [ ] Adversarial review (security focus) clean, re-reviewed
 - [ ] `make check` green

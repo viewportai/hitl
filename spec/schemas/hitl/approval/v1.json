@@ -164,7 +164,12 @@
       ]
     },
     "edits": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Whether approvers may edit: the rule allows it and either nothing was redacted or the rule says edits: redacted"
+    },
+    "redacted": {
+      "type": "boolean",
+      "description": "The redact hook changed the stored args, so channels show redacted args (Console H6)"
     },
     "bound_paths": {
       "type": "array",

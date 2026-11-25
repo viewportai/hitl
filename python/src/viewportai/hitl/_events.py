@@ -18,6 +18,7 @@ def emit_approval(
     decision: Decision,
     approval: Approval | None,
     call_id: str | None = None,
+    tenant: str | None = None,
     tool_call_id: str | None = None,
     wait_ms: float | None = None,
     sink: SinkLike | None = None,
@@ -35,6 +36,8 @@ def emit_approval(
         event["decided_by"] = (approval.decided_by if approval is not None else None) or "policy"
     if call_id is not None:
         event["call_id"] = call_id
+    if tenant is not None:
+        event["tenant"] = tenant
     if tool_call_id is not None:
         event["tool_call_id"] = tool_call_id
     if approval is not None:

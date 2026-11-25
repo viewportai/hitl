@@ -1,0 +1,93 @@
+---
+title: Durable execution
+description: Execution keys, settle from any process, release of unsettled work, and what every operation does when a durable runtime runs it twice.
+---
+
+Durable runtimes (DBOS, Temporal, LangGraph with a checkpointer) run each step **at least once** and may recover a
+step in another process. The gate never assumes one run is one process: everything a step needs to finish lives in
+the store, reachable by a key.
+
+The example below runs three "processes" (three gates on one SQLite file, sharing one clock) through one invoice.
+
+<include lang="yaml" meta='title="policies/invoices.yaml"'>../../examples/python/durable-settle/policies/invoices.yaml</include>
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#process</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#process</include>
+
+## Execution keys
+
+`authorize(action, execution_key=k)` / `authorize(action, { executionKey: k })` (also on `redeem`) records an
+**execution** under `k` when it consumes: the action digest, the limit reservations it made, and whether it has been
+settled. Use your runtime's stable step identity (`workflow_id:step_id`) as the key.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#crash-before-effect</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#crash-before-effect</include>
+
+The step runs again in another process. The same key and the same action return the same granted `Authorization`
+(`consumed: true`): nothing is reserved twice and the single-use check does not refuse it.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#recover</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#recover</include>
+
+The same key with a different action is refused, so a key always names exactly one action:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#mismatch</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#mismatch</include>
+
+Without an explicit key, the gate generates one; adapters derive `<adapter>:<scope>:<call_id>:<action_digest>`, so a
+framework re-firing the same tool call before it settles gets the same grant, and a replay after it settled is
+refused (`hitl.already_used`). `Authorization.execution_key` / `executionKey` is the key in use: effects that can
+run twice across a crash should key their own idempotency on it.
+
+## Settle
+
+`gate.settle(k, ok=True)` / `gate.settle(k, { ok: true })` commits the reservations (or releases them when
+`ok=False`), appends invariant history and writes the `executed` receipt, **exactly once**, from any process that
+shares the store. It returns the execution and `changed`, false when it was already settled. An unknown key raises
+`hitl.unknown_execution`. `Authorization.succeeded()` and `failed()` call it for you.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#settle</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#settle</include>
+
+## Unsettled work
+
+An execution nobody settles keeps its reservations until `reservation_ttl` (15 minutes by default). After that,
+`sweep()` releases them and records `executed` with `error_type: "hitl.unsettled"`.
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#sweep</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#sweep</include>
+
+The example then checks the accounting: the invoice that ran twice counted once against the daily limit, the orphan
+was released, and there is exactly one `executed` receipt per execution.
+
+## What a repeat does
+
+| Operation | Runs twice | Made safe by |
+|---|---|---|
+| `authorize` (evaluate, create the approval, deliver) | Same approval; deliveries recorded and not repeated | Idempotency key: caller `key` or `adapter:scope:call_id`, plus the action digest |
+| `authorize(consume=True)` / `redeem` | Same granted Authorization; no second reservation | `execution_key` |
+| `settle` | No-op after the first | `execution_key` |
+| `respond` | `duplicate`, never a second transition | Review id (Slack action id, `webhook-id`, link token id) |
+| `cancel` | Returns the terminal approval | Approval id and compare-and-set on `version` |
+| `sweep` | Changes nothing twice | Compare-and-set on approvals and executions |
+| Channel delivery | Skipped when already recorded for that channel | Approval id and channel name |
+| `on_decided` hooks | Retried with backoff on the gate's clock (`hook_retry` / `hookRetry`, default 5 attempts); then `hitl.hook_failed` | Approval id: hooks must be idempotent, and the shipped resumers are |
+| Receipt append | A retry after a lost acknowledgement finds the landed entry | Receipt id |
+| Approval events | Deduplicated per adapter, scope, tool, call id and status in one process | Event id |
+
+Hook retries live in the process: a crash between a decision and its hook loses the retry in this release. Hosts that
+need more call `sweep()` and resume from `pending()` or `get()`. Wait for in-flight retries before shutting down with
+`await gate.idle()` (both languages; `gate.sync.idle(timeout)` from sync Python code).
+
+## Deterministic ids
+
+`ids=` takes core's `IdGenerator`. Seed it from your execution identity so approvals, receipts and events created on
+a retried step get the same ids.
+
+## Testing your setup
+
+`durable_contract(make_gate, make_store=...)` in `viewportai.hitl.testing` and
+`durableContract(name, makeGate, { makeStore })` in `@viewportai/hitl/testing` inject crashes before, between and
+after consume, effect and settle (a fresh gate on the same store models a new process) and assert: the effect is
+granted on recovery, reservations are committed exactly once, exactly one `executed` receipt, nothing leaks after
+`sweep()`. Run it against your store and your gate factory.

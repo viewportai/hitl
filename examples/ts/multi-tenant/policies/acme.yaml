@@ -1,0 +1,12 @@
+# Acme: refunds up to $50 run on their own; larger ones need Acme's finance lead.
+approvers:
+  finance:
+    channel: desk
+    members: ["desk:acme-dana"]
+rules:
+  refunds: { allow: issue_refund }
+  large-refunds:
+    ask: issue_refund
+    when: { args: { amount: { gt: 50 } } }
+    approver: finance
+    reason: Acme refunds over $50 need finance

@@ -21,6 +21,8 @@ export interface ApprovalRequest {
   approver: string;
   to: string | null;
   edits: boolean;
+  /** The `redact` hook changed the args shown here (Console H6). Always set by the gate; never offer edits unless `edits`. */
+  redacted?: boolean;
   answers: readonly ("approve" | "deny")[];
   /** Signed response links by answer, when a `web` channel is configured. */
   links?: Readonly<Record<string, string>>;
@@ -49,6 +51,36 @@ export interface Channel {
   receiver?(): Receiver;
   /** Signed response links for a request (the `web` channel); the gate adds them to every other delivery. */
   links?(request: ApprovalRequest): Promise<Record<string, string>>;
+  /**
+   * Status pull (Console H7): ask the far side for answers it holds for one delivery, in case a callback was lost.
+   * Returns authenticated reviews, each with a stable `id` (the same id its callback would carry, so a review that
+   * arrives both ways counts once); reviews without an id are ignored. Used by the wait loop and `sweep()`.
+   */
+  status?(query: StatusQuery, ctx: DeliveryContext): Promise<readonly ReviewInput[]>;
+}
+
+/** What `Channel.status` is asked about. */
+export interface StatusQuery {
+  approval_id: string;
+  /** The digest reviews must bind to. */
+  digest: string;
+  delivery: Delivery;
+}
+
+/** The status document `gate.webhooks()` serves at `GET <channel>/approvals/<id>` (Console H7). No args. */
+export interface ApprovalStatusDoc {
+  approval_id: string;
+  status: Approval["status"];
+  version: number;
+  tenant: string | null;
+  tool: string;
+  digest: string;
+  requested_at: string;
+  expires_at: string;
+  decided_at: string | null;
+  decided_by: string | null;
+  message: string | null;
+  requirements: { approver: string; quorum: number; satisfied: boolean }[];
 }
 
 /** The raw inbound request a receiver verifies. The body is exactly what arrived: signatures cover it. */
@@ -90,6 +122,13 @@ export interface Receiver {
   parse(verified: Verified): Promise<Inbound>;
   /** Render the outcome for the caller (default: JSON `{ status }`). */
   reply?(result: RespondResult, verified: Verified): InboundResponse | Promise<InboundResponse>;
+  /**
+   * Authenticate a status read, `GET <channel>/approvals/<id>` (Console H7). Absent: the channel serves no status.
+   * Unauthenticated requests get 401 and never any data.
+   */
+  verifyStatus?(req: InboundRequest, approvalId: string, now: number): Promise<Verified | Rejected>;
+  /** Render (and sign) the status document. Default: plain JSON `{ type: "approval.status", data }`. */
+  statusReply?(status: ApprovalStatusDoc, verified: Verified): InboundResponse | Promise<InboundResponse>;
 }
 
 export type RespondResult =

@@ -250,7 +250,15 @@
           ]
         },
         "edits": {
-          "type": "boolean"
+          "description": "Approvers may edit the args. false (default), true (refused when the request's args were redacted), or redacted (allowed even over redacted args)",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "const": "redacted"
+            }
+          ]
         }
       }
     },

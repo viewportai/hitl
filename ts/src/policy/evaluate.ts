@@ -39,6 +39,8 @@ export interface DecisionData {
   /** Applied ask rules that carry a limit: grants never bypass them. */
   limited: string[];
   edits: boolean;
+  /** Every applied ask rule says `edits: redacted`: edits stay allowed over redacted args. */
+  edits_redacted?: boolean;
   timeout_ms: number | null;
   on_timeout: "deny" | "allow";
 }
@@ -53,6 +55,7 @@ export class Decision implements DecisionData {
   readonly policy_digest: string;
   readonly limited: string[];
   readonly edits: boolean;
+  readonly edits_redacted: boolean;
   readonly timeout_ms: number | null;
   readonly on_timeout: "deny" | "allow";
   readonly trace: readonly RuleTrace[];
@@ -66,6 +69,7 @@ export class Decision implements DecisionData {
     this.policy_digest = data.policy_digest;
     this.limited = data.limited;
     this.edits = data.edits;
+    this.edits_redacted = data.edits && data.edits_redacted === true;
     this.timeout_ms = data.timeout_ms;
     this.on_timeout = data.on_timeout;
     this.trace = trace;
@@ -106,6 +110,7 @@ export class Decision implements DecisionData {
       policy_digest: this.policy_digest,
       limited: this.limited,
       edits: this.edits,
+      ...(this.edits_redacted ? { edits_redacted: true } : {}),
       timeout_ms: this.timeout_ms,
       on_timeout: this.on_timeout,
       trace: this.trace,
@@ -252,6 +257,7 @@ export function evaluatePolicy(
   let requirements: Requirement[] = [];
   let limited: string[] = [];
   let edits = false;
+  let editsRedacted = false;
   let timeoutMs: number | null = null;
   let onTimeout: "deny" | "allow" = "deny";
   if (effect === "ask") {
@@ -280,6 +286,7 @@ export function evaluatePolicy(
       onTimeouts.push(spec?.onTimeout ?? "deny");
     }
     edits = asks.length > 0 && asks.every((r) => r.edits);
+    editsRedacted = edits && asks.every((r) => r.editsRedacted === true);
     timeoutMs = timeouts.length > 0 ? Math.min(...timeouts) : null;
     onTimeout = onTimeouts.length > 0 && onTimeouts.every((o) => o === "allow") ? "allow" : "deny";
 
@@ -320,6 +327,7 @@ export function evaluatePolicy(
       policy_digest: policy.digest,
       limited,
       edits,
+      ...(editsRedacted ? { edits_redacted: true } : {}),
       timeout_ms: timeoutMs,
       on_timeout: onTimeout,
     },
@@ -415,6 +423,7 @@ export function applyInvariants(
         reason: fromAllow ? reason(first) : base.reason,
         requirements: fromAllow ? requirements : [...base.requirements, ...requirements],
         edits: fromAllow ? false : base.edits,
+        edits_redacted: fromAllow ? false : base.edits_redacted,
         timeout_ms: fromAllow
           ? timeout
           : base.timeout_ms === null

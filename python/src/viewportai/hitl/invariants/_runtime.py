@@ -179,7 +179,9 @@ async def _record(
         )
 
 
-def history_for(invariants: Sequence[CompiledInvariant], action: Action) -> tuple[list[str], EventDoc] | None:
+def history_for(
+    invariants: Sequence[CompiledInvariant], action: Action, tool_call_id: str | None = None
+) -> tuple[list[str], EventDoc] | None:
     """What to remember about this action when it executes: its look-back scopes and projected event (no ``ok``)."""
     kinds = _look_back_scopes(invariants)
     if not kinds:
@@ -196,6 +198,8 @@ def history_for(invariants: Sequence[CompiledInvariant], action: Action) -> tupl
     else:
         projected = {}
     event: EventDoc = {"type": "tool_call", "tool_name": action.tool}
+    if tool_call_id is not None:
+        event["id"] = tool_call_id
     if action.call_id is not None:
         event["call_id"] = action.call_id
     event["args"] = projected
@@ -262,6 +266,7 @@ async def record_approval(
     now: float,
     ids: IdGenerator,
     options: HistoryOptions,
+    tool_call_id: str | None = None,
 ) -> None:
     """Remember an approval outcome (``allowed``, ``approved``, ``denied``, ``expired``, ``cancelled``) for a call."""
     if status == "pending":
@@ -273,6 +278,8 @@ async def record_approval(
     event: EventDoc = {"type": "approval", "tool_name": action.tool}
     if action.call_id is not None:
         event["call_id"] = action.call_id
+    if tool_call_id is not None:
+        event["tool_call_id"] = tool_call_id
     event["status"] = status
     await _record(store, invariants, action, event, now, ids, options)
 

@@ -107,7 +107,13 @@ describe("CR-HITL-6: two tenants on one gate", () => {
 
   it("the resolver runs per call; parses are shared by content, never keyed by tenant", async () => {
     const shared = { rules: { all: { allow: "*" } } };
-    const { gate, calls } = setup({ policyResolver: (t) => (calls.push(t), { ...shared }) });
+    const calls: (string | null)[] = [];
+    const { gate } = setup({
+      policyResolver: (t) => {
+        calls.push(t);
+        return { ...shared };
+      },
+    });
     const p1 = await gate.policyFor("one");
     const p2 = await gate.policyFor("two");
     expect(p1).toBe(p2);

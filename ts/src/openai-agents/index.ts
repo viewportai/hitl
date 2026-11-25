@@ -308,8 +308,12 @@ export async function resume<TAgent extends AnyAgent>(
   return loop(agent, restored, options);
 }
 
-export const isSuspended = (r: unknown): r is Suspended =>
-  typeof r === "object" && r !== null && (r as { status?: unknown }).status === "suspended";
+/** Narrows `run()` / `resume()` results: `if (isSuspended(r)) r.approvals ... else r.finalOutput`. */
+export function isSuspended<TAgent extends AnyAgent>(r: ResultOf<TAgent> | Suspended<TAgent>): r is Suspended<TAgent>;
+export function isSuspended(r: unknown): r is Suspended;
+export function isSuspended(r: unknown): boolean {
+  return typeof r === "object" && r !== null && (r as { status?: unknown }).status === "suspended";
+}
 
 // ---------------------------------------------------------------- hosted MCP
 

@@ -115,6 +115,8 @@ outcome:
 | [approval-expires](./examples/python/approval-expires/main.py) | A 4 hour approval expires on a fake clock, in wait and suspend mode |
 | [grants-and-edits](./examples/python/grants-and-edits/main.py) | An approver edits the args and grants "always allow"; a deny rule still wins |
 | [invariants](./examples/python/invariants/main.py) | One charge per booking, no text without consent |
+| [durable-settle](./examples/python/durable-settle/main.py) | A step crashes and recovers in another process; settled once, counted once |
+| [multi-tenant](./examples/ts/multi-tenant/main.ts) (TS) | Two tenants, two policies, two receipt chains that verify alone |
 | [langgraph](./examples/python/langgraph/main.py), [claude-agent-sdk](./examples/python/claude-agent-sdk/main.py), [openai-agents](./examples/python/openai-agents/main.py), [pydantic-ai](./examples/python/pydantic-ai/main.py), [ai-sdk](./examples/ts/ai-sdk/main.ts) | An agent behind the gate |
 
 TypeScript versions live under [`examples/ts`](./examples/ts).
@@ -122,6 +124,7 @@ TypeScript versions live under [`examples/ts`](./examples/ts).
 ## Documentation
 
 [Quickstart](./docs/quickstart.mdx) · [Concepts](./docs/concepts/actions-and-policies.mdx) ·
+[Durable execution](./docs/concepts/durable-execution.mdx) · [Tenants](./docs/concepts/tenants.mdx) ·
 [Guides](./docs/guides/langgraph.mdx) · [Reference](./docs/reference/gate-api.mdx) · CLI:
 `viewport-hitl` (Python) and `npx @viewportai/hitl` (TypeScript), see [CLI](./docs/reference/cli.mdx).
 

@@ -27,6 +27,7 @@ const README_LANGS = { ts: "ts", typescript: "ts", python: "python", py: "python
 const ONE_LANGUAGE = {
   "ts/ai-sdk": "the Vercel AI SDK is TypeScript only",
   "python/pydantic-ai": "Pydantic AI is Python only",
+  "ts/multi-tenant": "Python has policy_resolver but not yet per-tenant receipt chains or read-only stores",
 };
 
 const problems = [];

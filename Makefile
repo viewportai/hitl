@@ -42,8 +42,14 @@ build-ts:
 build-py:
 	cd python && $(UV) build
 
+# Every example in both languages, keyless (OPENAI_API_KEY, ANTHROPIC_API_KEY and every *_API_KEY unset), after
+# type-checking (TS) and linting (Python) them. TS examples import @viewportai/hitl from ts/dist, so it is rebuilt first.
 examples:
+	cd ts && $(PNPM) exec tsup --silent
 	node scripts/run-examples.mjs
+
+# Docs honesty: code only through <include> of example regions, README blocks equal to their regions, links,
+# frontmatter, meta.json, status label, no em dashes.
 
 docs:
 	node scripts/check-docs.mjs

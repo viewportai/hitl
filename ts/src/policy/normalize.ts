@@ -97,6 +97,8 @@ export interface Rule {
   timeoutMs?: number;
   onTimeout?: "deny" | "allow";
   edits: boolean;
+  /** `edits: redacted`: edits are allowed even when the request's args were redacted (Console H6). */
+  editsRedacted?: boolean;
   /** Set on rules from a tenant overlay (`policies/tenants/<tenant>/`): they apply only to that tenant. */
   tenant?: string;
   source?: Source;
@@ -381,8 +383,8 @@ function normalizeRule(
   const quorum = raw.quorum === undefined ? undefined : positiveInt(issues, raw.quorum, [...path, "quorum"]);
   const timeoutMs = raw.timeout === undefined ? undefined : duration(issues, raw.timeout, [...path, "timeout"]);
   const ot = raw.on_timeout === undefined ? undefined : onTimeout(issues, raw.on_timeout, [...path, "on_timeout"]);
-  if (raw.edits !== undefined && typeof raw.edits !== "boolean")
-    issues.add([...path, "edits"], "type", "expected a boolean");
+  if (raw.edits !== undefined && typeof raw.edits !== "boolean" && raw.edits !== "redacted")
+    issues.add([...path, "edits"], "type", "expected true, false or redacted");
   if (!tools) return undefined;
   const doc: Record<string, unknown> = { [effect]: tools.length === 1 ? tools[0] : tools };
   for (const k of RULE_KEYS) if (k !== effect && raw[k] !== undefined) doc[k] = raw[k];
@@ -400,7 +402,8 @@ function normalizeRule(
     ...(quorum !== undefined ? { quorum } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(ot !== undefined ? { onTimeout: ot } : {}),
-    edits: raw.edits === true,
+    edits: raw.edits === true || raw.edits === "redacted",
+    ...(raw.edits === "redacted" ? { editsRedacted: true } : {}),
     ...(tenant !== undefined ? { tenant } : {}),
     ...(source ? { source } : {}),
     doc: tenant !== undefined ? { ...doc, tenant } : doc,

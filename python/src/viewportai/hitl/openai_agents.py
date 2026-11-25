@@ -22,7 +22,7 @@ import dataclasses
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, TypeAlias, TypedDict, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Final, Generic, Literal, TypeAlias, TypedDict, TypeGuard, TypeVar, overload
 
 from agents import (
     Agent,
@@ -278,7 +278,8 @@ class Suspended(Generic[TContext]):
     status: Literal["suspended"] = "suspended"
 
 
-def is_suspended(value: object) -> bool:
+def is_suspended(value: object) -> TypeGuard[Suspended[Any]]:
+    """Narrows ``run()`` / ``resume()`` results: ``if is_suspended(r): r.approvals ... else: r.final_output``."""
     return isinstance(value, Suspended)
 
 

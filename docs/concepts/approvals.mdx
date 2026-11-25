@@ -33,6 +33,23 @@ every answer as a **Review**.
 `respond` returns a value, never an exception for these outcomes: `accepted`, `duplicate`, `conflict`, `rejected`
 or `not_found`.
 
+## Who may answer
+
+`members` on an approver is either a list of identities (`["slack:U01ABC"]`) or `{ permission: "<name>" }`, which
+hands the decision to your app: give the gate a **reviewer**, `reviewer=fn` / `{ reviewer: fn }`, called as
+`fn(approver, identity, approval)` where `approver` is `{ name, permission, members }`. It returns true or false, sync
+or async.
+
+- With a list, a review needs list membership and, when a reviewer is set, the reviewer's yes.
+- With a permission, the reviewer decides. A permission without a reviewer is a `PolicyError` when the gate is built,
+  never a runtime allow.
+- A reviewer that throws or times out (`reviewer_timeout_ms` / `reviewerTimeoutMs`, 5 s) rejects the review
+  (`hitl.not_a_member`).
+- Self-approval, digest and expiry checks run first, inside the gate.
+
+Each review records which requirement it satisfied (`eligible_for`), so a person who belongs to two approvers is
+counted where they were eligible.
+
 ## Wait and suspend
 
 **Wait** (the gate default): the call creates the approval, delivers it and waits for a terminal status. The answer
@@ -75,11 +92,30 @@ the policy evaluates it, and the tool runs with exactly the edited arguments, ne
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit</include>
 
+When the request shown to approvers was redacted (the gate's `redact` hook changed the args), the request carries
+`redacted: true` and edits are refused (`hitl.edits_redacted`, recorded on the receipt chain, the approval stays
+open): an approver cannot rewrite fields they cannot see. A rule opts in with `edits: redacted`. (TypeScript in this
+release; Python marks requests `redacted` and does not yet accept `edits: redacted`.)
+
 An edit cannot escape the policy. If the edited arguments hit a `deny` rule, the approval is denied; if they need
 another approver, it stays `pending` until that approver answers.
 
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit-escapes</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit-escapes</include>
+
+## Redeem
+
+Adapters with a native approval step use `gate.redeem(action)` as their execution-time check. It consumes an
+approval that already exists for this exact action and never creates one: arguments changed after approval are
+refused with `hitl.not_approved`, without a new pending approval and without notifying anyone. Allowed actions still
+pass and reserve limits.
+
+## Events
+
+Each gated action emits `approval` events to the ambient sink (or the gate's `sink`): `allowed` or `denied` at once,
+`pending` when a call suspends (with `approval_id`, `decision: ask`, `rules` and `reason`), and the terminal status
+when it resumes, under the same `approval_id`. One ask yields at most one `pending` and one terminal event. Viewport
+Evals reads the same events from trajectories: "asked" means `decision: ask`.
 
 ## Expiry
 

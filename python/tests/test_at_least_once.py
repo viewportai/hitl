@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -99,20 +100,69 @@ async def test_hooks_give_up_after_bounded_attempts_and_report_hook_failed() -> 
     assert errors[0].details == {"approval_id": "apr_1", "attempts": 3}
 
 
-def test_sync_forms_finish_hook_retries_before_returning() -> None:
+def test_a_sync_respond_returns_after_the_first_attempt_and_retries_in_the_background() -> None:
+    clock = FakeClock(T0)
     calls: list[str] = []
+    failures = [2]
 
     def hook(a: hitl.Approval) -> None:
         calls.append(a.id)
-        if len(calls) == 1:
-            raise RuntimeError("once")
+        if failures[0] > 0:
+            failures[0] -= 1
+            raise RuntimeError("webhook down")
 
-    gate = hitl.Gate(POLICY, channels=[Inbox()], on_decided=hook, hook_retry=hitl.HookRetry(backoff="1ms"))
+    gate = hitl.Gate(POLICY, clock=clock, ids=SequentialIds(), channels=[Inbox()], on_decided=hook)
+    try:
+        p = gate.sync.authorize(refund(900), wait=False)
+        assert p.approval is not None
+        gate.sync.respond(p.approval.id, hitl.approve(by="inbox:dana"))
+        assert calls == ["apr_1"], "the first attempt is inline; the call does not wait for retries"
+        assert gate.sync.idle(timeout=0.05) is False, "the retry sleeps on the fake clock"
+        for step in (1000, 2000):
+            seen = len(calls)
+            while clock.pending == 0:
+                time.sleep(0.001)
+            clock.advance(step)
+            deadline = time.monotonic() + 5
+            while len(calls) == seen and time.monotonic() < deadline:
+                gate.sync.idle(timeout=0.01)
+        assert gate.sync.idle(timeout=5) is True
+        assert calls == ["apr_1", "apr_1", "apr_1"]
+    finally:
+        gate.sync.close()
+
+
+def test_sync_retries_report_hook_failed_and_close_stops_the_loop() -> None:
+    clock = FakeClock(T0)
+    errors: list[hitl.HitlError] = []
+
+    def bad(_: hitl.Approval) -> None:
+        raise RuntimeError("always")
+
+    gate = hitl.Gate(
+        POLICY,
+        clock=clock,
+        ids=SequentialIds(),
+        channels=[Inbox()],
+        on_decided=bad,
+        hook_retry=hitl.HookRetry(attempts=2, backoff="1s"),
+        on_error=errors.append,
+    )
     p = gate.sync.authorize(refund(900), wait=False)
     assert p.approval is not None
     gate.sync.respond(p.approval.id, hitl.approve(by="inbox:dana"))
-    assert calls == [p.approval.id, p.approval.id]
-    gate.sync.idle()
+    while clock.pending == 0:
+        time.sleep(0.001)
+    clock.advance(1000)
+    assert gate.sync.idle(timeout=5) is True
+    assert [e.code for e in errors] == ["hitl.hook_failed"]
+    # A retry still waiting is cancelled by close(); a later sync call starts a fresh loop.
+    q = gate.sync.authorize(refund(900, "c2"), wait=False)
+    assert q.approval is not None
+    gate.sync.respond(q.approval.id, hitl.approve(by="inbox:dana"))
+    gate.sync.close()
+    assert gate.sync.idle(timeout=1) is True
+    assert gate.sync.close() is None
 
 
 def test_hook_retry_backoff_is_validated() -> None:

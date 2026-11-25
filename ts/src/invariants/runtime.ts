@@ -150,6 +150,7 @@ async function record(
 export function historyFor(
   invariants: readonly CompiledInvariant[],
   action: Action,
+  toolCallId?: string,
 ): { scopes: string[]; event: EventDoc } | null {
   const kinds = lookBackScopes(invariants);
   if (kinds.length === 0) return null;
@@ -168,6 +169,7 @@ export function historyFor(
     event: {
       type: "tool_call",
       tool_name: action.tool,
+      ...(toolCallId !== undefined ? { id: toolCallId } : {}),
       ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
       args: projected,
     },
@@ -233,6 +235,7 @@ export async function recordApproval(
   now: number,
   ids: IdGenerator,
   options: HistoryOptions,
+  toolCallId?: string,
 ): Promise<void> {
   if (!invariants.some((i) => (i.kind === "after" || i.kind === "not_after") && "approval" in (i.target?.spec ?? {})))
     return;
@@ -244,6 +247,7 @@ export async function recordApproval(
       type: "approval",
       tool_name: action.tool,
       ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
+      ...(toolCallId !== undefined ? { tool_call_id: toolCallId } : {}),
       status,
     },
     now,

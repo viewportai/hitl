@@ -114,6 +114,8 @@ export interface GateOptions {
     /** A policy allow counts as this call's `allowed` approval outcome. Default true. */
     ownApprovals?: boolean;
   };
+  /** How often a waiting approval pulls status from channels that support it (`Channel.status`). Default `30s`. */
+  statusInterval?: string;
   /** Wait-mode polling bounds when the store cannot push. */
   pollMs?: { min: number; max: number };
 }
@@ -227,6 +229,7 @@ const OPTION_KEYS = new Set([
   "defaultTimeout",
   "reservationTtl",
   "pollMs",
+  "statusInterval",
   "default",
 ]);
 

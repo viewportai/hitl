@@ -14,7 +14,9 @@ snake_case), shorthand, or a `Policy`.
 
 | Python | TypeScript | Default | Meaning |
 |---|---|---|---|
-| `store` | `store` | memory | Approvals, limits, grants, history ([Stores](../concepts/stores)) |
+| `policy_resolver` | `policyResolver` | none | `fn(tenant)` returns the tenant's policy; instead of a fixed policy ([Tenants](../concepts/tenants)) |
+| `policy_resolver_timeout_ms` | `policyResolverTimeoutMs` | 5000 | A slow resolver denies that tenant (`hitl.policy_unavailable`) |
+| `store` | `store` | memory | Approvals, limits, grants, history, executions ([Stores](../concepts/stores)) |
 | `channels` | `channels` | none | Channels referenced by name from approvers |
 | `approvers` | `approvers` | none | Code approvers by the name YAML uses (`auto(...)`, `chain(...)`, `quorum(...)`) |
 | `default_channel` | `defaultChannel` | terminal, else the only channel | Channel of the implicit `default` approver |
@@ -23,11 +25,14 @@ snake_case), shorthand, or a `Policy`.
 | `mode` | `mode` | `"wait"` | `"wait"` or `"suspend"`; adapters pick per call |
 | `default` | `default` | policy's | Overrides the effect when no rule matches |
 | `identities` | `identities` | none | Maps reviewer and actor ids to people, for the self-approval check |
+| `reviewer` | `reviewer` | none | `fn(approver, identity, approval)`: may this identity answer? Required by `members: { permission }` |
+| `reviewer_timeout_ms` | `reviewerTimeoutMs` | 5000 | A reviewer that times out rejects the review |
 | `scorers` | `scorers` | none | Named risk scorers; passing them makes unknown names a load error |
 | `scorer_timeout_ms` | `scorerTimeoutMs` | 1000 | Per scorer. A timeout scores 100 |
 | `redact` | `redact` | none | Runs before args are stored or shown. Digests cover the unredacted args |
 | `deny_message` | `denyMessage` | built in | What to tell the model on refusal |
 | `on_decided` | `onDecided` | none | Called after every terminal transition (also `gate.on_decided(fn)` / `gate.onDecided(fn)`) |
+| `hook_retry` | `hookRetry` | 5 attempts, doubling from 1s | Retries for a failing `on_decided` hook, on the gate's clock |
 | `on_error` | `onError` | none | Errors that cannot fail the call, such as `hitl.receipt_lost` |
 | `logger` | `logger` | silent | Structured logs. Args and results are never logged at info level |
 | `sink` | `sink` | ambient | Where `approval` events go |
@@ -49,11 +54,14 @@ All IO methods are async. Python also has blocking forms under `gate.sync` (`gat
 | `evaluate(action)` | `Decision` | Policy only, with facts loaded from the store |
 | `authorize(action, wait=, key=, consume=, ...)` | `Authorization` | The full lifecycle. Never raises for denied, expired or pending |
 | `redeem(action, ...)` | `Authorization` | Execution wrappers: consume an existing approval, never create one (`hitl.not_approved`) |
+| `settle(key, ok=, error_type=)` / `settle(key, { ok, errorType })` | execution, `changed` | Commit or release an execution's reservations and write `executed`, once, from any process ([Durable execution](../concepts/durable-execution)) |
+| `idle()` | | Waits for background work (hook retries) before shutdown. Python sync code: `gate.sync.idle(timeout)` |
+| `policy_for(tenant)` / `policyFor(tenant)` | `Policy` | The policy a tenant's actions are evaluated with |
 | `respond(approval_id, review)` | `RespondResult` | Record one answer: `accepted`, `duplicate`, `conflict`, `rejected`, `not_found` |
 | `cancel(approval_id, reason)` | `Approval` | Cancel a pending approval |
 | `get(approval_id)` | `Approval` or none | Read one approval (applies expiry) |
-| `pending(...)` | async iterator | Pending approvals |
-| `sweep(limit=500)` | count | Expire overdue approvals |
+| `pending(tenant=, tool=)` | async iterator | Pending approvals, optionally for one tenant or a list |
+| `sweep(limit=500)` | count | Expire overdue approvals, pull missed answers from channels with status, release unsettled executions |
 | `reload()` | `PolicyInfo` | Reload policies; a failed reload keeps the old policy |
 | `scorer(name, fn)` | the gate | Register a risk scorer (a decorator in Python) |
 | `webhooks(base_path=)` | ASGI app / Fetch handler | Inbound handler for every channel ([Channels](../concepts/channels)) |
@@ -64,7 +72,8 @@ All IO methods are async. Python also has blocking forms under `gate.sync` (`gat
 `authorize` options: `wait` (default: the gate's mode), `key` (idempotency key; required in suspend mode without a
 `call_id`), `adapter` and `scope` (for the default key), `consume` (default true; native hooks pass false and the
 execution wrapper consumes), `create` (false only redeems), `resume` (what an adapter needs to resume, stored on the
-approval), `input_schema` / `inputSchema` (args that fail it are denied with `hitl.invalid_args`).
+approval), `input_schema` / `inputSchema` (args that fail it are denied with `hitl.invalid_args`), `execution_key` /
+`executionKey` (the durable key a consume is recorded under).
 
 ## Authorization
 
@@ -76,7 +85,8 @@ approval), `input_schema` / `inputSchema` (args that fail it are denied with `hi
 | `decision`, `approval` | The policy Decision, and the Approval when one was needed |
 | `message`, `code` | What to tell the model on refusal, and the machine reason (`hitl.no_approver`, ...) |
 | `raise_for_status()` / `raiseForStatus()` | Raises `ActionDenied` or `ApprovalPending` when not granted |
-| `succeeded()`, `failed(error)` | After executing: commit or release limit reservations and write the `executed` receipt |
+| `consumed`, `execution_key` / `executionKey` | Whether this call consumed (or re-entered) an execution, and its key for `settle` |
+| `succeeded()`, `failed(error)` | After executing: settle the execution (commit or release reservations, write `executed`) |
 
 Gated functions, tools and adapters call `succeeded` / `failed` for you.
 

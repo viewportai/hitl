@@ -16,6 +16,7 @@ export default defineConfig({
     "slack/index": "src/slack/index.ts",
     "webhook/index": "src/webhook/index.ts",
     "web/index": "src/web/index.ts",
+    "console/index": "src/console/index.ts",
     "crypto/index": "src/crypto/index.ts",
     ...Object.fromEntries(adapters.map((a) => [`${a}/index`, `src/${a}/index.ts`])),
   },

@@ -296,3 +296,110 @@ async def test_history_store_contract_on_sqlite(tmp_path: Any) -> None:
     await (await gate.authorize({"tool": "x", "args": {"k": 1}, **thread("a")})).succeeded()
     assert (await gate.authorize({"tool": "y", "args": {"k": 1}, **thread("b")})).granted
     assert (await gate.authorize({"tool": "y", "args": {"k": 2}, **thread("c")})).status == "denied"
+
+
+# ---------------------------------------------------------------- same: $.call_id against approvals (core rule)
+
+
+def _corr(kind: str, same: Any = "$.call_id") -> Any:
+    return parse_invariants(
+        [
+            {
+                "name": "i",
+                "each": {"tool": "send"},
+                kind: {"approval": {"tool": "send", "status": "approved"}},
+                "same": same,
+            }
+        ]
+    )
+
+
+def _send(**over: Any) -> hitl.Action:
+    return hitl.Action.model_validate({"tool": "send", "args": {"to": "a"}, **over})
+
+
+def _approval(**over: Any) -> dict[str, Any]:
+    return {"type": "approval", "tool_name": "send", "status": "approved", **over}
+
+
+def _status(invs: Any, action: hitl.Action, history: list[Any], **extra: Any) -> str:
+    from viewportai.hitl.invariants import InvariantFacts
+
+    return check_invariants(invs, action, InvariantFacts(history={"thread": history}, **extra))[0].status
+
+
+def test_tool_call_id_correlates_with_the_guarded_event_id() -> None:
+    after = _corr("after")
+    assert _status(after, _send(), [_approval(tool_call_id="t1")], tool_call_id="t1") == "pass"
+    assert _status(after, _send(), [_approval(tool_call_id="t1")], tool_call_id="t2") == "violated"
+    assert _status(after, _send(), [_approval(tool_call_id="t1")]) == "violated"
+    assert _status(after, _send(), [], tool_call_id="t9", self_status="approved") == "pass"
+    # An approval with a call_id never matches a call without one by order.
+    assert _status(after, _send(), [_approval(call_id="c1")]) == "violated"
+
+
+def test_not_after_uses_the_same_correlation_and_other_paths_fail_closed() -> None:
+    not_after = _corr("not_after")
+    assert _status(not_after, _send(call_id="c1"), [_approval(call_id="c1")]) == "violated"
+    assert _status(not_after, _send(call_id="c1"), [_approval(call_id="c2")]) == "pass"
+    both = _corr("after", ["$.call_id", "$.args.to"])
+    assert _status(both, _send(), [_approval(args={"to": "a"})]) == "pass"
+    assert _status(both, _send(), [_approval(args={"to": "b"})]) == "violated"
+    assert _status(both, _send(args={}), [_approval(args={"to": "a"})]) == "violated"
+
+
+def test_calls_correlated_by_id_do_not_consume_id_less_approvals() -> None:
+    history = [
+        _approval(),
+        _approval(call_id="c1"),
+        {"type": "tool_call", "tool_name": "send", "call_id": "c1", "ok": True},
+    ]
+    assert _status(_corr("after"), _send(), history) == "pass"
+
+
+async def test_runtime_without_a_framework_call_id_needs_an_approval_per_call() -> None:
+    """A plain gated tool in a core trace: each call needs its own approval, matched by its tool_call event id."""
+    from viewportai.core import ToolContext, tool, trace
+
+    store = hitl.MemoryStore()
+    asked = [0]
+
+    def answer(_: Any) -> hitl.ReviewInput:
+        asked[0] += 1
+        return hitl.approve()
+
+    gate = hitl.Gate(
+        {
+            "rules": {"sends": {"allow": "send"}},
+            "invariants": [
+                {
+                    "name": "approve each send",
+                    "each": {"tool": "send"},
+                    "after": {"approval": {"tool": "send", "status": "approved"}},
+                    "same": "$.call_id",
+                    "effect": "ask",
+                }
+            ],
+        },
+        store=store,
+        ids=SequentialIds(),
+        context={"thread_id": "t"},
+        approvers=[hitl.auto("default", answer)],
+    )
+
+    @tool
+    async def send() -> str:
+        """Send."""
+        return "sent"
+
+    gated = gate.wrap(send)
+    async with trace() as t:
+        await gated.execute({}, ToolContext())
+        await gated.execute({}, ToolContext())
+    assert asked[0] == 2
+    spans = [e.id for e in t.trajectory.events if e.type == "tool_call"]
+    history = [h.event for h in await store.read_history("-|thread:t")]
+    approvals = [e for e in history if e["type"] == "approval"]
+    assert [e.get("tool_call_id") for e in approvals] == spans
+    assert all("call_id" not in e for e in approvals)
+    assert [e.get("id") for e in history if e["type"] == "tool_call"] == spans

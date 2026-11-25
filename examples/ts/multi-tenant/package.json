@@ -1,0 +1,8 @@
+{
+  "name": "@viewportai/hitl-example-multi-tenant",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@viewportai/hitl": "workspace:*"
+  }
+}

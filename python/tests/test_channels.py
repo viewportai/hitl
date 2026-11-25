@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import io
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 import pytest
@@ -19,7 +19,10 @@ from viewportai.hitl.crypto import sign_slack, verify_standard_webhook
 from viewportai.hitl.slack import escape_mrkdwn, request_blocks
 from viewportai.hitl.webhook import WebhookSender
 
-from .helpers import REFUNDS, gate_with
+from .helpers import REFUNDS, Inbox, gate_with
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 ACTION = {
     "tool": "issue_refund",
@@ -411,3 +414,23 @@ async def test_default_transport_uses_httpx(monkeypatch: pytest.MonkeyPatch) -> 
     assert r.ok and r.json() == {"ok": True}
     assert HttpResponse(500, "nope").json() == {}
     assert render_args({"a": 1}, 1000) == ('{\n  "a": 1\n}', False)
+
+
+async def test_human_to_sets_the_destination_when_the_policy_has_none() -> None:
+    from viewportai.hitl.channel import HttpResponse as PublicResponse
+    from viewportai.hitl.channel import Transport
+
+    assert PublicResponse is HttpResponse
+    inbox = Inbox()
+    gate, _ = gate_with(
+        {"rules": {"r": {"ask": "x", "approver": "ops"}}},
+        approvers=[hitl.human(inbox, to="#ops-approvals", name="ops")],
+    )
+    await gate.authorize({"tool": "x", "call_id": "c1"}, wait=False)
+    assert inbox.requests[0].to == "#ops-approvals"
+
+    async def transport(method: str, url: str, headers: Mapping[str, str], body: str) -> HttpResponse:
+        return HttpResponse(200, "{}")
+
+    t: Transport = transport
+    assert (await t("POST", "https://example.test", {}, "")).ok

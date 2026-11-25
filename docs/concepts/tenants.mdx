@@ -1,0 +1,55 @@
+---
+title: Tenants
+description: One worker, many tenants: per-tenant policies, approvals, limits and grants, one receipt chain per tenant, and tenant-filtered reads.
+---
+
+An action's `tenant` partitions everything the gate keeps: approvals, limits, grants, invariant history and
+idempotency keys. Set it per action (`tenant` on the action) or for a whole gate (`tenant=` / `{ tenant }`).
+
+## A policy per tenant
+
+`policy_resolver=fn` / `{ policyResolver: fn }` resolves the policy for each call from its tenant: `fn(tenant)`
+returns anything a gate accepts as a policy (a path, a folder, a document, a `Policy`), sync or async. Parsed
+policies are cached by content, never by tenant, so a tenant whose policy changes gets the new one on its next call.
+A resolver that throws, returns something invalid or times out (`policy_resolver_timeout_ms` /
+`policyResolverTimeoutMs`, 5 s by default, on the gate's clock) denies **that tenant only**, with
+`hitl.policy_unavailable`. `gate.policy_for(tenant)` / `gate.policyFor(tenant)` returns the resolved policy.
+Approvers and membership come from the approval's own tenant policy.
+
+<include lang="ts" meta='title="main.ts"'>../../examples/ts/multi-tenant/main.ts#gate</include>
+
+<include lang="ts" meta='title="main.ts"'>../../examples/ts/multi-tenant/main.ts#tenants</include>
+
+Channels see the tenant on every request, and `approval` events carry it.
+
+## One receipt chain per tenant
+
+With receipts in the store, each tenant has its own hash chain, with its own sequence and head. Tenants never wait on
+one another's appends, and each chain verifies alone. Actions without a tenant go on the default chain.
+
+<include lang="ts" meta='title="main.ts"'>../../examples/ts/multi-tenant/main.ts#chains</include>
+
+From a shell:
+
+```sh
+npx @viewportai/hitl receipts verify .viewport/hitl.sqlite --chain acme
+```
+
+## Reads for dashboards
+
+- `gate.pending(tenant=...)` and the store's `list({ tenant })` take one tenant, a list, or `null` for tenant-less
+  approvals. The filter runs in the store query, never after fetching.
+- `sqlite(path, { readonly: true })` and `postgres(dsn, { readonly: true })` (TypeScript) open a store without migrations and
+  without writes (a write raises `hitl.read_only`). Receipt reads page with `read({ chain, fromSeq, limit })`.
+
+## Availability
+
+| | TypeScript | Python |
+|---|---|---|
+| `tenant` partitioning | yes | yes |
+| Policy resolver, `policy_unavailable` | yes | yes |
+| Tenant filters on `pending` and store `list` | yes | yes |
+| Per-tenant receipt chains, `--chain` | yes | not yet |
+| Read-only stores | yes | not yet |
+
+The runnable example is TypeScript only until the Python port has per-tenant chains and read-only stores.

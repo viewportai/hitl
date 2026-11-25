@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from ._http import HttpResponse, Transport
 from .approval import ApprovalRequest
 
 if TYPE_CHECKING:
@@ -134,6 +135,7 @@ __all__ = [
     "ApprovalRequest",
     "Channel",
     "Delivers",
+    "HttpResponse",
     "InboundRequest",
     "InboundResponse",
     "InboundReview",
@@ -144,6 +146,7 @@ __all__ = [
     "Rejected",
     "Replies",
     "RespondResult",
+    "Transport",
     "Updates",
     "Verified",
 ]

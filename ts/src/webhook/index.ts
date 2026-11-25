@@ -14,7 +14,12 @@ import type { Channel, Inbound, Receiver } from "../channel/types.js";
 export type { FetchLike } from "../channel/util.js";
 
 import { defaultFetch, env, type FetchLike, required } from "../channel/util.js";
-import { DEFAULT_TOLERANCE_S, standardWebhookHeaders, verifyStandardWebhook } from "../crypto/index.js";
+import {
+  DEFAULT_TOLERANCE_S,
+  standardWebhookHeaders,
+  statusRequestPayload,
+  verifyStandardWebhook,
+} from "../crypto/index.js";
 import { HitlError } from "../errors.js";
 import { isPlainObject } from "../util.js";
 
@@ -72,6 +77,24 @@ export function webhook(options: WebhookOptions = {}): Channel {
       );
       if (!check.ok) return { ok: false, status: 401, code: check.code, reason: check.reason };
       return { ok: true, request: req };
+    },
+    // Status reads (Console H7): signed like reviews (inbound secret) over `GET approvals/<id>`; the answer is
+    // signed with the outbound secret, so the reader knows it came from this gate.
+    async verifyStatus(req, approvalId, at) {
+      const check = await verifyStandardWebhook(
+        inboundSecret(),
+        req.headers,
+        statusRequestPayload(approvalId),
+        at,
+        options.toleranceS ?? DEFAULT_TOLERANCE_S,
+      );
+      if (!check.ok) return { ok: false, status: 401, code: check.code, reason: check.reason };
+      return { ok: true, request: req };
+    },
+    async statusReply(doc) {
+      const body = JSON.stringify({ type: "approval.status", timestamp: new Date(now()).toISOString(), data: doc });
+      const headers = await standardWebhookHeaders(secret(), newId("msg"), Math.floor(now() / 1000), body);
+      return { status: 200, headers: { "content-type": "application/json", ...headers }, body };
     },
     async parse(verified): Promise<Inbound> {
       let body: unknown;

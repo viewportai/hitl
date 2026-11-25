@@ -1,0 +1,8 @@
+# At most two invoices a day. The limit is counted when an invoice actually goes out, so a step that runs twice
+# (a crash and a retry) must not count twice.
+rules:
+  invoices: { allow: send_invoice }
+  daily-invoices:
+    deny: send_invoice
+    limit: { max: 2, per: 24h }
+    reason: At most two invoices a day

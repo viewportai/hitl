@@ -8,6 +8,8 @@
     "receipts",
     "invariants",
     "stores",
+    "durable-execution",
+    "tenants",
     "testing"
   ]
 }

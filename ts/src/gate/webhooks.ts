@@ -1,8 +1,15 @@
 /** `gate.webhooks()`: one Fetch handler routing to every channel receiver. Verifies over the raw body first. */
 
-import type { Channel, Inbound, InboundRequest, InboundResponse, RespondResult } from "../channel/types.js";
+import type {
+  ApprovalStatusDoc,
+  Channel,
+  Inbound,
+  InboundRequest,
+  InboundResponse,
+  RespondResult,
+} from "../channel/types.js";
 import { HitlError } from "../errors.js";
-import type { ReviewInput } from "../types.js";
+import type { Approval, ReviewInput } from "../types.js";
 import type { RespondOptions } from "./options.js";
 
 export interface WebhookOptions {
@@ -16,6 +23,7 @@ export interface WebhookDeps {
   channels: ReadonlyMap<string, Channel>;
   now(): number;
   respond(approvalId: string, review: ReviewInput, options: RespondOptions): Promise<RespondResult>;
+  get(approvalId: string): Promise<Approval | null>;
   log(level: "warn", message: string, fields?: Record<string, unknown>): void;
   reportError(error: HitlError): void;
 }
@@ -48,6 +56,22 @@ export function webhookHandler(
       query: url.searchParams,
     };
     try {
+      const statusPath = /^\/approvals\/([^/]+)$/.exec(inbound.path);
+      if (request.method === "GET" && statusPath) {
+        if (!receiver.verifyStatus) return json(404, { error: "not_found" });
+        const approvalId = decodeURIComponent(statusPath[1] as string);
+        const verified = await receiver.verifyStatus(inbound, approvalId, deps.now());
+        if (!verified.ok) {
+          deps.log("warn", `rejected a ${channel.name} status read`, { code: verified.code, reason: verified.reason });
+          return json(verified.status, { error: verified.code });
+        }
+        const a = await deps.get(approvalId);
+        // Only approvals this channel was asked about: a channel's credentials never read other approvals.
+        if (!a?.deliveries.some((d) => d.channel === channel.name)) return json(404, { error: "not_found" });
+        const doc = statusDoc(a as Approval);
+        if (receiver.statusReply) return toResponse(await receiver.statusReply(doc, verified));
+        return json(200, { type: "approval.status", data: doc });
+      }
       const verified = await receiver.verify(inbound, deps.now());
       if (!verified.ok) {
         deps.log("warn", `rejected a ${channel.name} callback`, { code: verified.code, reason: verified.reason });
@@ -69,6 +93,28 @@ export function webhookHandler(
       );
       return json(500, { error: "internal" });
     }
+  };
+}
+
+/** The status document for one approval: lifecycle fields only, never args. */
+export function statusDoc(a: Approval): ApprovalStatusDoc {
+  return {
+    approval_id: a.id,
+    status: a.status,
+    version: a.version,
+    tenant: a.tenant,
+    tool: a.action.tool,
+    digest: a.granted_digest ?? a.action_digest,
+    requested_at: a.requested_at,
+    expires_at: a.expires_at,
+    decided_at: a.decided_at,
+    decided_by: a.decided_by,
+    message: a.message,
+    requirements: a.requirements.map((r) => ({
+      approver: r.approver,
+      quorum: r.quorum,
+      satisfied: r.satisfied === true,
+    })),
   };
 }
 

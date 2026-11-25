@@ -477,3 +477,52 @@ async def test_webhook_reviews_are_namespaced_under_the_channel() -> None:
     forged = webhook_request(secret="in", body=body, id="m2", now=now, path="/webhook")
     r = await app.dispatch(forged)
     assert json.loads(r.body)["code"] == "hitl.not_a_member", "a webhook cannot answer as a slack member"
+
+
+# ---------------------------------------------------------------- a call's own approval beats grants
+
+
+DISCOUNTS: dict[str, Any] = {"rules": {"discounts": {"ask": "apply_discount", "edits": True}}}
+
+
+def _discount(call: str, percent: int = 40) -> dict[str, Any]:
+    return {"tool": "apply_discount", "args": {"percent": percent}, "call_id": call, "context": {"thread_id": "t"}}
+
+
+async def test_edit_and_remember_run_once_with_the_edited_args_and_consume() -> None:
+    gate, _ = gate_with(DISCOUNTS, channels=[Inbox()])
+    p = await gate.authorize(_discount("c1"), wait=False)
+    assert p.approval is not None
+    await gate.respond(
+        p.approval.id,
+        hitl.approve(by="inbox:ana", edited_args={"percent": 25}, remember={"scope": "thread", "match": "tool"}),
+    )
+    run = await gate.authorize(_discount("c1"), wait=False)
+    assert run.status == "approved"
+    assert run.args == {"percent": 25}
+    assert run.approval is not None and run.approval.consumed_at is not None
+    await run.succeeded()
+    assert (await gate.authorize(_discount("c1"), wait=False)).code == "hitl.already_used"
+    assert (await gate.redeem({**_discount("c1"), "args": {"percent": 25}})).code == "hitl.already_used"
+
+
+async def test_remember_without_an_edit_consumes_the_approval() -> None:
+    gate, _ = gate_with(DISCOUNTS, channels=[Inbox()])
+    p = await gate.authorize(_discount("c1"), wait=False)
+    assert p.approval is not None
+    await gate.respond(p.approval.id, hitl.approve(by="inbox:ana", remember={"scope": "thread", "match": "tool"}))
+    run = await gate.authorize(_discount("c1"), wait=False)
+    assert run.status == "approved"
+    assert run.approval is not None and run.approval.consumed_at is not None
+
+
+async def test_a_different_later_call_in_scope_is_covered_by_the_grant() -> None:
+    inbox = Inbox()
+    gate, _ = gate_with(DISCOUNTS, channels=[inbox])
+    p = await gate.authorize(_discount("c1"), wait=False)
+    assert p.approval is not None
+    await gate.respond(p.approval.id, hitl.approve(by="inbox:ana", remember={"scope": "thread", "match": "tool"}))
+    later = await gate.authorize(_discount("c2", 10), wait=False)
+    assert later.status == "allowed"
+    assert later.decision.rules[0].startswith("grant:")
+    assert len(inbox.requests) == 1

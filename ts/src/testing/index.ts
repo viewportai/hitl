@@ -13,7 +13,7 @@ import { type Matcher, type MatchResult, match, parseDuration } from "@viewporta
 import { FakeClock } from "@viewportai/core/testing";
 import type { ApproverContext, Deferred } from "../approvers/index.js";
 import type { ApprovalRequest } from "../channel/types.js";
-import { signSlack, standardWebhookHeaders } from "../crypto/index.js";
+import { signSlack, standardWebhookHeaders, statusRequestPayload } from "../crypto/index.js";
 import { Gate, type GateOptions } from "../gate.js";
 import type { Decision, Facts } from "../policy/evaluate.js";
 import { Policy, type PolicyInput } from "../policy/policy.js";
@@ -344,5 +344,30 @@ export async function webhookRequest(o: WebhookRequestOptions): Promise<Request>
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
     body,
+  });
+}
+
+export interface StatusRequestOptions {
+  /** The channel's inbound secret (what review callbacks are signed with). */
+  secret: string;
+  approvalId: string;
+  id?: string;
+  now?: number;
+  /** The channel's base URL; `/approvals/<id>` is appended. Default `https://example.test/hitl/webhook`. */
+  url?: string;
+}
+
+/** A signed status read, `GET <url>/approvals/<id>` (Console H7), for `gate.webhooks()` with a `webhook` channel. */
+export async function statusRequest(o: StatusRequestOptions): Promise<Request> {
+  const id = o.id ?? `msg_${Math.random().toString(36).slice(2)}`;
+  const headers = await standardWebhookHeaders(
+    o.secret,
+    id,
+    Math.floor((o.now ?? Date.now()) / 1000),
+    statusRequestPayload(o.approvalId),
+  );
+  return new Request(`${o.url ?? "https://example.test/hitl/webhook"}/approvals/${encodeURIComponent(o.approvalId)}`, {
+    method: "GET",
+    headers,
   });
 }

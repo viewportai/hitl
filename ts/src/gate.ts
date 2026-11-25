@@ -29,6 +29,8 @@ import { approvalRequest } from "./approval/request.js";
 import { type Approver, type ApproverContext, type Deferred, human, isDeferred } from "./approvers/index.js";
 import { Authorization } from "./authorization.js";
 import type { ApprovalRequest, Channel, RespondResult } from "./channel/types.js";
+import { env as envVar } from "./channel/util.js";
+import { CONSOLE_URL_ENV, consoleChannel } from "./console/index.js";
 import { actionDigest, freezeArgs, matchDigest } from "./digest.js";
 import { HitlError, PolicyError } from "./errors.js";
 import { emitApproval } from "./events.js";
@@ -473,7 +475,13 @@ export class Gate {
     return `${action.tenant ?? "-"}|${rule.id}|${limitPartition(rule, action)}`;
   }
 
-  private async facts(env: Env, action: Action, frozen: Frozen, self?: "approved"): Promise<Facts> {
+  private async facts(
+    env: Env,
+    action: Action,
+    frozen: Frozen,
+    self?: "approved",
+    toolCallId?: string,
+  ): Promise<Facts> {
     const now = env.clock.now();
     const invariants = env.policy.invariants;
     const invariantFacts =
@@ -483,6 +491,7 @@ export class Gate {
             ...(await this.io(() => loadInvariantFacts(env.store, invariants, action, now))),
             ownOutcomes: this.options.invariants?.ownApprovals ?? true,
             ...(self ? { self } : {}),
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
           };
     const usage: Record<string, number> = {};
     for (const rule of env.policy.rules) {
@@ -563,12 +572,6 @@ export class Gate {
       return auth;
     }
     const wait = options.wait ?? (this.options.mode ?? "wait") === "wait";
-    if (!wait && action0.call_id === undefined && options.key === undefined) {
-      throw new HitlError(
-        "hitl.key_required",
-        "Suspend mode needs a call_id on the action or a caller key; the gate refuses to guess",
-      );
-    }
     const started = env.clock.now();
     const span = startSpan("viewport.hitl.gate", {
       "gen_ai.tool.name": action0.tool,
@@ -597,7 +600,16 @@ export class Gate {
     if (auth.status !== "pending") {
       const status = auth.status;
       await this.remember(env.policy.invariants.length > 0, (opts) =>
-        recordApproval(env.store, env.policy.invariants, auth.action, status, env.clock.now(), this.ids, opts),
+        recordApproval(
+          env.store,
+          env.policy.invariants,
+          auth.action,
+          status,
+          env.clock.now(),
+          this.ids,
+          opts,
+          options.toolCallId,
+        ),
       );
     }
     this.observe(env, auth, options, started);
@@ -748,7 +760,20 @@ export class Gate {
         if (existing) return await this.reenter(env, existing, action, frozen);
       }
       // 2. Evaluate with fresh facts.
-      const decision = this.evaluateWith(env, action, await this.facts(env, action, frozen));
+      const key = `${options.key ?? `${options.adapter ?? "gate"}:${options.scope ?? "-"}:${action.call_id ?? discriminator}`}:${frozen.digest}`;
+      const facts = await this.facts(env, action, frozen, undefined, options.toolCallId);
+      let decision = this.evaluateWith(env, action, facts);
+      // A call with an approval of its own resolves (and consumes) that approval, with its granted args: a grant
+      // remembered by the same review never turns it into a plain allow of the original args.
+      let own: Approval | null = null;
+      if (decision.effect === "allow" && decision.rules.some((r) => r.startsWith("grant:"))) {
+        own =
+          (await this.findCurrent(env, key)) ??
+          (discriminator?.startsWith("nonce") === true
+            ? null
+            : await this.findEdited(env, key.slice(0, key.length - frozen.digest.length), action));
+        if (own) decision = this.evaluateWith(env, action, { ...facts, grants: [] });
+      }
       await this.receipt(env, decisionEntry(action, frozen, decision, "authorize"), true);
       if (decision.effect === "deny")
         return this.refuse(action, decision, undefined, this.refusalMessage(null, decision, "denied"));
@@ -764,7 +789,16 @@ export class Gate {
           });
         const reserved = await this.reserve(env, action, decision);
         if (reserved === "exceeded") return this.retryOverLimit(env, action0, options, started);
-        const put = await this.putExecution(env, options.executionKey, action, frozen.digest, decision, null, reserved);
+        const put = await this.putExecution(
+          env,
+          options.executionKey,
+          action,
+          frozen.digest,
+          decision,
+          null,
+          reserved,
+          options.toolCallId,
+        );
         if (!put.created) {
           await this.releaseAll(env, reserved);
           return this.reenter(env, put.execution, action, frozen);
@@ -772,8 +806,13 @@ export class Gate {
         return this.granted(env, put.execution, action, frozen.args, decision, null);
       }
       // 3. Ask: find or create the approval for this exact action.
-      const key = `${options.key ?? `${options.adapter ?? "gate"}:${options.scope ?? "-"}:${action.call_id ?? discriminator}`}:${frozen.digest}`;
-      let approval = await this.findCurrent(env, key);
+      if (!options.wait && action.call_id === undefined && options.key === undefined) {
+        throw new HitlError(
+          "hitl.key_required",
+          "Suspend mode needs a call_id on the action or a caller key; the gate refuses to guess",
+        );
+      }
+      let approval = own ?? (await this.findCurrent(env, key));
       const tp = approval?.trace?.traceparent;
       if (typeof tp === "string") (options as { span?: SpanLike }).span?.link(tp);
       if (!approval && options.create === false && discriminator?.startsWith("nonce") !== true)
@@ -873,14 +912,14 @@ export class Gate {
     options: AuthorizeOptions,
   ): Approval {
     const now = env.clock.now();
-    const redacted = this.redactArgs(action);
+    const redacted = this.redactArgs(action, frozen.argsDigest);
     return {
       id: this.ids.next("apr"),
       idempotency_key: key,
       status: "pending",
       version: 1,
       tenant: action.tenant ?? null,
-      action: { ...action, args: redacted },
+      action: { ...action, args: redacted.args },
       args_digest: frozen.argsDigest,
       action_digest: frozen.digest,
       decision: {
@@ -902,7 +941,9 @@ export class Gate {
       use_by: null,
       consumed_at: null,
       message: null,
-      edits: decision.edits,
+      // Edits replace the whole args: over redacted args they would overwrite values the approver never saw.
+      edits: decision.edits && (!redacted.changed || decision.edits_redacted),
+      redacted: redacted.changed,
       deliveries: [],
       resume: options.resume ?? null,
       trace: options.trace ?? this.traceOf(options),
@@ -917,14 +958,23 @@ export class Gate {
     return tp ? { traceparent: tp } : null;
   }
 
-  private redactArgs(action: Action): unknown {
-    if (!this.options.redact) return action.args;
+  /** The args to store and show, and whether the redact hook changed them (compared by JCS digest). */
+  private redactArgs(action: Action, argsDigest: string): { args: unknown; changed: boolean } {
+    if (!this.options.redact) return { args: action.args, changed: false };
+    let args: unknown;
     try {
-      return this.options.redact(structuredClone(action.args), action);
+      args = this.options.redact(structuredClone(action.args), action);
     } catch (e) {
       this.log("warn", "redact threw; args are withheld", { error: errorType(e) });
-      return "[redacted]";
+      return { args: "[redacted]", changed: true };
     }
+    let changed = true;
+    try {
+      changed = freezeArgs(args).digest !== argsDigest;
+    } catch {
+      changed = true;
+    }
+    return { args, changed };
   }
 
   /** The approval's lifetime, used as the default `use_by` window (DESIGN 4.1). */
@@ -958,7 +1008,10 @@ export class Gate {
     const coded = this.approverMap.get(name);
     if (coded) return { approver: coded, spec };
     if (spec) {
-      const ch = this.channelMap.get(spec.channel) ?? (spec.channel === "cli" ? this.terminal() : undefined);
+      const ch =
+        this.channelMap.get(spec.channel) ??
+        (spec.channel === "cli" ? this.terminal() : undefined) ??
+        (spec.channel === "console" ? this.consoleFromEnv() : undefined);
       return ch ? { approver: human(ch, { name }), spec } : null;
     }
     if (name === "default") {
@@ -968,15 +1021,47 @@ export class Gate {
     return null;
   }
 
+  /** The Console channel built from `VIEWPORT_HITL_CONSOLE_URL` when no channels are configured (H4). */
+  private implicitConsole: Channel | undefined;
   private terminalCache: Channel | null | undefined;
   private terminal(): Channel | undefined {
     if (this.terminalCache === undefined) this.terminalCache = terminalChannel();
     return this.terminalCache ?? undefined;
   }
 
+  /**
+   * The Console channel from `VIEWPORT_HITL_CONSOLE_URL`, only for a gate configured with no channels in code (an
+   * env var never overrides code, FOUNDATIONS 7). A broken setting is reported and yields none (fail closed).
+   */
+  private consoleFromEnv(): Channel | undefined {
+    if (this.channelMap.size > 0 || envVar(CONSOLE_URL_ENV) === undefined) return undefined;
+    if (this.implicitConsole === undefined) {
+      try {
+        this.implicitConsole = consoleChannel();
+      } catch (e) {
+        this.reportError(
+          e instanceof HitlError ? e : new HitlError("hitl.channel_config", "console channel", { cause: e }),
+        );
+        return undefined;
+      }
+    }
+    return this.implicitConsole;
+  }
+
+  /** A channel by name: configured ones, then the implicit Console channel. */
+  private channelNamed(name: string): Channel | undefined {
+    return this.channelMap.get(name) ?? (this.implicitConsole?.name === name ? this.implicitConsole : undefined);
+  }
+
   private defaultChannel(): Channel | undefined {
     const named = this.options.defaultChannel;
-    if (named !== undefined) return this.channelMap.get(named) ?? (named === "cli" ? this.terminal() : undefined);
+    if (named !== undefined)
+      return (
+        this.channelMap.get(named) ??
+        (named === "cli" ? this.terminal() : named === "console" ? this.consoleFromEnv() : undefined)
+      );
+    // No channels in code: Console from the environment, then the terminal on a TTY, else none (hitl.no_approver).
+    if (this.channelMap.size === 0) return this.consoleFromEnv() ?? this.terminal();
     const cli = this.channelMap.get("cli") ?? this.terminal();
     if (cli) return cli;
     const all = [...this.channelMap.values()].filter((c) => c.deliver || c.prompt);
@@ -1128,10 +1213,16 @@ export class Gate {
     const it = env.store.watch?.(id, ac.signal)[Symbol.asyncIterator]();
     let next: Promise<unknown> | undefined;
     const span = startSpan("viewport.hitl.approval.wait", { "viewport.hitl.approval_id": id });
+    const statusEvery = parseDuration(this.options.statusInterval ?? "30s");
+    let lastPull = env.clock.now();
     try {
       for (;;) {
-        const a = await this.load(env, id);
+        let a = await this.load(env, id);
         if (!a) throw new StoreFailure(new Error(`approval ${id} disappeared`));
+        if (!isTerminal(a.status) && env.clock.now() - lastPull >= statusEvery) {
+          lastPull = env.clock.now();
+          a = (await this.pullStatus(env, a, signal)) ?? a;
+        }
         if (isTerminal(a.status)) return a;
         if (signal?.aborted) throw signal.reason;
         // load() applied expiry, so the deadline is still ahead: sleep on the injected clock until it, a store push, or
@@ -1161,6 +1252,43 @@ export class Gate {
       ac.abort();
       void it?.return?.(undefined)?.catch(() => undefined);
     }
+  }
+
+  /**
+   * Status pull (Console H7): ask each delivery's channel (when it has `status`) for answers it holds, and apply
+   * them through `respond` (idempotent by review id). Failures are logged; nothing is assumed. Returns the latest.
+   */
+  private async pullStatus(env: Env, approval: Approval, signal?: AbortSignal): Promise<Approval | null> {
+    if (env.fake) return approval;
+    let changed = false;
+    for (const d of approval.deliveries) {
+      const ch = this.channelNamed(d.channel);
+      if (!ch?.status) continue;
+      let reviews: readonly ReviewInput[];
+      try {
+        reviews = await ch.status(
+          { approval_id: approval.id, digest: approval.granted_digest ?? approval.action_digest, delivery: d },
+          signal ? { signal } : {},
+        );
+      } catch (e) {
+        this.log("warn", `status pull from ${d.channel} failed`, { error: errorType(e), approval_id: approval.id });
+        continue;
+      }
+      for (const review of reviews) {
+        if (typeof review?.id !== "string" || review.id.length === 0) {
+          this.log("warn", `${d.channel} returned a review without an id; ignored`, { approval_id: approval.id });
+          continue;
+        }
+        try {
+          const out = await this.respondIn(env, approval.id, review, { via: "channel" });
+          if (out.status === "accepted") changed = true;
+        } catch (e) {
+          if (e instanceof StoreFailure) throw e;
+          this.log("warn", `a review pulled from ${d.channel} was invalid`, { error: errorType(e) });
+        }
+      }
+    }
+    return changed ? this.load(env, approval.id) : approval;
   }
 
   /** Turn the stored approval into an Authorization: wait or suspend, then consume when approved. */
@@ -1244,6 +1372,8 @@ export class Gate {
     started: number,
     depth: number,
   ): Promise<Authorization> {
+    const pending = this.inflight.get(approval.id);
+    if (pending) await Promise.all([...pending]);
     const now = env.clock.now();
     const decisionOf = () => this.decisionFromRecord(approval);
     if (approval.consumed_at !== null) {
@@ -1304,7 +1434,7 @@ export class Gate {
     const fresh = this.evaluateWith(
       env,
       runAction,
-      await this.facts(env, runAction, this.freeze(env, runAction, approval.nonce), "approved"),
+      await this.facts(env, runAction, this.freeze(env, runAction, approval.nonce), "approved", options.toolCallId),
     );
     await this.receipt(env, { ...decisionEntry(runAction, null, fresh, "consume"), approval_id: approval.id }, true);
     if (fresh.effect === "deny") {
@@ -1356,6 +1486,7 @@ export class Gate {
       this.decisionFromRecord(approval),
       approval.id,
       reserved,
+      options.toolCallId,
     );
     if (!put.created) {
       await this.releaseAll(env, reserved);
@@ -1398,6 +1529,7 @@ export class Gate {
     decision: Decision,
     approvalId: string | null,
     reservations: readonly string[],
+    toolCallId?: string,
   ): Promise<{ execution: Execution; created: boolean }> {
     const fields = actionFields(action, null);
     const execution: Execution = {
@@ -1418,7 +1550,7 @@ export class Gate {
         ...(fields.action as Execution["action"]),
         ...(fields.tenant !== undefined ? { tenant: fields.tenant } : {}),
       },
-      history: historyFor(env.policy.invariants, action),
+      history: historyFor(env.policy.invariants, action, toolCallId),
     };
     try {
       return await env.store.putExecution(execution);
@@ -1679,9 +1811,10 @@ export class Gate {
   }
 
   /** After every terminal transition: receipt, hooks, channel updates, grants. Hooks never change outcomes. */
-  private async finalize(env: Env, a: Approval): Promise<void> {
+  private async finalize(env: Env, a: Approval, receiptsWritten?: () => void): Promise<void> {
     if (!isTerminal(a.status)) return;
     await this.receipt(env, approvalEntry("approval_decided", a), false);
+    receiptsWritten?.();
     if (a.status === "approved") await this.rememberGrants(env, a);
     for (const hook of this.decidedHooks) {
       try {
@@ -1695,7 +1828,7 @@ export class Gate {
     const byChannel = new Map<string, typeof a.deliveries>();
     for (const d of a.deliveries) byChannel.set(d.channel, [...(byChannel.get(d.channel) ?? []), d]);
     for (const [name, deliveries] of byChannel) {
-      const ch = this.channelMap.get(name);
+      const ch = this.channelNamed(name);
       if (!ch?.update) continue;
       try {
         await ch.update(a, deliveries);
@@ -1706,6 +1839,24 @@ export class Gate {
   }
 
   private readonly background = new Set<Promise<void>>();
+  /** In-process responds still writing receipts, by approval id (see `respondIn`). */
+  private readonly inflight = new Map<string, Set<Promise<void>>>();
+
+  /** Mark receipts for `id` as being written; call the returned function when they are (idempotent). */
+  private recording(id: string): () => void {
+    let resolve: () => void = () => {};
+    const p = new Promise<void>((r) => {
+      resolve = r;
+    });
+    const set = this.inflight.get(id) ?? new Set();
+    set.add(p);
+    this.inflight.set(id, set);
+    return () => {
+      resolve();
+      set.delete(p);
+      if (set.size === 0 && this.inflight.get(id) === set) this.inflight.delete(id);
+    };
+  }
 
   private track(p: Promise<void>): void {
     this.background.add(p);
@@ -1816,6 +1967,11 @@ export class Gate {
             ? { decided_via: "resume_payload" }
             : {}),
       } as Review;
+      if (review.answer === "approve" && review.edited_args !== undefined && a.redacted === true && !a.edits) {
+        const message = "Edits are refused: the approver saw redacted args (a rule allows it with edits: redacted)";
+        await this.receipt(env, responseEntry(a, review, "hitl.edits_redacted"), false);
+        return { status: "rejected", approval: a, code: "hitl.edits_redacted", message };
+      }
       let edit: Parameters<typeof applyReview>[2]["edit"];
       if (review.answer === "approve" && review.edited_args !== undefined && a.edits) {
         try {
@@ -1879,11 +2035,18 @@ export class Gate {
         await this.receipt(env, responseEntry(a, review, outcome.code), false);
         return { status: "rejected", approval: outcome.approval, code: outcome.code, message: outcome.message };
       }
-      const out = await this.io(() => env.store.update(outcome.approval, a.version));
-      if (isConflict(out)) continue;
-      await this.receipt(env, responseEntry(out, review), false);
-      if (outcome.decided) await this.finalize(env, out);
-      return { status: "accepted", approval: out, decided: outcome.decided };
+      // Registered before the write is visible: a consume in this process waits for these receipts, so the chain
+      // reads approval_response, approval_decided, then the consume's decision.
+      const done = this.recording(approvalId);
+      try {
+        const out = await this.io(() => env.store.update(outcome.approval, a.version));
+        if (isConflict(out)) continue;
+        await this.receipt(env, responseEntry(out, review), false);
+        if (outcome.decided) await this.finalize(env, out, done);
+        return { status: "accepted", approval: out, decided: outcome.decided };
+      } finally {
+        done();
+      }
     }
     const latest = await this.load(env, approvalId);
     if (!latest) return { status: "not_found" };
@@ -2010,6 +2173,18 @@ export class Gate {
       const after = await this.load(env, a.id);
       if (after && after.status !== "pending") n++;
     }
+    // H7: pending approvals delivered to channels with status pull get their missed answers.
+    if ([...this.channelMap.values()].some((c) => c.status) || this.consoleFromEnv()?.status) {
+      const page = await env.store.list({ status: "pending", limit });
+      for (const a of page.items) {
+        try {
+          const after = await this.pullStatus(env, a);
+          if (after && after.status !== "pending") n++;
+        } catch (e) {
+          this.log("warn", "status pull during sweep failed", { error: errorType(e), approval_id: a.id });
+        }
+      }
+    }
     // D1: executions never settled within the reservation TTL are released and recorded as unsettled.
     const stale = await env.store.dueExecutions(isoTimestamp(env.clock.now() - this.reservationTtlMs), limit);
     for (const e of stale) {
@@ -2099,11 +2274,13 @@ export class Gate {
    * channel name in the path (`/hitl/slack`). Reads the raw body before anything parses it.
    */
   webhooks(options: WebhookOptions = {}): (request: Request) => Promise<Response> {
+    const implicit = this.consoleFromEnv();
     return webhookHandler(
       {
-        channels: this.channelMap,
+        channels: implicit ? new Map([[implicit.name, implicit]]) : this.channelMap,
         now: () => this.env().clock.now(),
         respond: (id, review, opts) => this.respondIn(this.env(), id, review, opts),
+        get: (id) => this.get(id),
         log: (level, message, fields) => this.log(level, message, fields),
         reportError: (e) => this.reportError(e),
       },

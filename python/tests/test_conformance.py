@@ -330,11 +330,22 @@ async def _replay_invariants(case: Doc) -> list[Doc]:
             action["call_id"] = e["call_id"]
         act = hitl.Action.model_validate(action)
         if e["type"] == "approval":
+            tcid = e.get("tool_call_id")
             await record_approval(
-                store, gate.policy.invariants, act, e["status"], now=clock.now(), ids=ids, options=HistoryOptions()
+                store,
+                gate.policy.invariants,
+                act,
+                e["status"],
+                now=clock.now(),
+                ids=ids,
+                options=HistoryOptions(),
+                tool_call_id=tcid if isinstance(tcid, str) else None,
             )
         elif e["type"] == "tool_call":
-            auth = await gate.authorize(act, wait=False, key=f"event-{i}")
+            eid = e.get("id")
+            auth = await gate.authorize(
+                act, wait=False, key=f"event-{i}", tool_call_id=eid if isinstance(eid, str) else None
+            )
             for rule in auth.decision.rules:
                 if rule.startswith("invariant:") and rule[10:] not in first:
                     first[rule[10:]] = i
@@ -367,7 +378,10 @@ async def test_invariants(file: str, doc: Doc, case: Doc) -> None:
 def test_invariants_invalid(file: str, doc: Doc, case: Doc) -> None:
     with pytest.raises(SpecError) as err:
         parse_invariants(case["invariants"], at=["invariants"])
-    issues = [{"path": x.path, "code": x.code} for x in err.value.issues]
+    issues = [
+        {"path": x.path, "code": x.code, **({"suggestion": x.suggestion} if x.suggestion is not None else {})}
+        for x in err.value.issues
+    ]
     _record(file, f"invalid: {case['name']}", {"issues": issues})
     for want in case.get("issues") or []:
         assert want in issues

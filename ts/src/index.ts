@@ -34,6 +34,7 @@ export {
 export { Authorization, type AuthorizationInit } from "./authorization.js";
 export type {
   ApprovalRequest,
+  ApprovalStatusDoc,
   Channel,
   Delivered,
   DeliveryContext,
@@ -43,6 +44,7 @@ export type {
   Receiver,
   Rejected,
   RespondResult,
+  StatusQuery,
   Verified,
 } from "./channel/types.js";
 export { actionDigest, boundContext, freezeArgs, matchDigest, shortDigest } from "./digest.js";

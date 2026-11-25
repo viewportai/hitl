@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 from viewportai.core import deep_equal, format_number, query_path
 
-from ._compiled import CompiledInvariant, EventDoc, InvariantKind, InvariantScope
+from ._compiled import CompiledInvariant, EventDoc, InvariantKind, InvariantScope, SamePair
 
 if TYPE_CHECKING:
     from .._types import Action
@@ -33,6 +33,8 @@ class InvariantFacts:
     """HITL's own outcome for this call, which satisfies approval selectors for this call id."""
     own_outcomes: bool = True
     """A policy allow counts as this call's ``allowed`` approval outcome (gate option ``own_approvals``)."""
+    tool_call_id: str | None = None
+    """Id of the guarded ``tool_call`` event (the gate's ``tool_call_id``), for approvals correlated by it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,16 +131,23 @@ def _check_one(inv: CompiledInvariant, action: Action, guarded: EventDoc, facts:
     history = facts.history.get(inv.scope)
     if history is None:
         return r("violated", f"no {inv.scope} key for this action")
-    want = [resolve_path(guarded, p.guarded) for p in inv.same]
-    for p, w in zip(inv.same, want, strict=True):
-        if w is MISSING_PATH:
-            return r("violated", f"{p.guarded} resolves nothing on this action")
+    if inv.target is not None and "approval" in inv.target.spec and any(_is_call_pair(p) for p in inv.same):
+        by_call = _approval_by_call(inv, action, history, facts)
+        if isinstance(by_call, str):
+            return r("violated", by_call)
+        if inv.kind == "not_after":
+            return r("violated", "a matching earlier approval exists") if by_call else r("pass", "")
+        return r("pass", "") if by_call else r("violated", "no approval for this call")
     candidates: list[EventDoc] = list(history)
     if facts.self_status is not None:
         own: EventDoc = {"type": "approval", "tool_name": action.tool, "status": facts.self_status}
         if action.call_id is not None:
             own["call_id"] = action.call_id
         candidates.append(own)
+    want = [resolve_path(guarded, p.guarded) for p in inv.same]
+    for p, w in zip(inv.same, want, strict=True):
+        if w is MISSING_PATH:
+            return r("violated", f"{p.guarded} resolves nothing on this action")
 
     def correlates(e: EventDoc) -> bool:
         if inv.target is None or inv.target.test(e) != "pass":
@@ -153,6 +162,78 @@ def _check_one(inv: CompiledInvariant, action: Action, guarded: EventDoc, facts:
     if inv.kind == "not_after":
         return r("violated", "a matching earlier event exists") if found else r("pass", "")
     return r("pass", "") if found else r("violated", "no matching earlier event")
+
+
+_CALL_ID: Final = "$.call_id"
+
+
+def _is_call_pair(p: SamePair) -> bool:
+    return p.guarded == _CALL_ID and p.other == _CALL_ID
+
+
+def _correlate(e: EventDoc, call_id: object, event_id: object) -> bool | Literal["order"]:
+    """How an approval correlates with a call on ``same: $.call_id`` (core invariant/v1, shared with Evals):
+    1. both carry ``call_id``: equal ids; 2. else the approval carries ``tool_call_id``: equal to the call's event id;
+    3. the approval carries neither: by order; otherwise no match."""
+    if call_id is not None and "call_id" in e:
+        return deep_equal(e["call_id"], call_id)
+    if "tool_call_id" in e:
+        return event_id is not None and deep_equal(e["tool_call_id"], event_id)
+    return "order" if "call_id" not in e else False
+
+
+def _approval_by_call(
+    inv: CompiledInvariant, action: Action, history: Sequence[EventDoc], facts: InvariantFacts
+) -> bool | str:
+    """``after`` / ``not_after`` an approval selector with ``same: $.call_id``. Ids correlate first; approvals with
+    neither id are matched by order: each guarded call of the same tool, earliest first, takes the nearest earlier
+    unmatched one (one approval covers one call). Returns whether this call has one, or why it is undecidable."""
+    guarded = action_event(action)
+    rest = [p for p in inv.same if not _is_call_pair(p)]
+    want = [resolve_path(guarded, p.guarded) for p in rest]
+    for p, w in zip(rest, want, strict=True):
+        if w is MISSING_PATH:
+            return f"{p.guarded} resolves nothing on this action"
+    events: list[EventDoc] = list(history)
+    if facts.self_status is not None:
+        own: EventDoc = {"type": "approval", "tool_name": action.tool}
+        if action.call_id is not None:
+            own["call_id"] = action.call_id
+        if facts.tool_call_id is not None:
+            own["tool_call_id"] = facts.tool_call_id
+        own["status"] = facts.self_status
+        events.append(own)
+
+    def candidate(e: EventDoc) -> bool:
+        if e.get("type") != "approval" or e.get("tool_name") != action.tool:
+            return False
+        if inv.target is None or inv.target.test(e) != "pass":
+            return False
+        for p, w in zip(rest, want, strict=True):
+            v = resolve_path(e, p.other)
+            if v is MISSING_PATH or not deep_equal(v, w):
+                return False
+        return True
+
+    def by_id(call_id: object, event_id: object) -> bool:
+        return any(candidate(e) and _correlate(e, call_id, event_id) is True for e in events)
+
+    if by_id(action.call_id, facts.tool_call_id):
+        return True
+    # Order: replay earlier calls of this tool, each consuming the nearest earlier unmatched id-less approval.
+    open_: list[EventDoc] = []
+    for e in events:
+        if candidate(e) and "call_id" not in e and "tool_call_id" not in e:
+            open_.append(e)
+        elif (
+            e.get("type") == "tool_call"
+            and e.get("tool_name") == action.tool
+            and (inv.each.test(e) if inv.each is not None else "fail") != "fail"
+            and not by_id(e.get("call_id"), e.get("id"))
+            and open_
+        ):
+            open_.pop()
+    return len(open_) > 0
 
 
 __all__ = [

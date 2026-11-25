@@ -31,6 +31,8 @@ plain policy or human deny.
 | `hitl.digest_mismatch` | The arguments about to run are not the ones approved |
 | `hitl.limit_contention` | A limit reservation could not be made under contention |
 | `hitl.approval_stale` | An approved approval was not used before its `use_by`; ask again |
+| `hitl.execution_key_mismatch` | An execution key was reused for a different action |
+| `hitl.policy_unavailable` | The policy resolver failed, timed out or returned an invalid policy for this tenant |
 
 ## Review codes
 
@@ -42,6 +44,7 @@ On a `rejected` RespondResult. The channel shows them to the person who answered
 | `hitl.self_approval` | The reviewer is the actor the agent acts for |
 | `hitl.digest_mismatch` | The review echoed a digest other than the one under review |
 | `hitl.edits_not_allowed` | An edit on a rule without `edits: true` |
+| `hitl.edits_redacted` | An edit over a redacted request on a rule without `edits: redacted` |
 | `hitl.expired` | The approval expired before the answer arrived |
 | `hitl.already_decided` | The approval was already decided |
 
@@ -69,8 +72,14 @@ Returned by `gate.webhooks()` with a 4xx status, before any review is read.
 | `hitl.checkpointer_required` | The LangGraph middleware ran without a checkpointer |
 | `hitl.adapter_options` | Invalid adapter options |
 | `hitl.receipts_unavailable` | `receipts=True` on a store without receipts |
+| `hitl.unknown_execution` | `settle` with a key no consume recorded |
+| `hitl.read_only` | A write on a store opened read-only |
+| `hitl.gate_options` | Conflicting gate options (a `policy` and a `policy_resolver`) |
 | `hitl.not_found` | `cancel` of an approval that does not exist |
 | `hitl.contention` | A transition kept losing compare-and-set races |
 | `hitl.too_many_interruptions` | An OpenAI Agents run kept pausing for approvals |
 | `hitl.receipt_lost` | The `executed` receipt could not be written after retries. Reported through `on_error`, never raised |
-| `hitl.hook_failed`, `hitl.history_failed` | An `on_decided` hook or the invariant history failed. Reported through `on_error` |
+| `hitl.hook_failed`, `hitl.history_failed` | An `on_decided` hook failed after its retries, or the invariant history failed. Reported through `on_error` |
+
+`hitl.unsettled` is not raised: it is the `error_type` of the `executed` receipt `sweep()` writes for an execution
+nobody settled.
