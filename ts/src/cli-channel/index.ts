@@ -80,6 +80,8 @@ export function cli(options: CliChannelOptions = {}): Channel {
   const identity = options.identity ?? defaultIdentity();
   const editor = options.editor ?? openEditor;
   let queue: Promise<unknown> = Promise.resolve();
+  // One reader per channel: lines typed ahead are buffered, never dropped between questions.
+  let lines: AsyncIterator<string> | undefined;
   return {
     name: "cli",
     async prompt(request, signal) {
@@ -96,58 +98,71 @@ export function cli(options: CliChannelOptions = {}): Channel {
     },
   };
 
-  async function ask(request: ApprovalRequest, signal: AbortSignal): Promise<ReviewInput | null> {
-    const rl = createInterface({ input, output, terminal: false });
+  function reader(): AsyncIterator<string> {
+    lines ??= createInterface({ input, terminal: false })[Symbol.asyncIterator]();
+    return lines;
+  }
+
+  async function question(text: string, signal: AbortSignal): Promise<string> {
+    output.write(text);
+    if (signal.aborted) throw signal.reason;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
     try {
-      output.write(`\n${renderRequest(request)}\n`);
-      const choices = request.edits ? "[a]pprove / [d]eny / [e]dit" : "[a]pprove / [d]eny";
-      for (;;) {
-        const answer = (await rl.question(`${choices}: `, { signal })).trim().toLowerCase();
-        if (answer === "a" || answer === "approve") {
-          const reason = (await rl.question("Reason (optional): ", { signal })).trim();
-          return {
-            answer: "approve",
-            by: identity,
-            digest: request.digest,
-            decided_via: "cli",
-            ...(reason ? { reason } : {}),
-          };
-        }
-        if (answer === "d" || answer === "deny") {
-          const message = (await rl.question("Reason, shown to the agent (optional): ", { signal })).trim();
-          return {
-            answer: "deny",
-            by: identity,
-            digest: request.digest,
-            decided_via: "cli",
-            ...(message ? { message, reason: message } : {}),
-          };
-        }
-        if ((answer === "e" || answer === "edit") && request.edits) {
-          let edited: unknown;
-          try {
-            edited = JSON.parse(editor(JSON.stringify(request.args, null, 2)));
-          } catch (e) {
-            output.write(`Could not use the edit: ${(e as Error).message}\n`);
-            continue;
-          }
-          return {
-            answer: "approve",
-            by: identity,
-            digest: request.digest,
-            decided_via: "cli",
-            edited_args: edited,
-            reason: "edited in the terminal",
-          };
-        }
-        output.write("Please answer a or d.\n");
-      }
-    } catch (e) {
-      if (signal.aborted) throw signal.reason;
-      if ((e as { code?: string }).code === "ERR_USE_AFTER_CLOSE") return null;
-      throw e;
+      const r = await Promise.race([reader().next(), aborted]);
+      if (r.done) throw new HitlError("hitl.channel_failed", "The terminal closed before an answer was given");
+      return r.value;
     } finally {
-      rl.close();
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async function ask(request: ApprovalRequest, signal: AbortSignal): Promise<ReviewInput | null> {
+    output.write(`\n${renderRequest(request)}\n`);
+    const choices = request.edits ? "[a]pprove / [d]eny / [e]dit" : "[a]pprove / [d]eny";
+    for (;;) {
+      const answer = (await question(`${choices}: `, signal)).trim().toLowerCase();
+      if (answer === "a" || answer === "approve") {
+        const reason = (await question("Reason (optional): ", signal)).trim();
+        return {
+          answer: "approve",
+          by: identity,
+          digest: request.digest,
+          decided_via: "cli",
+          ...(reason ? { reason } : {}),
+        };
+      }
+      if (answer === "d" || answer === "deny") {
+        const message = (await question("Reason, shown to the agent (optional): ", signal)).trim();
+        return {
+          answer: "deny",
+          by: identity,
+          digest: request.digest,
+          decided_via: "cli",
+          ...(message ? { message, reason: message } : {}),
+        };
+      }
+      if ((answer === "e" || answer === "edit") && request.edits) {
+        let edited: unknown;
+        try {
+          edited = JSON.parse(editor(JSON.stringify(request.args, null, 2)));
+        } catch (e) {
+          output.write(`Could not use the edit: ${(e as Error).message}\n`);
+          continue;
+        }
+        return {
+          answer: "approve",
+          by: identity,
+          digest: request.digest,
+          decided_via: "cli",
+          edited_args: edited,
+          reason: "edited in the terminal",
+        };
+      }
+      output.write(`Please answer ${request.edits ? "a, d or e" : "a or d"}.\n`);
     }
   }
 }

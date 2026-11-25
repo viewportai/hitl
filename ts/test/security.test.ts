@@ -289,6 +289,42 @@ describe("edits and re-evaluation", () => {
     expect([run.status, run.code, run.message]).toEqual(["denied", "hitl.policy_changed", "Over the cap"]);
   });
 
+  it("new requirements at consume reopen the approval until they are met", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hitl-reopen-"));
+    const file = join(dir, "p.yaml");
+    const base =
+      'approvers: { finance: { channel: inbox }, security: { channel: inbox, members: ["inbox:sec"] } }\nrules:\n  ask-refunds: { ask: issue_refund, approver: finance }\n';
+    writeFileSync(file, base);
+    const gate = new Gate(file, { clock: new FakeClock(), ids: new SequentialIds(), channels: [inbox()] });
+    const p = await gate.authorize(refund(900), { wait: false });
+    const id = p.approval?.id as string;
+    await gate.respond(id, approve({ by: "inbox:dana" }));
+    writeFileSync(file, `${base}  sec-review: { ask: issue_refund, approver: security }\n`);
+    gate.reload();
+    const run = await gate.authorize(refund(900), { wait: false });
+    expect(run.status).toBe("pending");
+    expect(run.approval?.requirements.map((r) => r.approver)).toEqual(["finance", "security"]);
+    await gate.respond(id, approve({ by: "inbox:sec" }));
+    expect((await gate.authorize(refund(900), { wait: false })).status).toBe("approved");
+  });
+
+  it("unregistered scorers score 100 and aborting a wait leaves the approval pending", async () => {
+    const logs: string[] = [];
+    const g = new Gate(
+      { risk: ["ghost"], rules: { ok: { allow: "t" }, risky: { deny: "*", when: { risk: { gte: 80 } } } } },
+      { logger: { error: (m) => logs.push(m) } },
+    );
+    expect((await g.authorize({ tool: "t" })).decision.risk).toBe(100);
+    expect(logs[0]).toContain("ghost");
+    const { gate } = testGate(policy, { channels: [inbox()] });
+    const ac = new AbortController();
+    const waiting = gate.authorize(refund(900, "w1"), { signal: ac.signal });
+    setTimeout(() => ac.abort(new Error("stop")), 10);
+    await expect(waiting).rejects.toThrow("stop");
+    const still = await gate.authorize(refund(900, "w1"), { wait: false, key: "k" });
+    expect(still.status).toBe("pending");
+  });
+
   it("stale approvals past use_by are asked again", async () => {
     const { gate, clock } = testGate(
       {

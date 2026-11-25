@@ -66,7 +66,7 @@ describe("slack", () => {
     const { gate, slackApi, handler } = setup();
     const a = await pending(gate, "pay");
     expect(slackApi.calls[0]?.url).toBe("https://slack.com/api/chat.postMessage");
-    expect((slackApi.calls[0]?.body as { channel: string }).channel).toBe("#finance");
+    expect((slackApi.calls[0]?.body as { channel?: string } | undefined)?.channel).toBe("#finance");
     const req = await slackRequest({
       signingSecret: "slack-secret",
       approvalId: a.id,

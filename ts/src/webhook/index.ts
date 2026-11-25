@@ -9,7 +9,9 @@
 
 import { newId } from "@viewportai/core";
 import type { Channel, Inbound, Receiver } from "../channel/types.js";
+
 export type { FetchLike } from "../channel/util.js";
+
 import { defaultFetch, env, type FetchLike, required } from "../channel/util.js";
 import { DEFAULT_TOLERANCE_S, standardWebhookHeaders, verifyStandardWebhook } from "../crypto/index.js";
 import { HitlError } from "../errors.js";

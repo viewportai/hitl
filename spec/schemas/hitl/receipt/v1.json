@@ -4,37 +4,145 @@
   "title": "Viewport HITL receipt v1",
   "description": "One hash-chained audit entry. entry_digest = sha256(canonical_json(entry without digests) + (prev_digest or empty)). Canonical JSON v1: no floats, snake_case keys.",
   "type": "object",
-  "required": ["id", "seq", "kind", "at", "prev_digest", "entry_digest"],
+  "required": [
+    "id",
+    "seq",
+    "kind",
+    "at",
+    "prev_digest",
+    "entry_digest"
+  ],
   "properties": {
-    "$schema": { "type": "string" },
-    "id": { "type": "string", "pattern": "^rcp_" },
-    "seq": { "type": "integer", "minimum": 1 },
-    "kind": { "enum": ["decision", "approval_requested", "approval_review", "approval_decided", "consumed", "executed", "checkpoint"] },
-    "at": { "type": "string" },
-    "approval_id": { "type": "string" },
-    "tenant": { "type": "string" },
+    "$schema": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^rcp_"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "kind": {
+      "enum": [
+        "decision",
+        "approval_requested",
+        "approval_response",
+        "approval_decided",
+        "executed",
+        "checkpoint"
+      ]
+    },
+    "at": {
+      "type": "string"
+    },
+    "approval_id": {
+      "type": "string"
+    },
+    "tenant": {
+      "type": "string"
+    },
     "action": {
       "type": "object",
       "properties": {
-        "tool": { "type": "string" },
-        "call_id": { "type": "string" },
-        "args_digest": { "type": "string" },
-        "action_digest": { "type": "string" },
-        "actor_id": { "type": "string" }
+        "tool": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "args_digest": {
+          "type": "string"
+        },
+        "action_digest": {
+          "type": "string"
+        },
+        "actor_id": {
+          "type": "string"
+        }
       }
     },
-    "policy_digest": { "type": "string" },
-    "rules": { "type": "array", "items": { "type": "string" } },
-    "effect": { "enum": ["allow", "ask", "deny"] },
-    "risk": { "type": "integer" },
-    "status": { "type": "string" },
-    "by": { "type": "string" },
-    "answer": { "type": "string" },
-    "decided_via": { "type": "string" },
-    "ok": { "type": "boolean" },
-    "error_type": { "type": "string" },
-    "reason": { "type": "string" },
-    "prev_digest": { "anyOf": [{ "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }, { "type": "null" }] },
-    "entry_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+    "policy_digest": {
+      "type": "string"
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "effect": {
+      "enum": [
+        "allow",
+        "ask",
+        "deny"
+      ]
+    },
+    "risk": {
+      "type": "integer"
+    },
+    "status": {
+      "type": "string"
+    },
+    "by": {
+      "type": "string"
+    },
+    "answer": {
+      "type": "string"
+    },
+    "decided_via": {
+      "type": "string"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "error_type": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "prev_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "entry_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "phase": {
+      "enum": [
+        "authorize",
+        "consume"
+      ],
+      "description": "decision entries: first evaluation, or the re-evaluation right before execution"
+    },
+    "code": {
+      "type": "string",
+      "description": "refusal or rejection code, e.g. hitl.not_a_member"
+    },
+    "review_id": {
+      "type": "string"
+    },
+    "digest": {
+      "type": "string"
+    },
+    "decided_by": {
+      "type": "string"
+    },
+    "granted_digest": {
+      "type": "string"
+    },
+    "edited": {
+      "type": "boolean"
+    }
   }
 }

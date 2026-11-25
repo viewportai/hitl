@@ -64,7 +64,16 @@ describe("policy-eval vectors", () => {
           const out = json(decision) as unknown as Doc;
           record(file, String(c.name), { decision: out });
           const e = c.expect as Doc;
-          for (const key of ["effect", "rules", "requirements", "reason", "edits", "on_timeout", "timeout_ms", "limited"]) {
+          for (const key of [
+            "effect",
+            "rules",
+            "requirements",
+            "reason",
+            "edits",
+            "on_timeout",
+            "timeout_ms",
+            "limited",
+          ]) {
             if (e[key] !== undefined) expect(out[key], key).toEqual(e[key]);
           }
           for (const [rule, status] of Object.entries((e.trace ?? {}) as Record<string, string>)) {
@@ -111,7 +120,11 @@ describe("digest vectors", () => {
           const bound = (c.bound_paths ?? []) as string[];
           const f = freezeArgs(action.args);
           out.action_digest = actionDigest(action, f.digest, bound);
-          const noise = actionDigest({ ...action, context: { ...action.context, trace_id: "changed" } }, f.digest, bound);
+          const noise = actionDigest(
+            { ...action, context: { ...action.context, trace_id: "changed" } },
+            f.digest,
+            bound,
+          );
           expect(noise).toBe(out.action_digest);
           const staging = actionDigest({ ...action, context: { ...action.context, env: "staging" } }, f.digest, bound);
           expect(staging).not.toBe(out.action_digest);
@@ -154,7 +167,8 @@ describe("lifecycle vectors", () => {
             approval: summary(r.approval),
           };
         } else {
-          const next = c.op === "expire" ? expireIfDue(approval, now, useByMs) : cancel(approval, String(c.reason), now);
+          const next =
+            c.op === "expire" ? expireIfDue(approval, now, useByMs) : cancel(approval, String(c.reason), now);
           out = { changed: next !== null, ...(next ? { approval: summary(next) } : {}) };
         }
         record(file, String(c.name), out);
@@ -190,7 +204,14 @@ describe("receipts vectors", () => {
       const sealed: Receipt[] = [];
       for (const e of list(chain.entries)) {
         const prev = sealed[sealed.length - 1];
-        sealed.push(seal(e.entry as Receipt, prev ? { seq: prev.seq, digest: prev.entry_digest } : null, String(e.id), String(e.at)));
+        sealed.push(
+          seal(
+            e.entry as Receipt,
+            prev ? { seq: prev.seq, digest: prev.entry_digest } : null,
+            String(e.id),
+            String(e.at),
+          ),
+        );
       }
       it(`${chain.name}: digests`, () => {
         const digests = sealed.map((r) => r.entry_digest);
@@ -210,7 +231,12 @@ describe("receipts vectors", () => {
           }
           if (typeof v.drop === "number") rs = rs.filter((r) => r.seq !== v.drop);
           const res = await verifyReceipts(rs, typeof v.anchor === "string" ? { anchor: v.anchor } : {});
-          const out = { ok: res.ok, count: res.count, head_seq: res.head?.seq ?? null, ...(res.error ? { error_seq: res.error.seq } : {}) };
+          const out = {
+            ok: res.ok,
+            count: res.count,
+            head_seq: res.head?.seq ?? null,
+            ...(res.error ? { error_seq: res.error.seq } : {}),
+          };
           record(file, `${chain.name}: ${v.name}`, out);
           for (const [k, want] of Object.entries(v.expect as Doc)) expect(out[k as keyof typeof out], k).toEqual(want);
         });
@@ -246,7 +272,11 @@ describe("signatures vectors", () => {
       });
       for (const v of list(s.verify)) {
         it(`standard webhooks: ${s.name} / ${v.name}`, async () => {
-          const headers = new Headers({ "webhook-id": String(s.id), "webhook-timestamp": String(s.timestamp), "webhook-signature": String(v.signature) });
+          const headers = new Headers({
+            "webhook-id": String(s.id),
+            "webhook-timestamp": String(s.timestamp),
+            "webhook-signature": String(v.signature),
+          });
           const r = await verifyStandardWebhook(String(s.secret), headers, String(s.body), Number(v.now));
           record(file, `standard webhooks: ${s.name} / ${v.name}`, { result: code(r) });
           expect(code(r)).toBe(v.expect);

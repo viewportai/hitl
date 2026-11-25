@@ -1192,6 +1192,22 @@ reaching stacks without an adapter), stateless signed approvals for edge deploym
 
 ---
 
+## Build amendments (from the build, Nov 25)
+
+Recorded here because the build found better shapes than the design text; each keeps the security properties.
+1. `respond` also returns `rejected` (non-member, self-approval, digest mismatch, already expired). Not an
+   exception: the channel renders it.
+2. Store CAS is `update(next, expected_version)` with the full record, no `appendReview`/patch shape. Simpler for
+   third-party stores and the contract suite covers races.
+3. Consume-time re-evaluation is a `decision` receipt with `phase: consume`; the receipt kinds stay those of 9.1.
+4. Approvals carry `bound_paths`, `nonce`, `superseded_by`. A stale `use_by` creates a new approval linked through
+   `superseded_by`. Exact grants bind a match digest that excludes the call id.
+5. `quorum()` in code counts code approvers; a quorum of people is YAML `quorum:` with `members`.
+6. An unregistered risk scorer scores 100 at runtime (fail closed); it is a load error when `scorers` is passed to
+   the constructor. Link tokens sign JCS-encoded claims so tokens are byte-identical across languages.
+7. `who-can` is not in v0.1 (moved to v0.2): it could not be built honestly yet.
+8. `authorize(..., consume=False)` is the hook mode used by adapters: decide only; the execution wrapper consumes.
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1200,10 +1216,10 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 
 - [x] DESIGN.md approved (api-designer reviewed)
 - [x] TS: policy engine, lifecycle, memory store, receipts chain on real @viewportai/core (45 tests)
-- [ ] TS: Gate, consume, grants, edits, approvers, sqlite/postgres stores, channels (cli, slack, webhook, web), crypto, events, otel, testing, CLI, index
+- [x] TS: Gate, consume, grants, edits, approvers, sqlite/postgres stores, channels (cli, slack, webhook, web), crypto, events, otel, testing, CLI, index (192 tests, 90.8% stmts; `who-can` deferred)
 - [ ] Python: full core surface (parity with TS)
-- [ ] Conformance vectors: policy-eval, policy-invalid, digest (done); lifecycle, receipts, signatures; both languages green
-- [ ] Infra: Makefile, hygiene files, CI, release-please, scripts (conformance, examples, docs)
+- [ ] Conformance vectors: policy-eval, policy-invalid, digest, lifecycle, receipts, signatures written; TS green (92); Python pending
+- [ ] Infra: Makefile and scripts (wip a250afc); hygiene files, CI, release-please still to do
 - [ ] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk
 - [ ] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (if clean)
 - [ ] Examples (no keys) both languages

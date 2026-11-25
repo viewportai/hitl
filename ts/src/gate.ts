@@ -39,7 +39,7 @@ import type {
 import { actionDigest, freezeArgs, matchDigest } from "./digest.js";
 import { HitlError } from "./errors.js";
 import { emitApproval } from "./events.js";
-import { initOtel, startSpan } from "./otel.js";
+import { initOtel, type SpanLike, startSpan, withSpan } from "./otel.js";
 import { Decision, type Facts, limitAmount, limitPartition, refusal, ruleScopeMatches } from "./policy/evaluate.js";
 import type { ApproverSpec, Rule } from "./policy/normalize.js";
 import { Policy, type PolicyInput } from "./policy/policy.js";
@@ -608,7 +608,9 @@ export class Gate {
     });
     let auth: Authorization;
     try {
-      auth = await this.authorizeInner(env, action0, { ...options, wait }, started);
+      auth = await withSpan(span, () =>
+        this.authorizeInner(env, action0, { ...options, wait, span } as AuthorizeOptions & { wait: boolean }, started),
+      );
     } catch (e) {
       span.recordError(errorType(e));
       span.end();
@@ -741,6 +743,8 @@ export class Gate {
       // 3. Ask: find or create the approval for this exact action.
       const key = `${options.key ?? `${options.adapter ?? "gate"}:${options.scope ?? "-"}:${action.call_id ?? discriminator}`}:${frozen.digest}`;
       let approval = await this.findCurrent(env, key);
+      const tp = approval?.trace?.traceparent;
+      if (typeof tp === "string") (options as { span?: SpanLike }).span?.link(tp);
       if (!approval) {
         const created = await this.io(() =>
           env.store.createOrGet(this.newApproval(env, action, frozen, decision, key, options)),
@@ -838,11 +842,16 @@ export class Gate {
       edits: decision.edits,
       deliveries: [],
       resume: options.resume ?? null,
-      trace: options.trace ?? null,
+      trace: options.trace ?? this.traceOf(options),
       bound_paths: [...frozen.boundPaths],
       nonce: frozen.nonce,
       superseded_by: null,
     };
+  }
+
+  private traceOf(options: AuthorizeOptions): Record<string, unknown> | null {
+    const tp = (options as { span?: SpanLike }).span?.traceparent();
+    return tp ? { traceparent: tp } : null;
   }
 
   private redactArgs(action: Action): unknown {

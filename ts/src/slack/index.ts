@@ -14,7 +14,9 @@ import type {
   RespondResult,
   Verified,
 } from "../channel/types.js";
+
 export type { FetchLike } from "../channel/util.js";
+
 import { defaultFetch, env, type FetchLike, renderArgs, required } from "../channel/util.js";
 import { verifySlack } from "../crypto/index.js";
 import { shortDigest } from "../digest.js";
