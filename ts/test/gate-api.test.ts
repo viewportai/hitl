@@ -197,3 +197,33 @@ describe("webhooks()", () => {
     expect((await h(new Request("https://x.test/api/webhook", { method: "POST", body: big }))).status).toBe(413);
   });
 });
+
+describe("redeem", () => {
+  it("redeems an existing approval, refuses tampered args without creating or notifying, passes allows", async () => {
+    const ch = inbox();
+    const events: unknown[] = [];
+    const { gate, store } = testGate(policy, { channels: [ch], sink: (e) => events.push(e) });
+    const action = { tool: "close_account", call_id: "r1", args: { id: "A" } };
+    const hook = await gate.authorize(action, { wait: false, consume: false });
+    await gate.respond(hook.approval?.id as string, approve({ by: "inbox:u" }));
+    const tampered = await gate.redeem({ ...action, args: { id: "B" } });
+    expect(tampered).toMatchObject({ status: "denied", code: "hitl.not_approved" });
+    expect(ch.requests).toHaveLength(1);
+    expect((await store.list({})).items).toHaveLength(1);
+    expect((await gate.redeem(action)).status).toBe("approved");
+    expect((await gate.redeem({ tool: "get_x", call_id: "r2" })).status).toBe("allowed");
+    expect((await gate.redeem({ tool: "nope", call_id: "r3" })).status).toBe("denied");
+    // The tampered attempt and the real execution of r1 are different outcomes: both are reported, each once.
+    expect(
+      events.filter((e) => (e as { call_id?: string }).call_id === "r1").map((e) => (e as { status: string }).status),
+    ).toEqual(["denied", "approved"]);
+  });
+
+  it("reports a refusal once when a hook and a wrapper both refuse the same call", async () => {
+    const events: unknown[] = [];
+    const { gate } = testGate(policy, { sink: (e) => events.push(e) });
+    await gate.authorize({ tool: "nope", call_id: "x1" }, { consume: false, adapter: "a", scope: "s" });
+    await gate.redeem({ tool: "nope", call_id: "x1" }, { adapter: "a", scope: "s" });
+    expect(events).toHaveLength(1);
+  });
+});

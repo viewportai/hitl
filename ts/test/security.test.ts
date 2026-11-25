@@ -203,18 +203,7 @@ describe("fail closed", () => {
     };
     const { gate } = testGate(policy, { receipts: failing });
     expect(await gate.authorize(refund(20))).toMatchObject({ status: "denied", code: "hitl.receipt_failed" });
-    let calls = 0;
-    const flaky: ReceiptStore = {
-      append: async (r) => (++calls === 1 ? r : Promise.reject(new Error("disk full"))),
-      head: async () => null,
-      read: async function* () {},
-    };
-    const lost: string[] = [];
-    const { gate: g2 } = testGate(policy, { receipts: flaky, onError: (e) => lost.push(e.code) });
-    const a = await g2.authorize(refund(20));
-    expect(a.status).toBe("allowed");
-    await a.succeeded();
-    expect(lost).toContain("hitl.receipt_lost");
+    // Executed-receipt retries (hitl.receipt_lost) are covered on a FakeClock in fake-time.test.ts.
   });
 
   it("self approval is refused through identity resolution", async () => {

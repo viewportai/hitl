@@ -30,10 +30,7 @@ import {
   ToolGuardrailFunctionOutputFactory,
 } from "@openai/agents";
 import type { Tool } from "@viewportai/core";
-import type { Authorization } from "../authorization.js";
-import { HitlError } from "../errors.js";
-import { type Gate, gatedBy } from "../gate.js";
-import type { Action, Approval } from "../types.js";
+import { type Action, type Approval, type Authorization, type Gate, gatedBy, HitlError } from "../index.js";
 
 const ADAPTER = "openai-agents";
 const GATED = Symbol.for("viewportai.hitl.openai-agents.gated");
@@ -160,7 +157,9 @@ export function tools(gate: Gate, list: readonly ToolInput[], options: AdapterOp
     const invoke: AnyFunctionTool["invoke"] = async (runContext, input, details) => {
       let auth: Authorization;
       try {
-        auth = await authorize(callOf(parseArgs(input), details?.toolCall?.callId, runContext), { consume: true });
+        // Redeem only: tampered args find no approval and are refused without asking anyone again.
+        const call = callOf(parseArgs(input), details?.toolCall?.callId, runContext);
+        auth = await gate.redeem(buildAction(call, options), { adapter: ADAPTER, scope: scopeOf(call, options) });
       } catch (e) {
         return failText(e);
       }

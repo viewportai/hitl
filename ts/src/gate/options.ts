@@ -1,0 +1,186 @@
+/** Gate options, per-call options and the gated-tool marker. */
+
+import type { Clock, IdGenerator, SinkLike, Tool, ToolContext } from "@viewportai/core";
+import type { Approver } from "../approvers/index.js";
+import type { Authorization } from "../authorization.js";
+import type { Channel } from "../channel/types.js";
+import type { HitlError } from "../errors.js";
+import type { Gate } from "../gate.js";
+import type { PolicyInput } from "../policy/policy.js";
+import type { HitlStore, ReceiptStore } from "../store/types.js";
+import type { Action, Approval, Effect, Review } from "../types.js";
+
+/** Structured, silent by default. Args and results are never logged at info level. */
+export interface Logger {
+  debug?(message: string, fields?: Record<string, unknown>): void;
+  info?(message: string, fields?: Record<string, unknown>): void;
+  warn?(message: string, fields?: Record<string, unknown>): void;
+  error?(message: string, fields?: Record<string, unknown>): void;
+}
+
+/** A named risk scorer: `(action) => 0..100`. Errors and timeouts score 100 (unknown means risky). */
+export type Scorer = (action: Readonly<Action>) => number | Promise<number>;
+
+/** Maps a principal (`slack:U01ABC`, `user:42`) to a canonical person id, for the self-approval check. */
+export type IdentityResolver =
+  | ((principal: string) => string | null | undefined | Promise<string | null | undefined>)
+  | Readonly<Record<string, string>>;
+
+export type GateMode = "wait" | "suspend";
+
+export interface GateOptions {
+  /** A path, folder, list, inline document, shorthand mapping or `Policy`. Default: `policies/` (Node). */
+  policy?: PolicyInput;
+  /** Overrides the policy files' `default`. */
+  default?: Effect;
+  /** Approvals, limits and grants. Default: `memory()`. */
+  store?: HitlStore;
+  /** Channels referenced by name from YAML approvers. */
+  channels?: readonly Channel[];
+  /** Approvers registered in code, by the name YAML uses (`approver: kyc`). */
+  approvers?: Readonly<Record<string, Approver>> | readonly Approver[];
+  /** Channel used by the implicit `default` approver. Default: the terminal (TTY), else the only channel. */
+  defaultChannel?: string;
+  /** Hash-chained receipts: a JSONL path (Node), a ReceiptStore, or `true` for the store's own receipts. */
+  receipts?: string | ReceiptStore | boolean;
+  /** Deny when a pre-execution receipt cannot be written. Default: true when receipts are on. */
+  receiptsRequired?: boolean;
+  /** Default `wait`. Adapters pick per call. */
+  mode?: GateMode;
+  identities?: IdentityResolver;
+  scorers?: Readonly<Record<string, Scorer>>;
+  /** Per scorer. Default 1000 ms. */
+  scorerTimeoutMs?: number;
+  /** Runs before args are persisted or sent to a channel. Digests always cover the unredacted args. */
+  redact?: (args: unknown, action: Readonly<Action>) => unknown;
+  /** What to tell the model on refusal. */
+  denyMessage?: (authorization: Authorization) => string;
+  onDecided?: (approval: Approval) => void | Promise<void>;
+  /** `hitl.receipt_lost` and other errors that cannot fail the call. */
+  onError?: (error: HitlError) => void;
+  logger?: Logger;
+  /** Emit `approval` events here instead of the ambient sink. */
+  sink?: SinkLike;
+  clock?: Clock;
+  ids?: IdGenerator;
+  /** Merged under every action's `context` (e.g. `{ env: "production" }`). */
+  context?: Readonly<Record<string, unknown>>;
+  tenant?: string;
+  /** Approval timeout when neither rule nor approver sets one. Default `1h`. */
+  defaultTimeout?: string;
+  /** How long a limit reservation lives if the process dies before commit. Default `15m`. */
+  reservationTtl?: string;
+  /** Wait-mode polling bounds when the store cannot push. */
+  pollMs?: { min: number; max: number };
+}
+
+export interface AuthorizeOptions {
+  /** Wait for a terminal status (default: the gate's mode). `false` returns `pending` immediately. */
+  wait?: boolean;
+  /** Caller idempotency key. Required in suspend mode when the action has no `call_id`. */
+  key?: string;
+  /** Adapter slug and scope for the default key `<adapter>:<scope>:<call_id>`. */
+  adapter?: string;
+  scope?: string;
+  /** Consume the approval and reserve limits now (default true). Native hooks pass false; the execution wrapper consumes. */
+  consume?: boolean;
+  /**
+   * Create an approval when the action needs one (default true). `false` only redeems an existing approval for
+   * this exact action: with none, the call is refused (`hitl.not_approved`) and nobody is notified. Execution
+   * wrappers use it through `gate.redeem`.
+   */
+  create?: boolean;
+  /** Id of the recorded `tool_call` event this action belongs to (set by `gate.wrap`; adapters may pass it). */
+  toolCallId?: string;
+  signal?: AbortSignal;
+  /** What an adapter needs to resume, stored on the approval. */
+  resume?: Record<string, unknown>;
+  /** Trace context stored on the approval (links spans across a suspend). */
+  trace?: Record<string, unknown>;
+  /** The tool's input schema: args that fail it are denied with `hitl.invalid_args` before any rule runs. */
+  inputSchema?: Record<string, unknown>;
+  sink?: SinkLike;
+}
+
+export interface RespondOptions {
+  /** Count this review for every requirement (trusted resume payloads, `trust_resume`). Recorded on receipts. */
+  trusted?: boolean;
+  via?: Review["decided_via"];
+}
+
+export interface PolicyInfo {
+  digest: string;
+  files: readonly string[];
+  rules: number;
+}
+
+/** Options for `gate.tool({...})`, on top of core's `defineTool` shape. */
+export interface GatedToolOptions {
+  /** Resource id for the action, e.g. `(args) => \`order:${args.order_id}\``. */
+  resource?: (args: never) => string | undefined;
+  /** Extra context for every call of this tool. */
+  context?: Readonly<Record<string, unknown>>;
+}
+
+/** A gated callable: call it like a function, pass it anywhere a core `Tool` goes. */
+export type GatedTool<A, R> = ((args: A, context?: ToolContext) => Promise<R>) &
+  Tool<A, R> & { readonly tool: Tool<A, R> };
+
+export const GATED = Symbol.for("viewportai.hitl.gated");
+
+interface GatedMark {
+  readonly gate: Gate;
+  readonly tool: Tool;
+}
+
+/** If `tool` is gated, the gate and the original (ungated) tool. Adapters unwrap so a call is never gated twice. */
+export function gatedBy(tool: unknown): GatedMark | undefined {
+  if ((typeof tool !== "object" && typeof tool !== "function") || tool === null) return undefined;
+  return (tool as { [GATED]?: GatedMark })[GATED];
+}
+
+/** Per-call options adapters pass through `ToolContext.attributes.hitl`. */
+export interface ToolCallOptions extends AuthorizeOptions {
+  actor?: Action["actor"];
+  tenant?: string;
+  context?: Record<string, unknown>;
+  resource?: string;
+}
+
+const OPTION_KEYS = new Set([
+  "policy",
+  "store",
+  "channels",
+  "approvers",
+  "defaultChannel",
+  "receipts",
+  "receiptsRequired",
+  "mode",
+  "identities",
+  "scorers",
+  "scorerTimeoutMs",
+  "redact",
+  "denyMessage",
+  "onDecided",
+  "onError",
+  "logger",
+  "sink",
+  "clock",
+  "ids",
+  "context",
+  "tenant",
+  "defaultTimeout",
+  "reservationTtl",
+  "pollMs",
+  "default",
+]);
+
+const EFFECTS = new Set(["allow", "ask", "deny"]);
+
+/** An object is a policy document (not options) when it has `rules`/`version` or every value is an effect. */
+export function isPolicyDocument(v: Record<string, unknown>): boolean {
+  if ("rules" in v || "version" in v || "tests" in v || "$schema" in v || "risk" in v) return true;
+  const entries = Object.entries(v);
+  if (entries.length > 0 && entries.every(([, x]) => typeof x === "string" && EFFECTS.has(x))) return true;
+  return !Object.keys(v).every((k) => OPTION_KEYS.has(k));
+}

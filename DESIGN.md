@@ -1208,6 +1208,33 @@ Recorded here because the build found better shapes than the design text; each k
 7. `who-can` is not in v0.1 (moved to v0.2): it could not be built honestly yet.
 8. `authorize(..., consume=False)` is the hook mode used by adapters: decide only; the execution wrapper consumes.
 
+9. Args are validated by core before any middleware when a tool has a JSON Schema `input_schema` (core c0ec5dc):
+   a gated tool with bad args raises core's `SpecError` (`core.tool_args_invalid`) before the gate runs.
+   `hitl.invalid_args` (deny before any rule) still applies to direct `authorize(..., input_schema=...)` calls.
+10. Every timed wait (wait-mode expiry, store polling, scorer timeouts, receipt retries) sleeps on the injected
+    `Clock` (`clock.sleep`), so a `FakeClock` drives long-horizon approvals with no real waiting.
+11. Adapters, verified against the real SDKs (Nov 25: @langchain/langgraph 1.7.5, langchain 1.6.8,
+    @anthropic-ai/claude-agent-sdk 0.3.332, @openai/agents 0.22.0, ai 7.0.182):
+    - LangGraph: `createAgent` accepts only LangChain tools, so core or gated tools go through
+      `tools(gate, [...])` first (the middleware skips tools that gate themselves). LangChain wraps middleware errors
+      in `MiddlewareError`; `hitl.checkpointer_required` is its `cause`. A re-interrupt after an early wake-up gets
+      a new interrupt id; `resume()` reads the latest ids. `resumer(graph)` returns an `on_decided` hook.
+    - Claude Agent SDK: `defer` is honored only in non-interactive runs with one tool call per turn; otherwise the
+      call falls through to Claude's own permission flow. **Wait mode is the default**; `mode: "suspend"` is opt-in
+      and falls back to wait when two calls are in flight. Hooks set `onFailure: "block"` (the SDK default lets a
+      throwing hook's tool run: fail open). Hook timeout default is 600s in SDK and CLI. The SDK matcher is an exact
+      string or unanchored regex, so `only` globs compile to anchored regexes and are re-checked with core `glob`.
+      SDK MCP handlers get no `tool_use_id`: `tools(gate, defs, { server })` binds through a ticket keyed by tool
+      name and args digest; a call with no matching ticket is refused. Built-in tools have no wrapper, so the hook
+      consumes and PostToolUse / PostToolUseFailure settle limits and the `executed` receipt.
+    - OpenAI Agents: tool input guardrails run after approval (unless `preApprovalInputGuardrails`), so
+      `needsApproval` is true only while an approval is pending and the guardrail refuses anything not granted.
+      Approval key scope defaults to `-` plus the call id (`scope` overrides). `onApproval` (hosted MCP) settles on
+      approve, so its `executed` receipt records the hand-off.
+    - Vercel AI SDK: call-level `toolApproval` exists and may be async; approval keys use `toolCallId` (`approvalId`
+      is not visible inside `toolApproval`). `responses()` answers only requests without a tool result, strips
+      client-sent approval responses and writes the store's decision. `uiChannel()` moves to v0.2.
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1219,8 +1246,8 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] TS: Gate, consume, grants, edits, approvers, sqlite/postgres stores, channels (cli, slack, webhook, web), crypto, events, otel, testing, CLI, index (192 tests, 90.8% stmts; `who-can` deferred)
 - [ ] Python: full core surface (parity with TS)
 - [ ] Conformance vectors: policy-eval, policy-invalid, digest, lifecycle, receipts, signatures written; TS green (92); Python pending
-- [ ] Infra: Makefile and scripts (wip a250afc); hygiene files, CI, release-please still to do
-- [ ] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk
+- [x] Infra: Makefile, hygiene files, CI, release-please (scripts: conformance done; examples/docs runners in the docs phase)
+- [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk (53 tests, real SDKs, fakes)
 - [ ] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (if clean)
 - [ ] Examples (no keys) both languages
 - [ ] README quickstarts, docs/ (index, quickstart, concepts, guides >= 2, reference), CHANGELOG

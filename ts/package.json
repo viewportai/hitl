@@ -85,6 +85,10 @@
       "types": "./dist/openai-agents/index.d.ts",
       "default": "./dist/openai-agents/index.js"
     },
+    "./ai-sdk": {
+      "types": "./dist/ai-sdk/index.d.ts",
+      "default": "./dist/ai-sdk/index.js"
+    },
     "./schemas/*": "./schemas/*",
     "./package.json": "./package.json"
   },
@@ -156,7 +160,7 @@
     "@types/node": "^22.20.7",
     "@types/pg": "8.23.1",
     "@vitest/coverage-v8": "5.1.2",
-    "ai": "7.0.181",
+    "ai": "7.0.182",
     "better-sqlite3": "12.11.1",
     "langchain": "1.6.8",
     "pg": "8.23.1",

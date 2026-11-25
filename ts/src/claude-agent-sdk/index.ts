@@ -32,10 +32,7 @@ import type {
   SdkMcpToolDefinition,
 } from "@anthropic-ai/claude-agent-sdk";
 import { compileMatcher, jcsDigest } from "@viewportai/core";
-import type { Authorization } from "../authorization.js";
-import { HitlError } from "../errors.js";
-import type { Gate } from "../gate.js";
-import type { Action, Approval } from "../types.js";
+import { type Action, type Approval, type Authorization, type Gate, HitlError } from "../index.js";
 
 const ADAPTER = "claude-agent-sdk";
 
@@ -383,11 +380,11 @@ export function tools<T extends SdkMcpToolDefinition<any>>(gate: Gate, list: rea
         };
         const action = buildAction(call, options.action?.(call) ?? {});
         if (!ticket) delete action.call_id;
-        auth = await gate.authorize(action, {
-          wait: true,
-          adapter: ADAPTER,
-          scope: ticket?.sessionId ?? "-",
-        });
+        // With a ticket the PreToolUse hook already decided: redeem only, never ask again. Without one (a tool the
+        // hook does not cover) this wrapper is the only gate, so it runs the full lifecycle.
+        auth = ticket
+          ? await gate.redeem(action, { adapter: ADAPTER, scope: ticket.sessionId ?? "-" })
+          : await gate.authorize(action, { wait: true, adapter: ADAPTER, scope: "-" });
       } catch (e) {
         return errorResult(failText(e));
       }

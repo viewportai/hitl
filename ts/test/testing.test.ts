@@ -79,8 +79,15 @@ describe("fakeApprovals", () => {
 
   it("rejects invalid args before any rule runs", async () => {
     using approvals = fakeApprovals();
-    await expect(issueRefund({ order_id: "A", amount: "lots" } as never)).rejects.toThrow(ActionDenied);
-    expect(approvals.last?.status).toBe("denied");
+    // Core validates tool args against input_schema before middlewares run, so the gate never sees them.
+    await expect(issueRefund({ order_id: "A", amount: "lots" } as never)).rejects.toThrow();
+    expect(approvals.decisions).toHaveLength(0);
+    // Direct authorize calls with a schema are denied by the gate itself.
+    const auth = await gate.authorize(
+      { tool: "issue_refund", args: { amount: "lots" } },
+      { inputSchema: { type: "object", properties: { amount: { type: "number" } } } },
+    );
+    expect(auth).toMatchObject({ status: "denied", code: "hitl.invalid_args" });
   });
 
   it("decide and toDecide check policies without running tools", () => {

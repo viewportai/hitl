@@ -9,6 +9,8 @@ export interface ApprovalEventInput {
   decision: Decision;
   approval: Approval | null;
   waitMs?: number;
+  /** Id of the recorded `tool_call` event under review. */
+  toolCallId?: string;
   sink?: SinkLike;
 }
 
@@ -26,6 +28,7 @@ export function emitApproval(e: ApprovalEventInput): void {
     decided_by: e.approval?.decided_by ?? "policy",
   };
   if (e.callId !== undefined) event.call_id = e.callId;
+  if (e.toolCallId !== undefined) event.tool_call_id = e.toolCallId;
   if (e.approval) event.approval_id = e.approval.id;
   if (e.waitMs !== undefined) event.wait_ms = Math.round(e.waitMs);
   // biome-ignore lint/suspicious/noExplicitAny: the ApprovalEvent type is open; extra fields are additive

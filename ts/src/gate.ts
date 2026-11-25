@@ -7,14 +7,13 @@
 
 import {
   type Clock,
-  compileMatcher,
+  currentSpanId,
   type DefineToolOptions,
   defineTool,
   type IdGenerator,
   isoTimestamp,
   type JsonSchemaObject,
   parseDuration,
-  type SinkLike,
   type StandardJsonSchema,
   systemClock,
   type Tool,
@@ -28,17 +27,38 @@ import { applyReview, cancel as cancelTransition, expireIfDue } from "./approval
 import { approvalRequest } from "./approval/request.js";
 import { type Approver, type ApproverContext, type Deferred, human, isDeferred } from "./approvers/index.js";
 import { Authorization } from "./authorization.js";
-import type {
-  ApprovalRequest,
-  Channel,
-  Inbound,
-  InboundRequest,
-  InboundResponse,
-  RespondResult,
-} from "./channel/types.js";
+import type { ApprovalRequest, Channel, RespondResult } from "./channel/types.js";
 import { actionDigest, freezeArgs, matchDigest } from "./digest.js";
 import { HitlError } from "./errors.js";
 import { emitApproval } from "./events.js";
+import {
+  DEFAULT_RESERVATION_TTL,
+  DEFAULT_TIMEOUT,
+  type Env,
+  errorType,
+  type Frozen,
+  MAX_CAS_RETRIES,
+  ReceiptFailure,
+  StoreFailure,
+  TIMED_OUT,
+} from "./gate/internals.js";
+import {
+  type AuthorizeOptions,
+  GATED,
+  type GatedTool,
+  type GatedToolOptions,
+  type GateOptions,
+  gatedBy,
+  isPolicyDocument,
+  type Logger,
+  type PolicyInfo,
+  type RespondOptions,
+  type Scorer,
+  type ToolCallOptions,
+} from "./gate/options.js";
+import { actionFields, approvalEntry, decisionEntry, responseEntry } from "./gate/receipts.js";
+import { safeCall, type ToolArgs, validateArgs } from "./gate/tools.js";
+import { type WebhookOptions, webhookHandler } from "./gate/webhooks.js";
 import { initOtel, type SpanLike, startSpan, withSpan } from "./otel.js";
 import { Decision, type Facts, limitAmount, limitPartition, refusal, ruleScopeMatches } from "./policy/evaluate.js";
 import type { ApproverSpec, Rule } from "./policy/normalize.js";
@@ -53,241 +73,13 @@ import {
   type Action,
   type Approval,
   type AuthorizationStatus,
-  type Effect,
   type Grant,
   isTerminal,
   type Requirement,
   type Review,
   type ReviewInput,
 } from "./types.js";
-import { isPlainObject } from "./util.js";
-
-// ---------------------------------------------------------------- options
-
-/** Structured, silent by default. Args and results are never logged at info level. */
-export interface Logger {
-  debug?(message: string, fields?: Record<string, unknown>): void;
-  info?(message: string, fields?: Record<string, unknown>): void;
-  warn?(message: string, fields?: Record<string, unknown>): void;
-  error?(message: string, fields?: Record<string, unknown>): void;
-}
-
-/** A named risk scorer: `(action) => 0..100`. Errors and timeouts score 100 (unknown means risky). */
-export type Scorer = (action: Readonly<Action>) => number | Promise<number>;
-
-/** Maps a principal (`slack:U01ABC`, `user:42`) to a canonical person id, for the self-approval check. */
-export type IdentityResolver =
-  | ((principal: string) => string | null | undefined | Promise<string | null | undefined>)
-  | Readonly<Record<string, string>>;
-
-export type GateMode = "wait" | "suspend";
-
-export interface GateOptions {
-  /** A path, folder, list, inline document, shorthand mapping or `Policy`. Default: `policies/` (Node). */
-  policy?: PolicyInput;
-  /** Overrides the policy files' `default`. */
-  default?: Effect;
-  /** Approvals, limits and grants. Default: `memory()`. */
-  store?: HitlStore;
-  /** Channels referenced by name from YAML approvers. */
-  channels?: readonly Channel[];
-  /** Approvers registered in code, by the name YAML uses (`approver: kyc`). */
-  approvers?: Readonly<Record<string, Approver>> | readonly Approver[];
-  /** Channel used by the implicit `default` approver. Default: the terminal (TTY), else the only channel. */
-  defaultChannel?: string;
-  /** Hash-chained receipts: a JSONL path (Node), a ReceiptStore, or `true` for the store's own receipts. */
-  receipts?: string | ReceiptStore | boolean;
-  /** Deny when a pre-execution receipt cannot be written. Default: true when receipts are on. */
-  receiptsRequired?: boolean;
-  /** Default `wait`. Adapters pick per call. */
-  mode?: GateMode;
-  identities?: IdentityResolver;
-  scorers?: Readonly<Record<string, Scorer>>;
-  /** Per scorer. Default 1000 ms. */
-  scorerTimeoutMs?: number;
-  /** Runs before args are persisted or sent to a channel. Digests always cover the unredacted args. */
-  redact?: (args: unknown, action: Readonly<Action>) => unknown;
-  /** What to tell the model on refusal. */
-  denyMessage?: (authorization: Authorization) => string;
-  onDecided?: (approval: Approval) => void | Promise<void>;
-  /** `hitl.receipt_lost` and other errors that cannot fail the call. */
-  onError?: (error: HitlError) => void;
-  logger?: Logger;
-  /** Emit `approval` events here instead of the ambient sink. */
-  sink?: SinkLike;
-  clock?: Clock;
-  ids?: IdGenerator;
-  /** Merged under every action's `context` (e.g. `{ env: "production" }`). */
-  context?: Readonly<Record<string, unknown>>;
-  tenant?: string;
-  /** Approval timeout when neither rule nor approver sets one. Default `1h`. */
-  defaultTimeout?: string;
-  /** How long a limit reservation lives if the process dies before commit. Default `15m`. */
-  reservationTtl?: string;
-  /** Wait-mode polling bounds when the store cannot push. */
-  pollMs?: { min: number; max: number };
-}
-
-export interface AuthorizeOptions {
-  /** Wait for a terminal status (default: the gate's mode). `false` returns `pending` immediately. */
-  wait?: boolean;
-  /** Caller idempotency key. Required in suspend mode when the action has no `call_id`. */
-  key?: string;
-  /** Adapter slug and scope for the default key `<adapter>:<scope>:<call_id>`. */
-  adapter?: string;
-  scope?: string;
-  /** Consume the approval and reserve limits now (default true). Native hooks pass false; the execution wrapper consumes. */
-  consume?: boolean;
-  signal?: AbortSignal;
-  /** What an adapter needs to resume, stored on the approval. */
-  resume?: Record<string, unknown>;
-  /** Trace context stored on the approval (links spans across a suspend). */
-  trace?: Record<string, unknown>;
-  /** The tool's input schema: args that fail it are denied with `hitl.invalid_args` before any rule runs. */
-  inputSchema?: Record<string, unknown>;
-  sink?: SinkLike;
-}
-
-export interface RespondOptions {
-  /** Count this review for every requirement (trusted resume payloads, `trust_resume`). Recorded on receipts. */
-  trusted?: boolean;
-  via?: Review["decided_via"];
-}
-
-export interface PolicyInfo {
-  digest: string;
-  files: readonly string[];
-  rules: number;
-}
-
-/** Options for `gate.tool({...})`, on top of core's `defineTool` shape. */
-export interface GatedToolOptions {
-  /** Resource id for the action, e.g. `(args) => \`order:${args.order_id}\``. */
-  resource?: (args: never) => string | undefined;
-  /** Extra context for every call of this tool. */
-  context?: Readonly<Record<string, unknown>>;
-}
-
-/** A gated callable: call it like a function, pass it anywhere a core `Tool` goes. */
-export type GatedTool<A, R> = ((args: A, context?: ToolContext) => Promise<R>) &
-  Tool<A, R> & { readonly tool: Tool<A, R> };
-
-const GATED = Symbol.for("viewportai.hitl.gated");
-
-interface GatedMark {
-  readonly gate: Gate;
-  readonly tool: Tool;
-}
-
-/** If `tool` is gated, the gate and the original (ungated) tool. Adapters unwrap so a call is never gated twice. */
-export function gatedBy(tool: unknown): GatedMark | undefined {
-  if ((typeof tool !== "object" && typeof tool !== "function") || tool === null) return undefined;
-  return (tool as { [GATED]?: GatedMark })[GATED];
-}
-
-/** Per-call options adapters pass through `ToolContext.attributes.hitl`. */
-export interface ToolCallOptions extends AuthorizeOptions {
-  actor?: Action["actor"];
-  tenant?: string;
-  context?: Record<string, unknown>;
-  resource?: string;
-}
-
-// ---------------------------------------------------------------- internals
-
-const DEFAULT_TIMEOUT = "1h";
-const DEFAULT_RESERVATION_TTL = "15m";
-const MAX_CAS_RETRIES = 16;
-
-interface Env {
-  readonly store: HitlStore;
-  readonly clock: Clock;
-  readonly receipts: ReceiptLog | null;
-  readonly fake: FakeScope | undefined;
-}
-
-interface Frozen {
-  readonly action: Action;
-  readonly args: unknown;
-  readonly argsDigest: string;
-  readonly digest: string;
-  readonly nonce: string | null;
-  readonly boundPaths: readonly string[];
-}
-
-class StoreFailure extends Error {
-  constructor(override readonly cause: unknown) {
-    super("store unavailable");
-  }
-}
-
-class ReceiptFailure extends Error {
-  constructor(override readonly cause: unknown) {
-    super("receipt append failed");
-  }
-}
-
-const OPTION_KEYS = new Set([
-  "policy",
-  "store",
-  "channels",
-  "approvers",
-  "defaultChannel",
-  "receipts",
-  "receiptsRequired",
-  "mode",
-  "identities",
-  "scorers",
-  "scorerTimeoutMs",
-  "redact",
-  "denyMessage",
-  "onDecided",
-  "onError",
-  "logger",
-  "sink",
-  "clock",
-  "ids",
-  "context",
-  "tenant",
-  "defaultTimeout",
-  "reservationTtl",
-  "pollMs",
-  "default",
-]);
-
-const EFFECTS = new Set(["allow", "ask", "deny"]);
-
-/** An object is a policy document (not options) when it has `rules`/`version` or every value is an effect. */
-function isPolicyDocument(v: Record<string, unknown>): boolean {
-  if ("rules" in v || "version" in v || "tests" in v || "$schema" in v || "risk" in v) return true;
-  const entries = Object.entries(v);
-  if (entries.length > 0 && entries.every(([, x]) => typeof x === "string" && EFFECTS.has(x))) return true;
-  return !Object.keys(v).every((k) => OPTION_KEYS.has(k));
-}
-
-const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
-  new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason);
-    const t = setTimeout(done, ms);
-    function done() {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }
-    function onAbort() {
-      clearTimeout(t);
-      reject(signal?.reason);
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-
-const errorType = (e: unknown): string =>
-  e instanceof HitlError
-    ? e.code
-    : e instanceof Error
-      ? e.constructor.name === "Error"
-        ? "Error"
-        : e.constructor.name
-      : typeof e;
+import { isPlainObject, sleepOn } from "./util.js";
 
 // ---------------------------------------------------------------- Gate
 
@@ -299,6 +91,22 @@ const errorType = (e: unknown): string =>
  * const issueRefund = gate.tool({ name: "issue_refund", input_schema, execute });
  * ```
  */
+export type {
+  AuthorizeOptions,
+  GatedTool,
+  GatedToolOptions,
+  GateMode,
+  GateOptions,
+  IdentityResolver,
+  Logger,
+  PolicyInfo,
+  RespondOptions,
+  Scorer,
+  ToolCallOptions,
+} from "./gate/options.js";
+export { gatedBy } from "./gate/options.js";
+export type { WebhookOptions } from "./gate/webhooks.js";
+
 export class Gate {
   private policyValue: Policy;
   private readonly policyInput: PolicyInput | undefined;
@@ -314,6 +122,8 @@ export class Gate {
   private readonly defaultTimeoutMs: number;
   private readonly reservationTtlMs: number;
   private readonly warned = new Set<string>();
+  /** Gated actions (by call id) whose outcome was already reported, bounded. */
+  private readonly observed = new Set<string>();
 
   /** Remembered approvals: `gate.grants.revoke(id)`. */
   readonly grants: { revoke(id: string): Promise<boolean>; list(action: Action): Promise<Grant[]> };
@@ -480,7 +290,7 @@ export class Gate {
     };
   }
 
-  private async score(action: Action): Promise<number> {
+  private async score(action: Action, clock: Clock): Promise<number> {
     let total = typeof action.risk === "number" && Number.isFinite(action.risk) ? action.risk : 0;
     const timeoutMs = this.options.scorerTimeoutMs ?? 1000;
     for (const name of this.policyValue.risk) {
@@ -493,20 +303,20 @@ export class Gate {
         total += 100;
         continue;
       }
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      const stop = new AbortController();
       try {
-        const v = await Promise.race([
-          Promise.resolve().then(() => fn(action)),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("scorer timed out")), timeoutMs);
-          }),
-        ]);
+        const timedOut = sleepOn(clock, timeoutMs, stop.signal).then(
+          () => TIMED_OUT,
+          () => TIMED_OUT,
+        );
+        const v = await Promise.race([Promise.resolve().then(() => fn(action)), timedOut]);
+        if (v === TIMED_OUT) throw new Error("scorer timed out");
         total += typeof v === "number" && Number.isFinite(v) ? v : 100;
       } catch (e) {
         this.log("warn", `risk scorer "${name}" failed; it scores 100`, { scorer: name, error: errorType(e) });
         total += 100;
       } finally {
-        if (timer) clearTimeout(timer);
+        stop.abort();
       }
     }
     return Math.max(0, Math.min(100, Math.round(total)));
@@ -567,7 +377,7 @@ export class Gate {
   async evaluate(input: Action): Promise<Decision> {
     const env = this.env();
     const action = this.normalizeAction(input);
-    action.risk = await this.score(action);
+    action.risk = await this.score(action, env.clock);
     let frozen: Frozen;
     try {
       frozen = this.freeze(action, null);
@@ -629,10 +439,28 @@ export class Gate {
     return auth;
   }
 
+  /**
+   * The execution-time check for adapters with a native approval step: like `authorize` with `consume: true`, but it
+   * only redeems an approval that already exists for this exact action and never creates one. Args tampered with
+   * after approval are refused (`hitl.not_approved`) without a new pending approval or a channel notification.
+   * Allowed actions still pass (and reserve limits); denied ones are refused.
+   */
+  redeem(input: Action, options: Omit<AuthorizeOptions, "create" | "consume"> = {}): Promise<Authorization> {
+    return this.authorize(input, { wait: false, ...options, create: false, consume: true });
+  }
+
   /** One event per gated action at its outcome; the execution point owns it when a hook only checked. */
   private observe(env: Env, auth: Authorization, options: AuthorizeOptions, started: number): void {
     if (auth.status === "pending") return;
     if (options.consume === false && auth.granted) return;
+    // A hook and an execution wrapper can both reach the same outcome for one call: report it once. Keyed by status
+    // too, so a later grant is never hidden behind an earlier refusal.
+    if (auth.action.call_id !== undefined) {
+      const key = `${options.adapter ?? "gate"}\u0000${options.scope ?? "-"}\u0000${auth.action.tool}\u0000${auth.action.call_id}\u0000${auth.status}`;
+      if (this.observed.has(key)) return;
+      this.observed.add(key);
+      if (this.observed.size > 4096) this.observed.delete(this.observed.values().next().value as string);
+    }
     const approval = auth.approval;
     const waitMs = approval?.decided_at
       ? Math.max(0, Date.parse(approval.decided_at) - Date.parse(approval.requested_at))
@@ -641,6 +469,7 @@ export class Gate {
       emitApproval({
         tool: auth.action.tool,
         ...(auth.action.call_id !== undefined ? { callId: auth.action.call_id } : {}),
+        ...(options.toolCallId !== undefined ? { toolCallId: options.toolCallId } : {}),
         status: auth.status,
         decision: auth.decision,
         approval,
@@ -705,11 +534,11 @@ export class Gate {
       const problem = validateArgs(options.inputSchema, action0.args);
       if (problem) {
         const d = refusal(digest0, `Invalid args: ${problem}`);
-        await this.receipt(env, this.decisionEntry(action0, null, d, "authorize", "hitl.invalid_args"), false);
+        await this.receipt(env, decisionEntry(action0, null, d, "authorize", "hitl.invalid_args"), false);
         return this.refuse(action0, d, "hitl.invalid_args", d.reason);
       }
     }
-    action0.risk = await this.score(action0);
+    action0.risk = await this.score(action0, env.clock);
     const discriminator =
       action0.call_id !== undefined ? null : options.key !== undefined ? `key:${options.key}` : this.ids.next("nonce");
     let frozen: Frozen;
@@ -723,7 +552,7 @@ export class Gate {
     try {
       // 2. Evaluate with fresh facts.
       const decision = this.evaluateWith(action, await this.facts(env, action, frozen));
-      await this.receipt(env, this.decisionEntry(action, frozen, decision, "authorize"), true);
+      await this.receipt(env, decisionEntry(action, frozen, decision, "authorize"), true);
       if (decision.effect === "deny")
         return this.refuse(action, decision, undefined, this.refusalMessage(null, decision, "denied"));
       if (decision.effect === "allow") {
@@ -745,13 +574,21 @@ export class Gate {
       let approval = await this.findCurrent(env, key);
       const tp = approval?.trace?.traceparent;
       if (typeof tp === "string") (options as { span?: SpanLike }).span?.link(tp);
+      if (!approval && options.create === false) {
+        return this.refuse(
+          action,
+          decision,
+          "hitl.not_approved",
+          "Not approved: no approval exists for this exact action (were the args changed after approval?)",
+        );
+      }
       if (!approval) {
         const created = await this.io(() =>
           env.store.createOrGet(this.newApproval(env, action, frozen, decision, key, options)),
         );
         approval = created.approval;
         if (created.created) {
-          await this.receipt(env, this.approvalEntry("approval_requested", approval), true);
+          await this.receipt(env, approvalEntry("approval_requested", approval), true);
           approval = await this.solicit(env, approval, options.wait, options.signal);
         }
       }
@@ -1071,13 +908,25 @@ export class Gate {
         if (!a) throw new StoreFailure(new Error(`approval ${id} disappeared`));
         if (isTerminal(a.status)) return a;
         if (signal?.aborted) throw signal.reason;
-        const untilExpiry = Date.parse(a.expires_at) - env.clock.now();
-        const ms = Math.max(1, Math.min(delay, untilExpiry > 0 ? untilExpiry + 1 : 1));
+        // load() applied expiry, so the deadline is still ahead: sleep on the injected clock until it, a store push, or
+        // the next poll (a fake clock fires all three only when advanced).
+        const ms = Math.max(1, Math.min(delay, Date.parse(a.expires_at) - env.clock.now()));
         if (it && !next) next = it.next().catch(() => undefined);
-        const changed = await Promise.race([
-          sleep(ms, signal).then(() => false),
-          ...(next ? [next.then(() => true)] : []),
-        ]);
+        const tick = new AbortController();
+        const sleepSignal = signal ? AbortSignal.any([signal, tick.signal]) : tick.signal;
+        const slept = sleepOn(env.clock, ms, sleepSignal).then(
+          () => false,
+          (e: unknown) => {
+            if (signal?.aborted) throw e;
+            return false;
+          },
+        );
+        let changed: boolean;
+        try {
+          changed = await Promise.race([slept, ...(next ? [next.then(() => true)] : [])]);
+        } finally {
+          tick.abort();
+        }
         if (changed) next = undefined;
         delay = Math.min(delay * 2, max);
       }
@@ -1202,7 +1051,7 @@ export class Gate {
       if (isConflict(sup)) this.log("debug", "superseding raced; continuing with the new approval");
       let next = created.approval;
       if (created.created) {
-        await this.receipt(env, this.approvalEntry("approval_requested", next), true);
+        await this.receipt(env, approvalEntry("approval_requested", next), true);
         next = await this.solicit(env, next, options.wait, options.signal);
       }
       return this.settle(env, next, action, frozen, options, started, depth + 1);
@@ -1230,11 +1079,7 @@ export class Gate {
       runAction,
       await this.facts(env, runAction, this.freeze(runAction, approval.nonce)),
     );
-    await this.receipt(
-      env,
-      { ...this.decisionEntry(runAction, null, fresh, "consume"), approval_id: approval.id },
-      true,
-    );
+    await this.receipt(env, { ...decisionEntry(runAction, null, fresh, "consume"), approval_id: approval.id }, true);
     if (fresh.effect === "deny") {
       return this.refuse(runAction, fresh, "hitl.policy_changed", this.refusalMessage(null, fresh, "denied"), approval);
     }
@@ -1406,7 +1251,7 @@ export class Gate {
     if (!env.receipts) return;
     const entry: ReceiptEntry = {
       kind: "executed",
-      ...this.actionFields(action, null),
+      ...actionFields(action, null),
       ...(approval ? { approval_id: approval.id } : {}),
       ok,
       ...(!ok && error !== undefined ? { error_type: errorType(error) } : {}),
@@ -1422,77 +1267,15 @@ export class Gate {
           );
           return;
         }
-        await sleep(25 * 4 ** attempt);
+        await sleepOn(env.clock, 25 * 4 ** attempt).catch(() => undefined);
       }
     }
-  }
-
-  // ---------------------------------------------------------------- receipts
-
-  private actionFields(action: Action, frozen: Frozen | null): Pick<ReceiptEntry, "action" | "tenant"> {
-    let argsDigest: string;
-    try {
-      argsDigest = frozen?.argsDigest ?? freezeArgs(action.args).digest;
-    } catch {
-      argsDigest = "sha256:unavailable";
-    }
-    return {
-      action: {
-        tool: action.tool,
-        args_digest: argsDigest,
-        ...(frozen ? { action_digest: frozen.digest } : {}),
-        ...(action.call_id !== undefined ? { call_id: action.call_id } : {}),
-        ...(action.actor?.id !== undefined ? { actor_id: action.actor.id } : {}),
-      },
-      ...(action.tenant !== undefined ? { tenant: action.tenant } : {}),
-    };
-  }
-
-  private decisionEntry(
-    action: Action,
-    frozen: Frozen | null,
-    d: Decision,
-    phase: "authorize" | "consume",
-    code?: string,
-  ): ReceiptEntry {
-    return {
-      kind: "decision",
-      phase,
-      ...this.actionFields(action, frozen),
-      policy_digest: d.policy_digest,
-      rules: [...d.rules],
-      effect: d.effect,
-      risk: d.risk,
-      ...(code ? { code } : {}),
-    };
-  }
-
-  private approvalEntry(kind: "approval_requested" | "approval_decided", a: Approval): ReceiptEntry {
-    return {
-      kind,
-      approval_id: a.id,
-      action: {
-        tool: a.action.tool,
-        args_digest: a.args_digest,
-        action_digest: a.action_digest,
-        ...(a.action.call_id !== undefined ? { call_id: a.action.call_id } : {}),
-        ...(a.action.actor?.id !== undefined ? { actor_id: a.action.actor.id } : {}),
-      },
-      ...(a.tenant !== null ? { tenant: a.tenant } : {}),
-      policy_digest: a.decision.policy_digest,
-      rules: [...a.decision.rules],
-      effect: a.decision.effect,
-      risk: a.decision.risk,
-      status: a.status,
-      ...(a.decided_by ? { decided_by: a.decided_by } : {}),
-      ...(a.granted_digest ? { granted_digest: a.granted_digest } : {}),
-    };
   }
 
   /** After every terminal transition: receipt, hooks, channel updates, grants. Hooks never change outcomes. */
   private async finalize(env: Env, a: Approval): Promise<void> {
     if (!isTerminal(a.status)) return;
-    await this.receipt(env, this.approvalEntry("approval_decided", a), false);
+    await this.receipt(env, approvalEntry("approval_decided", a), false);
     if (a.status === "approved") await this.rememberGrants(env, a);
     for (const hook of this.decidedHooks) {
       try {
@@ -1617,12 +1400,12 @@ export class Gate {
       if (outcome.kind === "conflict")
         return { status: "conflict", approval: outcome.approval, code: outcome.code, message: outcome.message };
       if (outcome.kind === "rejected") {
-        await this.receipt(env, this.responseEntry(a, review, outcome.code), false);
+        await this.receipt(env, responseEntry(a, review, outcome.code), false);
         return { status: "rejected", approval: outcome.approval, code: outcome.code, message: outcome.message };
       }
       const out = await this.io(() => env.store.update(outcome.approval, a.version));
       if (isConflict(out)) continue;
-      await this.receipt(env, this.responseEntry(out, review), false);
+      await this.receipt(env, responseEntry(out, review), false);
       if (outcome.decided) await this.finalize(env, out);
       return { status: "accepted", approval: out, decided: outcome.decided };
     }
@@ -1633,20 +1416,6 @@ export class Gate {
       approval: latest,
       code: "hitl.contention",
       message: "Too many concurrent answers; try again",
-    };
-  }
-
-  private responseEntry(a: Approval, r: Review, code?: string): ReceiptEntry {
-    return {
-      kind: "approval_response",
-      approval_id: a.id,
-      review_id: r.id,
-      answer: r.answer,
-      by: r.by,
-      ...(r.decided_via ? { decided_via: r.decided_via } : {}),
-      digest: r.digest,
-      ...(r.edited_args !== undefined ? { edited: true } : {}),
-      ...(code ? { code } : { status: a.status }),
     };
   }
 
@@ -1763,6 +1532,8 @@ export class Gate {
         ...authOptions,
         ...(call.context.signal && !authOptions.signal ? { signal: call.context.signal } : {}),
         ...(schema && Object.keys(schema).length > 0 ? { inputSchema: schema } : {}),
+        // Middlewares run inside the tool's recording span, so the open span is the `tool_call` event.
+        ...(currentSpanId() !== undefined ? { toolCallId: currentSpanId() as string } : {}),
       });
       auth.raiseForStatus();
       let result: unknown;
@@ -1799,98 +1570,20 @@ export class Gate {
     return fn;
   }
 
-  // ---------------------------------------------------------------- webhooks
-
   /**
    * One inbound handler for every channel with a receiver: a Fetch `(Request) => Promise<Response>`. Routes by the
-   * channel name in the path (`/hitl/slack`, `/api/hitl/webhook`). Reads the raw body before anything parses it.
+   * channel name in the path (`/hitl/slack`). Reads the raw body before anything parses it.
    */
-  webhooks(options: { basePath?: string; maxBodyBytes?: number } = {}): (request: Request) => Promise<Response> {
-    const maxBody = options.maxBodyBytes ?? 1_000_000;
-    return async (request) => {
-      const url = new URL(request.url);
-      let path = url.pathname;
-      if (options.basePath && path.startsWith(options.basePath)) path = path.slice(options.basePath.length);
-      const segments = path.split("/").filter(Boolean);
-      const idx = segments.findIndex((s) => this.channelMap.get(s)?.receiver !== undefined);
-      if (idx < 0) return json(404, { error: "not_found" });
-      const channel = this.channelMap.get(segments[idx] as string) as Channel;
-      const receiver = channel.receiver?.();
-      if (!receiver) return json(404, { error: "not_found" });
-      const declared = Number(request.headers.get("content-length") ?? "0");
-      if (declared > maxBody) return json(413, { error: "too_large" });
-      const body = await request.text();
-      if (body.length > maxBody) return json(413, { error: "too_large" });
-      const inbound: InboundRequest = {
-        method: request.method,
-        path: `/${segments.slice(idx + 1).join("/")}`.replace(/\/$/, ""),
-        headers: request.headers,
-        body,
-        query: url.searchParams,
-      };
-      try {
-        const env = this.env();
-        const verified = await receiver.verify(inbound, env.clock.now());
-        if (!verified.ok) {
-          this.log("warn", `rejected a ${channel.name} callback`, { code: verified.code, reason: verified.reason });
-          return json(verified.status, { error: verified.code });
-        }
-        const parsed: Inbound = await receiver.parse(verified);
-        if ("reply" in parsed) return toResponse(parsed.reply);
-        const result = await this.respondIn(env, parsed.approvalId, parsed.review, { via: "channel" });
-        if (receiver.reply) return toResponse(await receiver.reply(result, verified));
-        return json(result.status === "not_found" ? 404 : 200, {
-          status: result.status,
-          ...("approval" in result ? { approval_status: result.approval.status } : {}),
-          ...("code" in result ? { code: result.code } : {}),
-        });
-      } catch (e) {
-        if (e instanceof HitlError && e.code === "hitl.review_invalid") return json(400, { error: e.code });
-        this.reportError(
-          e instanceof HitlError ? e : new HitlError("hitl.webhook_failed", "A channel callback failed", { cause: e }),
-        );
-        return json(500, { error: "internal" });
-      }
-    };
+  webhooks(options: WebhookOptions = {}): (request: Request) => Promise<Response> {
+    return webhookHandler(
+      {
+        channels: this.channelMap,
+        now: () => this.env().clock.now(),
+        respond: (id, review, opts) => this.respondIn(this.env(), id, review, opts),
+        log: (level, message, fields) => this.log(level, message, fields),
+        reportError: (e) => this.reportError(e),
+      },
+      options,
+    );
   }
-}
-
-// ---------------------------------------------------------------- helpers
-
-/** The argument type `defineTool` infers from an `input_schema`. */
-type ToolArgs<S extends JsonSchemaObject | StandardJsonSchema> =
-  ReturnType<typeof defineTool<S, unknown>> extends Tool<infer A, unknown> ? A : never;
-
-function safeCall<T>(fn: (args: never) => T, args: unknown): T | undefined {
-  try {
-    return fn(args as never);
-  } catch {
-    return undefined;
-  }
-}
-
-const schemaCache = new WeakMap<object, ReturnType<typeof compileMatcher> | null>();
-
-/** Validate args against a tool's JSON Schema with core's `json_schema` matcher. Returns a problem or null. */
-function validateArgs(schema: Record<string, unknown>, args: unknown): string | null {
-  let m = schemaCache.get(schema);
-  if (m === undefined) {
-    try {
-      m = compileMatcher({ json_schema: schema });
-    } catch {
-      m = null;
-    }
-    schemaCache.set(schema, m);
-  }
-  if (m === null) return null;
-  const r = m.match(args);
-  return r.status === "pass" ? null : r.message;
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-}
-
-function toResponse(r: InboundResponse): Response {
-  return new Response(r.body ?? null, { status: r.status, ...(r.headers ? { headers: r.headers } : {}) });
 }

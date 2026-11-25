@@ -28,10 +28,7 @@ import {
 } from "@langchain/langgraph";
 import type { Tool } from "@viewportai/core";
 import { createMiddleware } from "langchain";
-import type { Authorization } from "../authorization.js";
-import { HitlError } from "../errors.js";
-import { type Gate, gatedBy } from "../gate.js";
-import type { Action, Approval } from "../types.js";
+import { type Action, type Approval, type Authorization, type Gate, gatedBy, HitlError } from "../index.js";
 
 const ADAPTER = "langgraph";
 const SELF_GATED = Symbol.for("viewportai.hitl.langgraph.gated");
