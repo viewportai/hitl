@@ -44,7 +44,10 @@ derived keys are crash-safe only after the lease. Execution keys are tenant-scop
 While a granted effect runs, its holder renews the lease every third of `executionLease` (`gate.wrap` and every
 adapter wrapper do this; host code calls `authorization.keepAlive()` or `renew()`), so a long effect is never taken
 over. Settling a derived key is bound to its holder: after a takeover, the old holder's settle is refused with
-`hitl.execution_lost` and the new holder's outcome stands. Keys you pass yourself are settled by key. `Authorization.execution_key` / `executionKey` is the key in use: effects that can
+`hitl.execution_lost` and the new holder's outcome stands. So for a derived key, settle through the `Authorization`
+the gate returned (`succeeded()` / `failed()`, which carry its owner); `gate.settle(key)` alone is refused. Keys you
+pass yourself are settled by key, from any process. `sweep()` re-checks the lease when it writes, so a takeover
+between its scan and its write is never recorded unsettled. `Authorization.execution_key` / `executionKey` is the key in use: effects that can
 run twice across a crash should key their own idempotency on it.
 
 ## Settle

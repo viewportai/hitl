@@ -20,3 +20,25 @@ describe("N9: sweep never records a renewed execution as unsettled", () => {
     expect((await store.getExecution(auth.executionKey as string))?.error_type).toBe("hitl.unsettled");
   });
 });
+
+describe("R7: a takeover between sweep's select and settle is not recorded unsettled", () => {
+  it("sweep's settle re-checks the lease", async () => {
+    const clock = new FakeClock();
+    const store = new MemoryStore();
+    const gate = new Gate({ send: "allow" }, { store, clock });
+    const action = { tool: "send", args: {}, call_id: "c1" };
+    await gate.authorize(action, { adapter: "x" });
+    clock.advance(20 * 60_000);
+    const due = store.dueExecutions.bind(store);
+    let winner: Awaited<ReturnType<Gate["authorize"]>> | undefined;
+    store.dueExecutions = async (...a) => {
+      const rows = await due(...a);
+      winner = await gate.authorize(action, { adapter: "x" });
+      return rows;
+    };
+    expect(await gate.sweep()).toBe(0);
+    expect(winner?.granted).toBe(true);
+    await winner?.succeeded();
+    expect((await store.getExecution(winner?.executionKey as string))?.ok).toBe(true);
+  });
+});

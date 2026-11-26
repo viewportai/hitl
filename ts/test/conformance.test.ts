@@ -361,7 +361,11 @@ describe("redact vectors", () => {
     });
     for (const c of list(doc.cases)) {
       it(String(c.name), () => {
-        const redacted = redactSecrets(c.args);
+        const redacted = redactSecrets(
+          c.args,
+          String(doc.key),
+          c.input_schema !== undefined ? { inputSchema: c.input_schema } : {},
+        );
         record(file, String(c.name), { redacted });
         expect(redacted).toEqual(c.expect);
       });

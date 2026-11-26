@@ -8,7 +8,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from viewportai.core import jcs
 
@@ -99,7 +99,16 @@ async def load_invariant_facts(
             sid = scope_id(inv.scope, action)
             if sid is not None:
                 history[inv.scope] = [e.event for e in await store.read_history(sid)]
-    return InvariantFacts(history=dict(history), usage=usage)
+    # R4: scopes whose history was lost (store side; the gate adds what it knows in process).
+    kinds: list[InvariantScope] = []
+    for i in invariants:
+        if _applies(i, action) and i.kind != "never" and i.scope not in kinds:
+            kinds.append(i.scope)
+    ids: list[tuple[InvariantScope, str]] = [(k, sid) for k in kinds if (sid := scope_id(k, action)) is not None]
+    tainted_in: Any = getattr(store, "tainted_scopes", None)
+    tainted: list[str] = list(await tainted_in([sid for _, sid in ids])) if tainted_in is not None and ids else []
+    tainted_kinds: tuple[InvariantScope, ...] = tuple(k for k, sid in ids if sid in tainted)
+    return InvariantFacts(history=dict(history), usage=usage, tainted=tainted_kinds)
 
 
 async def reserve_invariants(

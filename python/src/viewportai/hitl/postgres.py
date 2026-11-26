@@ -7,7 +7,9 @@ TypeScript package."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import math
 import re
 import weakref
@@ -37,7 +39,7 @@ from .store import (
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 
     from psycopg import AsyncConnection
 
@@ -151,6 +153,87 @@ class PostgresReceipts:
         return [str(r[0]) for r in rows]
 
 
+_log = logging.getLogger("viewportai.hitl")
+
+LISTEN_BACKOFF_S: Final = (0.1, 30.0)
+"""Reconnect backoff of the shared LISTEN connection, first and longest wait in seconds."""
+
+
+class _Listener:
+    """One LISTEN connection per store and event loop (review R3), outside the query pool, fanning notifications out to
+    waiters by approval id. It reconnects with backoff when the connection fails; while it is down waiters are simply
+    not woken, and the gate's polling (always running as a backstop) carries them. After a reconnect all waiters are
+    woken once, so a decision that landed while it was down is read promptly."""
+
+    def __init__(self, store: PostgresStore) -> None:
+        self._store = store
+        self._waiters: dict[str, set[asyncio.Event]] = {}
+        self._task: asyncio.Task[None] | None = None
+        self.connected = asyncio.Event()
+
+    def add(self, approval_id: str) -> asyncio.Event:
+        ev = asyncio.Event()
+        self._waiters.setdefault(approval_id, set()).add(ev)
+        if self._task is None or self._task.done():
+            self._task = asyncio.ensure_future(self._run())
+        return ev
+
+    def remove(self, approval_id: str, ev: asyncio.Event) -> None:
+        group = self._waiters.get(approval_id)
+        if group is not None:
+            group.discard(ev)
+            if not group:
+                del self._waiters[approval_id]
+        if not self._waiters and self._task is not None:
+            self._task.cancel()
+            self._task = None
+            self.connected.clear()
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        self.connected.clear()
+
+    def _wake_all(self) -> None:
+        for group in self._waiters.values():
+            for ev in group:
+                ev.set()
+
+    async def _run(self) -> None:
+        first, longest = LISTEN_BACKOFF_S
+        backoff = first
+        reconnect = False
+        while True:
+            conn: AsyncConnection[Any] | None = None
+            try:
+                conn = await self._store._new_conn()  # pyright: ignore[reportPrivateUsage]
+                await conn.execute(_sql(f"LISTEN {CHANNEL}"))
+                backoff = first
+                self.connected.set()
+                if reconnect:
+                    self._wake_all()
+                async for note in conn.notifies():
+                    for ev in self._waiters.get(note.payload, ()):
+                        ev.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _log.warning(
+                    "postgres LISTEN connection failed (%s); waiters poll until it reconnects", type(e).__name__
+                )
+            finally:
+                reconnect = True
+                self.connected.clear()
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        await conn.close()
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, longest)
+
+
 class PostgresStore:
     """PostgreSQL store. Construct with ``hitl.postgres(dsn)``; tables are created on first use. Connections are
     pooled per event loop (psycopg async connections belong to one loop), up to ``max_connections`` idle each."""
@@ -169,7 +252,17 @@ class PostgresStore:
         self.dsn = dsn
         self.tables = {
             k: f"{prefix}{k}"
-            for k in ("approvals", "limits", "grants", "receipts", "tenant_receipts", "history", "executions")
+            for k in (
+                "approvals",
+                "limits",
+                "grants",
+                "receipts",
+                "tenant_receipts",
+                "secrets",
+                "taints",
+                "history",
+                "executions",
+            )
         }
         self.readonly = readonly
         """Opened read-only (Console H2): no migrations, every write raises ``HitlError("hitl.read_only")``, and
@@ -181,6 +274,7 @@ class PostgresStore:
         )
         self._migrated = False
         self._receipts = PostgresReceipts(self)
+        self._listeners: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Listener] = weakref.WeakKeyDictionary()
 
     @property
     def name(self) -> str:
@@ -245,6 +339,8 @@ class PostgresStore:
                 f"CREATE INDEX IF NOT EXISTS {x}_due ON {x} (status, consumed_at)",
                 f"CREATE TABLE IF NOT EXISTS {r} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, "
                 "doc JSONB NOT NULL)",
+                f"CREATE TABLE IF NOT EXISTS {self.tables['secrets']} (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                f"CREATE TABLE IF NOT EXISTS {self.tables['taints']} (scope TEXT PRIMARY KEY, reason TEXT NOT NULL)",
                 f"CREATE TABLE IF NOT EXISTS {self.tables['tenant_receipts']} (tenant TEXT NOT NULL, "
                 "seq BIGINT NOT NULL, entry_digest TEXT NOT NULL, doc JSONB NOT NULL, PRIMARY KEY (tenant, seq))",
             ):
@@ -283,6 +379,10 @@ class PostgresStore:
         self._migrated = False
 
     async def close(self) -> None:
+        loop = asyncio.get_running_loop()
+        listener = self._listeners.pop(loop, None)
+        if listener is not None:
+            await listener.stop()
         for conns in list(self._idle.values()):
             while conns:
                 await conns.pop().close()
@@ -399,19 +499,70 @@ class PostgresStore:
         )
         return [Approval.model_validate(_doc(r[0])) for r in rows]
 
+    def _listener(self) -> _Listener:
+        loop = asyncio.get_running_loop()
+        listener = self._listeners.get(loop)
+        if listener is None:
+            listener = self._listeners[loop] = _Listener(self)
+        return listener
+
     async def watch(self, approval_id: str) -> AsyncIterator[Approval]:
-        """Pushes new versions of one approval via ``LISTEN/NOTIFY`` on a dedicated connection."""
-        conn = await self._new_conn()
+        """Pushes new versions of one approval via ``LISTEN/NOTIFY``. Every waiter of this store (per event loop)
+        shares one listening connection outside the query pool (review R3), so waiters never hold connections."""
+        listener = self._listener()
+        ev = listener.add(approval_id)
         try:
-            await conn.execute(_sql(f"LISTEN {CHANNEL}"))
-            async for note in conn.notifies():
-                if note.payload != approval_id:
-                    continue
+            while True:
+                await ev.wait()
+                ev.clear()
                 a = await self.get(approval_id)
                 if a is not None:
                     yield a
         finally:
-            await conn.close()
+            listener.remove(approval_id, ev)
+
+    # ---------------------------------------------------------------- history taints (R4)
+
+    async def taint(self, scope: str, reason: str) -> None:
+        await self._exec(
+            f"INSERT INTO {self.tables['taints']} (scope, reason) VALUES (%s, %s) "
+            "ON CONFLICT (scope) DO UPDATE SET reason = EXCLUDED.reason",
+            (scope, reason),
+        )
+
+    async def tainted_scopes(self, scopes: Sequence[str]) -> builtins.list[str]:
+        if not scopes:
+            return []
+        rows = await self._all(
+            f"SELECT scope FROM {self.tables['taints']} WHERE scope = ANY(%s::text[])", (list(scopes),)
+        )
+        return [str(r[0]) for r in rows]
+
+    async def clear_taint(self, scope: str) -> None:
+        await self._exec(f"DELETE FROM {self.tables['taints']} WHERE scope = %s", (scope,))
+
+    # ---------------------------------------------------------------- secrets
+
+    async def get_secret(self, name: str) -> str | None:
+        row = await self._one(f"SELECT value FROM {self.tables['secrets']} WHERE name = %s", (name,))
+        return str(row[0]) if row else None
+
+    async def put_secret_if_absent(self, name: str, value: str) -> str:
+        await self._exec(
+            f"INSERT INTO {self.tables['secrets']} (name, value) VALUES (%s, %s) ON CONFLICT (name) DO NOTHING",
+            (name, value),
+        )
+        got = await self.get_secret(name)
+        if got is None:
+            raise HitlError("hitl.store_unavailable", "secret vanished between insert and read")
+        return got
+
+    async def put_secret(self, name: str, value: str) -> None:
+        await self._exec(
+            f"INSERT INTO {self.tables['secrets']} (name, value) VALUES (%s, %s) "
+            "ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+            (name, value),
+        )
 
     # ---------------------------------------------------------------- limits
 
@@ -554,15 +705,24 @@ class PostgresStore:
         return Execution.model_validate(_doc(row[0])) if row else None
 
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
+        self,
+        key: str,
+        *,
+        ok: bool,
+        settled_at: str,
+        error_type: str | None = None,
+        owner: str | None = None,
+        lease_expired_by: float | None = None,
     ) -> ExecutionSettled | None:
         patch: dict[str, Any] = {"status": "settled", "ok": ok, "settled_at": settled_at}
         if error_type is not None:
             patch["error_type"] = error_type
         row = await self._wone(
             f"UPDATE {self.tables['executions']} SET status = 'settled', doc = doc || %s::jsonb "
-            "WHERE key = %s AND status = 'consumed' AND (%s::text IS NULL OR doc->>'owner' = %s) RETURNING doc",
-            (json.dumps(patch), key, owner, owner),
+            "WHERE key = %s AND status = 'consumed' AND (%s::text IS NULL OR doc->>'owner' = %s) "
+            "AND (NOT %s::boolean OR (doc->>'reentrant') = 'true' OR (doc->>'lease_until') IS NULL "
+            f"OR (doc->>'lease_until')::double precision <= {_NOW_MS}) RETURNING doc",
+            (json.dumps(patch), key, owner, owner, lease_expired_by is not None),
         )
         if row:
             return ExecutionSettled(Execution.model_validate(_doc(row[0])), True)

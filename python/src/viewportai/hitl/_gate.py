@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import concurrent.futures
 import contextlib
 import contextvars
@@ -19,6 +20,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -125,10 +127,12 @@ from .invariants import (
     load_invariant_facts,
     record_approval,
     reserve_invariants,
+    scope_id,
 )
+from .invariants._evaluate import HISTORY_UNAVAILABLE
 from .policy import ApproverSpec, Decision, Facts, Policy, PolicyInput, Rule, lint_policy, refusal
 from .policy._evaluate import limit_amount, limit_partition, rule_scope_matches
-from .receipts import ReceiptLog
+from .receipts import ReceiptLog, operator_action_entry
 from .redact import redact_secrets
 from .store import (
     ANY_TENANT,
@@ -145,6 +149,7 @@ if TYPE_CHECKING:
     import builtins
 
     from ._webhooks import WebhookApp
+    from .invariants._compiled import InvariantScope
     from .store._types import TenantSelector
 
 P = ParamSpec("P")
@@ -235,8 +240,8 @@ class _Env:
     tenant: str | None = None
 
 
-def _about(tool: str, call_id: str | None) -> dict[str, str]:
-    return {"tool": tool, **({"call_id": call_id} if call_id is not None else {})}
+def _about(tool: str, call_id: str | None, scopes: Sequence[str] = ()) -> dict[str, Any]:
+    return {"tool": tool, **({"call_id": call_id} if call_id is not None else {}), "scopes": list(scopes)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,6 +359,7 @@ class Gate:
         scorers: Mapping[str, Scorer] | None = None,
         scorer_timeout_ms: float = 1000,
         redact: Callable[[Any, Action], Any] | Literal[False] | None = None,
+        redact_key: bytes | str | None = None,
         deny_message: Callable[[Authorization], str] | None = None,
         on_decided: Callable[[Approval], object] | None = None,
         hook_retry: HookRetry | None = None,
@@ -390,9 +396,16 @@ class Gate:
         self._reviewer_timeout_ms = reviewer_timeout_ms
         self._scorer_timeout_ms = scorer_timeout_ms
         # M3: secrets are masked by default; ``redact=False`` opts out and a function replaces the default.
-        self._redact: Callable[[Any, Action], Any] | None = (
-            None if redact is False else redact if redact is not None else redact_secrets
-        )
+        self._redact: Callable[[Any, Action], Any] | None = None if redact is False else redact
+        self._redact_default = redact is None
+        self._redact_key_option = redact_key
+        rk = self._explicit_redact_key()
+        if rk is not None and len(rk.encode("utf-8") if isinstance(rk, str) else rk) < 16:
+            raise HitlError("hitl.gate_options", "redact_key must be at least 16 bytes")
+        self._redact_keys: dict[str, bytes] = {}
+        self._tainted_scopes: set[str] = set()
+        """Scopes whose invariant history was lost in this process (R4)."""
+        self._process_redact_key: bytes | None = None
         self._deny_message = deny_message
         self._on_error = on_error
         self._logger = logger or _log
@@ -488,6 +501,25 @@ class Gate:
         return policy
 
     # ---------------------------------------------------------------- reading and registration
+
+    async def clear_history_taint(self, scope: str, *, by: str) -> None:
+        """Clear a history taint (R4): an operator confirms the scope's history may be trusted again. Recorded as an
+        ``operator_action`` receipt (``history.clear_taint``) on the scope's tenant chain."""
+        env = self._env()
+        self._tainted_scopes.discard(scope)
+        clear = getattr(env.store, "clear_taint", None)
+        if clear is not None:
+            await clear(scope)
+        tenant = scope[: scope.index("|")] if "|" in scope else ""
+        if env.receipts is not None:
+            await env.receipts.append(
+                operator_action_entry(
+                    action="history.clear_taint",
+                    target=scope,
+                    by=by,
+                    tenant=tenant if tenant and tenant != "-" else None,
+                )
+            )
 
     @property
     def clock(self) -> Clock:
@@ -739,8 +771,14 @@ class Gate:
         inv_facts: InvariantFacts | None = None
         if invariants:
             loaded = await self._io(load_invariant_facts(env.store, env.store, invariants, action, now))
+            tainted: list[InvariantScope] = list(loaded.tainted)
+            for inv in invariants:
+                sid = scope_id(inv.scope, action)
+                if sid is not None and sid in self._tainted_scopes and inv.scope not in tainted:
+                    tainted.append(inv.scope)
             inv_facts = replace(
                 loaded,
+                tainted=tuple(tainted),
                 own_outcomes=self._invariant_options.own_approvals,
                 self_status=self_status,
                 tool_call_id=tool_call_id,
@@ -901,7 +939,11 @@ class Gate:
                     options=o,
                     tool_call_id=opts.tool_call_id,
                 ),
-                _about(auth.action.tool, auth.action.call_id),
+                _about(
+                    auth.action.tool,
+                    auth.action.call_id,
+                    (hf[0] if (hf := history_for(env.policy.invariants, auth.action)) is not None else ()),
+                ),
             )
         self._observe(env, auth, opts, sink=sink, tool_call_id=tool_call_id or current_span_id())
         return auth
@@ -1062,7 +1104,12 @@ class Gate:
                     decision = self._evaluate_with(env, action, replace(facts, grants=[]))
             await self._receipt(env, self._decision_entry(action, frozen, decision, "authorize"), required=True)
             if decision.effect == "deny":
-                return self._refuse(action, decision, None, self._refusal_message(None, decision, "denied"))
+                return self._refuse(
+                    action,
+                    decision,
+                    HISTORY_UNAVAILABLE if HISTORY_UNAVAILABLE in decision.reason else None,
+                    self._refusal_message(None, decision, "denied"),
+                )
             if decision.effect == "allow":
                 if not opts.consume:
                     return Authorization(status="allowed", action=action, args=frozen.args.args, decision=decision)
@@ -1102,7 +1149,11 @@ class Gate:
                 )
             if approval is None:
                 created = await self._io(
-                    env.store.create_or_get(self._new_approval(env, action, frozen, decision, key, opts))
+                    env.store.create_or_get(
+                        self._new_approval(
+                            env, action, frozen, decision, key, opts, await self._redact_key_for(env, action.tenant)
+                        )
+                    )
                 )
                 approval = created.approval
                 if created.created:
@@ -1155,12 +1206,77 @@ class Gate:
             i += 1
         return await self._load(env, a.id) if a is not None else None
 
+    def _explicit_redact_key(self) -> bytes | str | None:
+        return (
+            self._redact_key_option
+            if self._redact_key_option is not None
+            else os.environ.get("VIEWPORT_HITL_REDACT_KEY") or None
+        )
+
+    async def _redact_key_for(self, env: _Env, tenant: str | None) -> bytes | str:
+        """The key for redaction markers (R1), stable across processes. In order: the explicit ``redact_key`` option or
+        ``VIEWPORT_HITL_REDACT_KEY`` (recommended for production, from a secret manager); a key kept in the store per
+        tenant (``redact:<tenant or "">``, created once by put-if-absent); for a store without secret support (or
+        read-only), a random key for this gate, with a warning. The key never appears in receipts, events, logs or
+        deliveries."""
+        if not self._redact_default:
+            return "unused"
+        explicit = self._explicit_redact_key()
+        if explicit is not None:
+            return explicit
+        name = f"redact:{tenant or ''}"
+        cached = self._redact_keys.get(name)
+        if cached is not None:
+            return cached
+        store = env.store
+        get = getattr(store, "get_secret", None)
+        put_if_absent = getattr(store, "put_secret_if_absent", None)
+        if get is not None and put_if_absent is not None and getattr(store, "readonly", False) is not True:
+            try:
+                got = await get(name)
+                if got is None:
+                    got = await put_if_absent(name, base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
+                key = base64.b64decode(cast("str", got))
+                self._redact_keys[name] = key
+                return key
+            except Exception as e:
+                self._logger.warning(
+                    "could not read or create the stored redaction key; using a key for this gate (%s)",
+                    _error_type(e),
+                )
+        elif self._process_redact_key is None:
+            self._logger.warning("the store keeps no redaction key: markers differ across processes; set redact_key")
+        if self._process_redact_key is None:
+            self._process_redact_key = secrets.token_bytes(32)
+        return self._process_redact_key
+
+    async def rotate_redact_key(self, tenant: str | None = None) -> None:
+        """Replace the stored redaction key for a tenant (explicit rotation only). Markers written before keep their old
+        form. Not available with an explicit ``redact_key`` (rotate it in your secret manager)."""
+        if self._explicit_redact_key() is not None:
+            raise HitlError("hitl.redact_key", "The redaction key is explicit (redact_key or VIEWPORT_HITL_REDACT_KEY)")
+        store = self._env().store
+        put = getattr(store, "put_secret", None)
+        if put is None:
+            raise HitlError("hitl.redact_key", f'store "{store.name}" keeps no secrets')
+        name = f"redact:{tenant or ''}"
+        key = secrets.token_bytes(32)
+        await put(name, base64.b64encode(key).decode("ascii"))
+        self._redact_keys[name] = key
+
     def _new_approval(
-        self, env: _Env, action: Action, frozen: _Frozen, decision: Decision, key: str, opts: _Opts
+        self,
+        env: _Env,
+        action: Action,
+        frozen: _Frozen,
+        decision: Decision,
+        key: str,
+        opts: _Opts,
+        redact_key: bytes | str,
     ) -> Approval:
         now = env.clock.now()
         tp = opts.span.traceparent()
-        shown, redacted = self._redact_args(action, frozen.args.digest)
+        shown, redacted = self._redact_args(action, frozen.args.digest, redact_key, opts.input_schema)
         return Approval(
             id=self._ids.next("apr"),
             idempotency_key=key,
@@ -1192,12 +1308,19 @@ class Gate:
             nonce=frozen.nonce,
         )
 
-    def _redact_args(self, action: Action, args_digest: str) -> tuple[Any, bool]:
+    def _redact_args(
+        self, action: Action, args_digest: str, redact_key: bytes | str, input_schema: Mapping[str, Any] | None = None
+    ) -> tuple[Any, bool]:
         """The args to store and show, and whether the redact hook changed them (compared by JCS digest)."""
-        if self._redact is None:
+        if self._redact is None and not self._redact_default:
             return action.args, False
         try:
-            args = self._redact(freeze_args(action.args).args, action)
+            frozen_args = freeze_args(action.args).args
+            args = (
+                self._redact(frozen_args, action)
+                if self._redact is not None
+                else redact_secrets(frozen_args, redact_key, input_schema=input_schema)
+            )
         except Exception:
             self._logger.warning("redact raised; args are withheld", exc_info=True)
             return "[redacted]", True
@@ -1388,7 +1511,8 @@ class Gate:
     def _check_shared_secrets(self, policy: Policy) -> None:
         """N6: a quorum over a shared-secret webhook channel can never be met by distinct people: a load error."""
         kinds = {c.name: str(getattr(c, "kind", "") or "") for c in self._channels.values()}
-        errors = [f for f in lint_policy(policy, channel_kinds=kinds) if f.code == "shared_secret_quorum"]
+        found = lint_policy(policy, channel_kinds=kinds, default_channel=self._default_channel_name())
+        errors = [f for f in found if f.code == "shared_secret_quorum"]
         if errors:
             raise PolicyError(
                 [
@@ -1594,6 +1718,7 @@ class Gate:
                 self._evaluate_with(env, action, await self._facts(env, action, frozen)),
                 f"{approval.idempotency_key}~{approval.id}",
                 opts,
+                await self._redact_key_for(env, action.tenant),
             )
             created = await self._io(env.store.create_or_get(fresh_approval))
             sup = await self._io(
@@ -1894,7 +2019,7 @@ class Gate:
         env: _Env,
         enabled: bool,
         write: Callable[[HistoryOptions], Awaitable[None]],
-        about: Mapping[str, str],
+        about: Mapping[str, Any],
     ) -> None:
         """Append invariant history. The outcome already happened, so a failure never changes it: the first attempt
         is inline, then retries run in the background with backoff on the clock, and a final failure is reported as
@@ -1924,6 +2049,15 @@ class Gate:
                     return
                 except Exception as e:
                     last = e
+            # R4: the scopes it was for are tainted, so their invariants deny until an operator clears them.
+            taint = getattr(env.store, "taint", None)
+            for scope in about.get("scopes", ()):
+                self._tainted_scopes.add(scope)
+                if taint is not None:
+                    try:
+                        await taint(scope, "hitl.history_lost")
+                    except Exception as e:
+                        self._logger.warning("could not record a history taint in the store (%s)", _error_type(e))
             err = HitlError(
                 "hitl.history_lost", "Invariant history for an action was lost after retries", details=dict(about)
             )
@@ -1990,27 +2124,53 @@ class Gate:
         return await self._renew_for(self._env(), execution_key, owner)
 
     async def _renew_for(self, env: _Env, key: str, owner: str) -> bool:
+        return await self._try_renew(env, key, owner) == "renewed"
+
+    async def _try_renew(self, env: _Env, key: str, owner: str) -> Literal["renewed", "lost", "error"]:
+        """``lost`` is definite (another owner, settled, unknown, or no takeover support); ``error`` is retried."""
         take = getattr(env.store, "takeover_execution", None)
         if take is None:
-            return False
+            return "lost"
         try:
             renewed = await take(key, owner, owner, self._execution_lease_ms, now=env.clock.now(), expired=False)
-            return renewed is not None
         except Exception as e:
-            self._logger.warning("could not renew an execution lease (%s)", _error_type(e))
-            return False
+            self._logger.warning("could not renew an execution lease; retrying (%s)", _error_type(e))
+            return "error"
+        return "renewed" if renewed is not None else "lost"
 
     def _keep_alive(self, env: _Env, key: str, owner: str) -> Callable[[], None]:
-        """Renew every ``execution_lease / 3`` on the clock until stopped or the lease is lost. Returns the stop."""
+        """Renew every ``execution_lease / 3`` on the clock until stopped or the lease is lost (R2: a failed renewal is
+        retried with backoff until the lease would end; only a definite loss or completion stops it). Returns the
+        stop function."""
         every = max(1.0, math.floor(self._execution_lease_ms / 3))
 
         async def loop() -> None:
+            lease_end = env.clock.now() + self._execution_lease_ms
+            wait = every
+            backoff = min(1000.0, every)
             while True:
-                await sleep_on(env.clock, every)
-                if not await self._renew_for(env, key, owner):
+                await sleep_on(env.clock, wait)
+                r = await self._try_renew(env, key, owner)
+                if r == "lost":
                     return
+                if r == "renewed":
+                    lease_end = env.clock.now() + self._execution_lease_ms
+                    wait = every
+                    backoff = min(1000.0, every)
+                    continue
+                left = lease_end - env.clock.now()
+                if left <= 0:
+                    return
+                wait = max(1.0, min(backoff, left))
+                backoff = min(backoff * 2, every)
 
-        cancel = self._track(loop())
+        # A blocking sync tool on this event loop would starve a renewal scheduled here, and the lease would lapse
+        # while the effect still runs. On the system clock, renew from the gate's background thread instead; a fake
+        # clock (tests, fake_approvals) is driven from this loop, so renewals stay on it.
+        if env.fake is None and isinstance(env.clock, type(SYSTEM_CLOCK)):
+            cancel = self.sync._submit(loop())  # pyright: ignore[reportPrivateUsage]
+        else:
+            cancel = self._track(loop())
 
         def stop() -> None:
             cancel()
@@ -2064,13 +2224,15 @@ class Gate:
 
         if leased and found is not None and found.status == "consumed" and (owner is None or owner != found.owner):
             return lost(found)
+        # Only pass the newer conditions when they apply, so stores written before them keep working.
+        extra: dict[str, Any] = {}
+        if leased and owner is not None:
+            extra["owner"] = owner
+        if system:
+            extra["lease_expired_by"] = env.clock.now()
         try:
             out = await env.store.settle_execution(
-                execution_key,
-                ok=ok,
-                settled_at=iso_timestamp(env.clock.now()),
-                error_type=error_type,
-                **({"owner": owner} if leased and owner is not None else {}),
+                execution_key, ok=ok, settled_at=iso_timestamp(env.clock.now()), error_type=error_type, **extra
             )
         except Exception as e:
             raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e
@@ -2100,7 +2262,7 @@ class Gate:
                 lambda o: append_history_event(
                     env.store, h.scopes, h.event, ok=ok, now=env.clock.now(), ids=self._ids, options=o
                 ),
-                _about(ex.action.tool, ex.action.call_id),
+                _about(ex.action.tool, ex.action.call_id, h.scopes),
             )
         await self._executed_receipt(env, ex, ok, error_type)
         return out
@@ -3055,6 +3217,14 @@ class SyncGate:
     ) -> ExecutionSettled:
         """``gate.settle``: settle an execution by key from any process sharing the store (D1). Idempotent."""
         return run_sync(self._gate.settle(execution_key, ok=ok, error_type=error_type, tenant=tenant))
+
+    def clear_history_taint(self, scope: str, *, by: str) -> None:
+        """``gate.clear_history_taint``: an operator clears a lost-history taint (R4)."""
+        run_sync(self._gate.clear_history_taint(scope, by=by))
+
+    def rotate_redact_key(self, tenant: str | None = None) -> None:
+        """``gate.rotate_redact_key``: replace the stored redaction key for a tenant (R1)."""
+        run_sync(self._gate.rotate_redact_key(tenant))
 
     def renew(self, execution_key: str, *, owner: str) -> bool:
         """``gate.renew``: extend a derived key's lease while ``owner`` still holds it (N2)."""

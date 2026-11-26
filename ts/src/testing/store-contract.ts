@@ -125,6 +125,29 @@ export function storeContract(
       expect(await store.takeoverExecution(key, now?.owner ?? null, "own_y", 1, { now: 0, expired: false })).toBeNull();
     });
 
+    it("keeps named secrets: put-if-absent keeps the first writer's value (R1)", async () => {
+      if (!store.getSecret || !store.putSecretIfAbsent) return;
+      const name = `redact:${Date.now()}:${Math.random()}`;
+      expect(await store.getSecret(name)).toBeNull();
+      const wins = await Promise.all(Array.from({ length: 5 }, (_, i) => store.putSecretIfAbsent?.(name, `v${i}`)));
+      expect(new Set(wins).size).toBe(1);
+      expect(await store.getSecret(name)).toBe(wins[0]);
+      await store.putSecret?.(name, "rotated");
+      if (store.putSecret) expect(await store.getSecret(name)).toBe("rotated");
+    });
+
+    it("records, lists and clears history taints (R4)", async () => {
+      if (!store.taint || !store.taintedScopes || !store.clearTaint) return;
+      const a = `-|thread:${Date.now()}:${Math.random()}`;
+      const b = `${a}-other`;
+      await store.taint(a, "hitl.history_lost");
+      await store.taint(a, "hitl.history_lost");
+      expect(await store.taintedScopes([a, b])).toEqual([a]);
+      expect(await store.taintedScopes([])).toEqual([]);
+      await store.clearTaint(a);
+      expect(await store.taintedScopes([a])).toEqual([]);
+    });
+
     it("finds approvals by idempotency key prefix (exact prefix, newest first, limited)", async () => {
       if (!store.findByKeyPrefix) return;
       const base = `px:${Date.now()}:${Math.random()}:call_1:`;

@@ -93,6 +93,8 @@ export class PostgresStore implements HitlStore {
     grants: string;
     receipts: string;
     tenantReceipts: string;
+    secrets: string;
+    taints: string;
     history: string;
     executions: string;
   };
@@ -111,6 +113,8 @@ export class PostgresStore implements HitlStore {
       grants: `${prefix}grants`,
       receipts: `${prefix}receipts`,
       tenantReceipts: `${prefix}tenant_receipts`,
+      secrets: `${prefix}secrets`,
+      taints: `${prefix}taints`,
       history: `${prefix}history`,
       executions: `${prefix}executions`,
     };
@@ -134,7 +138,7 @@ export class PostgresStore implements HitlStore {
         this.poolValue = pool;
         return pool;
       }
-      const { approvals, limits, grants, receipts, tenantReceipts, history, executions } = this.t;
+      const { approvals, limits, grants, receipts, tenantReceipts, secrets, taints, history, executions } = this.t;
       await this.inTx(pool, async (c) => {
         await c.query("SELECT pg_advisory_xact_lock(hashtext('viewport_hitl_migrate'))");
         await c.query(`
@@ -152,6 +156,8 @@ export class PostgresStore implements HitlStore {
             revoked_at TEXT, doc JSONB NOT NULL);
           CREATE INDEX IF NOT EXISTS ${grants}_lookup ON ${grants} (tool, scope_key);
           CREATE TABLE IF NOT EXISTS ${receipts} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, doc JSONB NOT NULL);
+          CREATE TABLE IF NOT EXISTS ${secrets} (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS ${taints} (scope TEXT PRIMARY KEY, reason TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS ${tenantReceipts} (
             tenant TEXT NOT NULL, seq BIGINT NOT NULL, entry_digest TEXT NOT NULL, doc JSONB NOT NULL, PRIMARY KEY (tenant, seq));
           CREATE TABLE IF NOT EXISTS ${history} (
@@ -306,39 +312,102 @@ export class PostgresStore implements HitlStore {
     return r.rows.map((row) => doc<Approval>(row));
   }
 
-  /** Pushes new versions of one approval via LISTEN/NOTIFY on a dedicated connection. */
-  async *watch(id: string, signal: AbortSignal): AsyncIterable<Approval> {
-    const client = await (await this.pool()).connect();
-    const queue: string[] = [];
-    let wake: (() => void) | undefined;
-    const onNote = (msg: { channel: string; payload?: string }) => {
-      if (msg.channel === CHANNEL && msg.payload === id) {
-        queue.push(id);
-        wake?.();
+  // R3: one LISTEN connection per store (not one per waiter, which could exhaust the pool and deadlock). It fans
+  // notifications out by approval id and reconnects with backoff; while it is down, waiters fall back to polling.
+  private readonly subscribers = new Map<string, Set<() => void>>();
+  private listener:
+    | { query(sql: string): Promise<unknown>; end?(): Promise<void>; release?(e?: unknown): void }
+    | undefined;
+  private listening: Promise<void> | undefined;
+  private listenerBackoffMs = 100;
+  private closed = false;
+
+  private ensureListener(): void {
+    if (this.listener || this.listening || this.closed) return;
+    this.listening = (async () => {
+      try {
+        let client: PoolClient & { end?(): Promise<void>; connect?(): Promise<void> };
+        if (typeof this.source === "string") {
+          const mod = (await import("pg")) as unknown as {
+            default?: { Client: new (o: unknown) => PoolClient & { connect(): Promise<void>; end(): Promise<void> } };
+            Client?: new (o: unknown) => PoolClient & { connect(): Promise<void>; end(): Promise<void> };
+          };
+          const Client = mod.default?.Client ?? mod.Client;
+          if (!Client) throw new Error("pg.Client not found");
+          const c = new Client({ connectionString: this.source });
+          await c.connect();
+          client = c;
+        } else client = await this.source.connect();
+        const down = () => {
+          if (this.listener !== client) return;
+          this.listener = undefined;
+          this.scheduleReconnect();
+        };
+        client.on("notification", (msg) => {
+          if (msg.channel !== CHANNEL || msg.payload === undefined) return;
+          for (const fn of this.subscribers.get(msg.payload) ?? []) fn();
+        });
+        (client as unknown as { on(e: string, fn: () => void): unknown }).on("error", down);
+        (client as unknown as { on(e: string, fn: () => void): unknown }).on("end", down);
+        await client.query(`LISTEN ${CHANNEL}`);
+        this.listener = client;
+        this.listenerBackoffMs = 100;
+        if (this.closed) await this.endListener();
+      } catch {
+        this.scheduleReconnect();
+      } finally {
+        this.listening = undefined;
       }
+    })();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.subscribers.size === 0) return;
+    const ms = this.listenerBackoffMs;
+    this.listenerBackoffMs = Math.min(ms * 2, 30_000);
+    const t = setTimeout(() => this.ensureListener(), ms);
+    (t as { unref?: () => void }).unref?.();
+  }
+
+  private async endListener(): Promise<void> {
+    const c = this.listener;
+    this.listener = undefined;
+    if (!c) return;
+    try {
+      if (c.end) await c.end();
+      else c.release?.();
+    } catch {
+      // closing
+    }
+  }
+
+  /** Pushes new versions of one approval via the store's shared LISTEN connection (polling covers outages). */
+  async *watch(id: string, signal: AbortSignal): AsyncIterable<Approval> {
+    let pending = false;
+    let wake: (() => void) | undefined;
+    const fn = () => {
+      pending = true;
+      wake?.();
     };
-    client.on("notification", onNote);
+    const set = this.subscribers.get(id) ?? new Set();
+    set.add(fn);
+    this.subscribers.set(id, set);
+    this.ensureListener();
     const onAbort = () => wake?.();
     signal.addEventListener("abort", onAbort);
     try {
-      await client.query(`LISTEN ${CHANNEL}`);
       while (!signal.aborted) {
-        if (queue.length === 0) await new Promise<void>((r) => (wake = r));
+        if (!pending) await new Promise<void>((r) => (wake = r));
         wake = undefined;
         if (signal.aborted) break;
-        queue.length = 0;
+        pending = false;
         const a = await this.get(id);
         if (a) yield a;
       }
     } finally {
       signal.removeEventListener("abort", onAbort);
-      client.removeListener?.("notification", onNote as never);
-      try {
-        await client.query(`UNLISTEN ${CHANNEL}`);
-        client.release();
-      } catch (e) {
-        client.release(e);
-      }
+      set.delete(fn);
+      if (set.size === 0) this.subscribers.delete(id);
     }
   }
 
@@ -397,6 +466,51 @@ export class PostgresStore implements HitlStore {
 
   async usage(key: string, windowMs: number, now: number): Promise<number> {
     return this.usageWith(await this.pool(), key, windowMs, now);
+  }
+
+  // ---------------------------------------------------------------- history taints (R4)
+
+  async taint(scope: string, reason: string): Promise<void> {
+    this.writable();
+    await this.q(
+      `INSERT INTO ${this.t.taints} (scope, reason) VALUES ($1, $2) ON CONFLICT (scope) DO UPDATE SET reason = EXCLUDED.reason`,
+      [scope, reason],
+    );
+  }
+
+  async taintedScopes(scopes: readonly string[]): Promise<string[]> {
+    if (scopes.length === 0) return [];
+    const r = await this.q(`SELECT scope FROM ${this.t.taints} WHERE scope = ANY($1::text[])`, [[...scopes]]);
+    return r.rows.map((row) => row.scope as string);
+  }
+
+  async clearTaint(scope: string): Promise<void> {
+    this.writable();
+    await this.q(`DELETE FROM ${this.t.taints} WHERE scope = $1`, [scope]);
+  }
+
+  // ---------------------------------------------------------------- secrets
+
+  async getSecret(name: string): Promise<string | null> {
+    const r = await this.q(`SELECT value FROM ${this.t.secrets} WHERE name = $1`, [name]);
+    return (r.rows[0]?.value as string | undefined) ?? null;
+  }
+
+  async putSecretIfAbsent(name: string, value: string): Promise<string> {
+    this.writable();
+    await this.q(`INSERT INTO ${this.t.secrets} (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`, [
+      name,
+      value,
+    ]);
+    return (await this.getSecret(name)) as string;
+  }
+
+  async putSecret(name: string, value: string): Promise<void> {
+    this.writable();
+    await this.q(
+      `INSERT INTO ${this.t.secrets} (name, value) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value`,
+      [name, value],
+    );
   }
 
   // ---------------------------------------------------------------- grants
@@ -481,7 +595,7 @@ export class PostgresStore implements HitlStore {
 
   async settleExecution(
     key: string,
-    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
+    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string; lease_expired_by?: number },
   ): Promise<{ execution: Execution; changed: boolean } | null> {
     this.writable();
     const patch = {
@@ -492,8 +606,10 @@ export class PostgresStore implements HitlStore {
     };
     const r = await this.q(
       `UPDATE ${this.t.executions} SET status = 'settled', doc = doc || $2::jsonb
-       WHERE key = $1 AND status = 'consumed' AND ($3::text IS NULL OR doc->>'owner' = $3) RETURNING doc`,
-      [key, JSON.stringify(patch), o.owner ?? null],
+       WHERE key = $1 AND status = 'consumed' AND ($3::text IS NULL OR doc->>'owner' = $3)
+       AND (NOT $4::boolean OR (doc->>'reentrant') = 'true' OR (doc->>'lease_until') IS NULL
+            OR (doc->>'lease_until')::double precision <= ${NOW_MS}) RETURNING doc`,
+      [key, JSON.stringify(patch), o.owner ?? null, o.lease_expired_by !== undefined],
     );
     if (r.rows.length === 1) return { execution: doc<Execution>(r.rows[0]), changed: true };
     const cur = await this.getExecution(key);
@@ -623,6 +739,9 @@ export class PostgresStore implements HitlStore {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    await this.listening?.catch(() => undefined);
+    await this.endListener();
     const pool = this.poolValue ?? (this.ready ? await this.ready.catch(() => undefined) : undefined);
     this.poolValue = undefined;
     this.ready = undefined;

@@ -98,7 +98,7 @@ export {
   verifyReceipts,
 } from "./receipts/chain.js";
 export { FileReceipts, fileReceipts } from "./receipts/file.js";
-export { REDACTED, redactSecrets, SECRET_KEY_SUFFIXES, SECRET_KEYS } from "./redact.js";
+export { hmacSha256Hex, redactionMarker, redactSecrets, SECRET_KEY_SUFFIXES, SECRET_KEYS } from "./redact.js";
 export { MemoryStore, memory } from "./store/memory.js";
 export type {
   ApprovalQuery,
@@ -118,6 +118,7 @@ export type {
   ReceiptStore,
   ReserveInput,
   ReserveResult,
+  SecretStore,
 } from "./store/types.js";
 export { isConflict, receiptRead, tenantMatches } from "./store/types.js";
 export type {

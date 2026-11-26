@@ -24,7 +24,7 @@ import type {
   ReserveInput,
   ReserveResult,
 } from "../store/types.js";
-import { receiptRead } from "../store/types.js";
+import { leaseLive, receiptRead } from "../store/types.js";
 import type { Approval, Grant } from "../types.js";
 
 /** The statement surface shared by `node:sqlite` and `better-sqlite3`. */
@@ -105,6 +105,14 @@ CREATE TABLE IF NOT EXISTS hitl_receipts (
   seq INTEGER PRIMARY KEY,
   entry_digest TEXT NOT NULL,
   doc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hitl_taints (
+  scope TEXT PRIMARY KEY,
+  reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hitl_secrets (
+  name TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS hitl_tenant_receipts (
   tenant TEXT NOT NULL,
@@ -423,6 +431,56 @@ export class SqliteStore implements HitlStore {
     return this.usageIn(await this.conn(), key, windowMs, now);
   }
 
+  // ---------------------------------------------------------------- history taints (R4)
+
+  async taint(scope: string, reason: string): Promise<void> {
+    this.writable();
+    this.st(
+      await this.conn(),
+      "INSERT INTO hitl_taints (scope, reason) VALUES (?, ?) ON CONFLICT (scope) DO UPDATE SET reason = excluded.reason",
+    ).run(scope, reason);
+  }
+
+  async taintedScopes(scopes: readonly string[]): Promise<string[]> {
+    if (scopes.length === 0) return [];
+    return (await this.conn())
+      .prepare(`SELECT scope FROM hitl_taints WHERE scope IN (${scopes.map(() => "?").join(", ")})`)
+      .all(...scopes)
+      .map((r) => (r as { scope: string }).scope);
+  }
+
+  async clearTaint(scope: string): Promise<void> {
+    this.writable();
+    this.st(await this.conn(), "DELETE FROM hitl_taints WHERE scope = ?").run(scope);
+  }
+
+  // ---------------------------------------------------------------- secrets
+
+  async getSecret(name: string): Promise<string | null> {
+    const row = this.st(await this.conn(), "SELECT value FROM hitl_secrets WHERE name = ?").get(name) as
+      | { value: string }
+      | undefined;
+    return row ? row.value : null;
+  }
+
+  async putSecretIfAbsent(name: string, value: string): Promise<string> {
+    return this.tx((db) => {
+      this.st(db, "INSERT INTO hitl_secrets (name, value) VALUES (?, ?) ON CONFLICT (name) DO NOTHING").run(
+        name,
+        value,
+      );
+      return (this.st(db, "SELECT value FROM hitl_secrets WHERE name = ?").get(name) as { value: string }).value;
+    });
+  }
+
+  async putSecret(name: string, value: string): Promise<void> {
+    this.writable();
+    this.st(
+      await this.conn(),
+      "INSERT INTO hitl_secrets (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+    ).run(name, value);
+  }
+
   // ---------------------------------------------------------------- grants
 
   async putGrant(grant: Grant): Promise<void> {
@@ -507,7 +565,7 @@ export class SqliteStore implements HitlStore {
 
   async settleExecution(
     key: string,
-    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
+    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string; lease_expired_by?: number },
   ): Promise<{ execution: Execution; changed: boolean } | null> {
     return this.tx((db) => {
       const row = this.st(db, "SELECT doc FROM hitl_executions WHERE key = ?").get(key);
@@ -515,6 +573,7 @@ export class SqliteStore implements HitlStore {
       const e = parse<Execution>(row);
       if (e.status === "settled") return { execution: e, changed: false };
       if (o.owner !== undefined && e.owner !== o.owner) return { execution: e, changed: false };
+      if (leaseLive(e, o.lease_expired_by)) return { execution: e, changed: false };
       const next: Execution = {
         ...e,
         status: "settled",

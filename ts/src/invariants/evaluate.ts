@@ -20,6 +20,8 @@ export interface InvariantFacts {
   self?: "allowed" | "approved";
   /** Id of the guarded `tool_call` event (the gate's `toolCallId`), for approvals correlated by `tool_call_id`. */
   toolCallId?: string;
+  /** Scope kinds whose history was lost (R4): their after, not_after and limit invariants deny. */
+  tainted?: readonly InvariantScope[];
 }
 
 export interface InvariantResult {
@@ -29,6 +31,9 @@ export interface InvariantResult {
   status: "pass" | "violated" | "not_applicable";
   why: string;
 }
+
+/** The reason prefix of a denial because invariant history was lost (R4). */
+export const HISTORY_UNAVAILABLE = "hitl.history_unavailable";
 
 /** The event document an Action is matched as (a `tool_call` event). */
 export function actionEvent(action: Action): EventDoc {
@@ -76,6 +81,11 @@ export function checkInvariants(
         : r("violated", t === "unknown" ? "might match a never selector (undecidable)" : "matches a never selector");
     }
     if ((inv.each?.test(guarded) ?? "fail") === "fail") return r("not_applicable", "");
+    if (facts.tainted?.includes(inv.scope))
+      return {
+        ...r("violated", `${HISTORY_UNAVAILABLE}: history for this ${inv.scope} was lost; an operator must clear it`),
+        effect: "deny",
+      };
     if (inv.kind === "limit") {
       const l = inv.limit;
       if (!l) return r("violated", "invalid limit");

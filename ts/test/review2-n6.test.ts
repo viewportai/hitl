@@ -33,3 +33,27 @@ describe("N6: one shared-secret webhook channel is one person", () => {
     expect((await gate.get(id))?.status).toBe("pending");
   });
 });
+
+import { webhook } from "../src/webhook/index.js";
+
+describe("R6: a rule-level quorum over a webhook approver is a load error", () => {
+  it("named approver and the default approver on a webhook channel", () => {
+    const hooks = webhook({ name: "hooks", secret: "s", url: "https://hooks.test" });
+    expect(() =>
+      testGate(
+        { approvers: { ops: { channel: "hooks" } }, rules: { r: { ask: "x", approver: "ops", quorum: 2 } } },
+        { channels: [hooks] },
+      ),
+    ).toThrow(
+      expect.objectContaining({
+        issues: [expect.objectContaining({ code: "shared_secret_quorum", path: "rules.r.quorum" })],
+      }),
+    );
+    expect(() => testGate({ rules: { r: { ask: "x", quorum: 2 } } }, { channels: [hooks] })).toThrow(
+      expect.objectContaining({ issues: [expect.objectContaining({ code: "shared_secret_quorum" })] }),
+    );
+    expect(() =>
+      testGate({ rules: { r: { ask: "x", quorum: 2 } } }, { channels: [inbox("people")], defaultChannel: "people" }),
+    ).not.toThrow();
+  });
+});

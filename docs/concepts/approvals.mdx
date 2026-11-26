@@ -114,9 +114,16 @@ Secrets are masked by default before anything is stored or delivered: values und
 `token`, `api_key`, `authorization`, `cookie`, `session`, `x-api-key` or any key ending in `_password`, `_secret` or
 `_token` (any case, `-` and `_` alike), strings that are entirely a credential (`Bearer <token>`, `sk-...`, `ghp_...`,
 `AKIA...`, a JWT, a private key block), and the password in a URL like `https://user:pass@host`. A masked value reads
-`[redacted sha256:<12 hex>]`, so approvers can tell values apart and see that something was hidden. Free text is
-never masked, even when it contains something token-like: an approver always sees the command or account an agent
-chose. Digests still cover the real args. Pass your own `redact` function to replace the default, or
+`[redacted hmac:<12 hex>]`, an HMAC under the gate's redaction key, so approvers can tell values apart and see
+that something was hidden, while nobody without the key can guess a short secret from it. The key is, in order: the
+`redact_key` / `redactKey` option or `VIEWPORT_HITL_REDACT_KEY` (at least 16 bytes; pass one from a secret manager in
+production), else a key the store keeps per tenant (`hitl_secrets`, created once), else a random key per gate.
+Anyone who can read `hitl_secrets` could brute-force low-entropy masked values, which is why production should pass
+an explicit key. `rotate_redact_key` / `rotateRedactKey(tenant)` replaces a stored key; markers written before keep
+their old form. Markers never affect digests: approvals bind the unredacted args. Free text is
+never masked, even when it contains something token-like or sits under a secret-looking key (only a value with no
+whitespace, at most 512 characters, or a number or boolean is masked there): an approver always sees the command or
+account an agent chose. When the tool has an input schema, suffix matches (`*_token`) apply only to keys it declares. Digests still cover the real args. Pass your own `redact` function to replace the default, or
 `redact=False` / `redact: false` to opt out.
 
 When the request shown to approvers was redacted (the gate's `redact` hook changed the args), the request carries

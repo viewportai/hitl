@@ -70,3 +70,10 @@ some invariant references, and is bounded: 10,000 events per scope by default, w
 with the gate's `invariants` option (`InvariantOptions(max_entries=..., retention="30d")` in Python,
 `{ maxEntries, retention }` in TypeScript). The gate's own allowed calls and consumed approvals count as events, so
 an invariant over approvals sees the same facts Evals sees in a trajectory.
+
+Recording history never changes an outcome that already happened, so a failed write is retried in the background.
+If it still fails, the gate reports `hitl.history_lost` and marks the scope tainted (in the process at once, and in the
+store when it supports it): `after`, `not_after` and limit invariants in that scope then deny with
+`hitl.history_unavailable`, because the missing event could have been the one they look for. An operator clears it
+with `clear_history_taint(scope, by=...)` / `clearHistoryTaint(scope, { by })`, which is recorded as an
+`operator_action` receipt.

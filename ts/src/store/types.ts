@@ -158,6 +158,12 @@ export interface HistoryAppendOptions {
 
 /** Per-scope event history for `after` invariants. Bounded by retention and a per-scope cap. */
 export interface HistoryStore {
+  /** Mark a scope's history as incomplete (R4: an append was lost). Optional; the gate also keeps it in process. */
+  taint?(scope: string, reason: string): Promise<void>;
+  /** Which of these scopes are tainted. */
+  taintedScopes?(scopes: readonly string[]): Promise<string[]>;
+  /** Clear a taint (an operator action). */
+  clearTaint?(scope: string): Promise<void>;
   appendHistory(entry: HistoryEntry, options: HistoryAppendOptions): Promise<void>;
   /** Entries of one scope, oldest first (by `at`, then insertion). */
   readHistory(scope: string): Promise<HistoryEntry[]>;
@@ -227,7 +233,17 @@ export interface ExecutionStore {
    */
   settleExecution(
     key: string,
-    outcome: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
+    outcome: {
+      ok: boolean;
+      error_type?: string;
+      settled_at: string;
+      owner?: string;
+      /**
+       * Sweep (R7): settle only if the lease has lapsed by this time (Postgres: its own clock) or the execution is a
+       * re-entrant host key, so a takeover between selecting and settling is never recorded unsettled.
+       */
+      lease_expired_by?: number;
+    },
   ): Promise<{ execution: Execution; changed: boolean } | null>;
   /** Remove a `consumed` execution (its consume lost a race). Settled executions are kept. */
   deleteExecution(key: string): Promise<void>;
@@ -240,8 +256,17 @@ export interface ExecutionStore {
   dueExecutions(beforeIso: string, limit: number, options?: { now: number }): Promise<Execution[]>;
 }
 
+/** Small named secrets (the redaction key, R1). Optional for third-party stores. */
+export interface SecretStore {
+  getSecret?(name: string): Promise<string | null>;
+  /** Insert unless present; returns the stored value (the first writer's under a race). */
+  putSecretIfAbsent?(name: string, value: string): Promise<string>;
+  /** Replace (explicit rotation only). */
+  putSecret?(name: string, value: string): Promise<void>;
+}
+
 /** What `Gate({ store })` takes. `hitl.sqlite()`, `postgres()` and `memory()` implement all of it. */
-export interface HitlStore extends ApprovalStore, LimitStore, GrantStore, HistoryStore, ExecutionStore {
+export interface HitlStore extends ApprovalStore, LimitStore, GrantStore, HistoryStore, ExecutionStore, SecretStore {
   readonly name: string;
   /** Receipts in the same database, when the store offers it. */
   readonly receipts?: ReceiptStore;
@@ -253,4 +278,9 @@ export function tenantMatches(filter: ApprovalQuery["tenant"], tenant: string | 
   if (filter === undefined) return true;
   if (Array.isArray(filter)) return (filter as readonly (string | null)[]).includes(tenant);
   return filter === tenant;
+}
+
+/** Is a non-re-entrant execution's lease still live at `by`? (Sweep's settle re-check, R7.) */
+export function leaseLive(e: Execution, by: number | undefined): boolean {
+  return by !== undefined && e.reentrant !== true && typeof e.lease_until === "number" && e.lease_until > by;
 }

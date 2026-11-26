@@ -93,6 +93,12 @@ export interface GateOptions {
    * `false` stores and shows args as given.
    */
   redact?: ((args: unknown, action: Readonly<Action>) => unknown) | false;
+  /**
+   * Key for the default redaction markers (`[redacted hmac:...]`), at least 16 bytes. Default
+   * `VIEWPORT_HITL_REDACT_KEY`, else a key kept in the store per tenant, else a random key per gate. Pass one from a
+   * secret manager in production: a reader of the store's secrets could brute-force low-entropy masked values.
+   */
+  redactKey?: string | Uint8Array;
   /** What to tell the model on refusal. */
   denyMessage?: (authorization: Authorization) => string;
   /**
@@ -236,6 +242,7 @@ const OPTION_KEYS = new Set([
   "scorers",
   "scorerTimeoutMs",
   "redact",
+  "redactKey",
   "denyMessage",
   "onDecided",
   "hookRetry",

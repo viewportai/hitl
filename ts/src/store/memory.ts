@@ -16,7 +16,7 @@ import type {
   ReserveInput,
   ReserveResult,
 } from "./types.js";
-import { receiptRead, tenantMatches } from "./types.js";
+import { leaseLive, receiptRead, tenantMatches } from "./types.js";
 
 const clone = <T>(v: T): T => structuredClone(v);
 
@@ -232,12 +232,13 @@ export class MemoryStore implements HitlStore {
 
   async settleExecution(
     key: string,
-    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
+    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string; lease_expired_by?: number },
   ): Promise<{ execution: Execution; changed: boolean } | null> {
     const e = this.executions.get(key);
     if (!e) return null;
     if (e.status === "settled") return { execution: clone(e), changed: false };
     if (o.owner !== undefined && e.owner !== o.owner) return { execution: clone(e), changed: false };
+    if (leaseLive(e, o.lease_expired_by)) return { execution: clone(e), changed: false };
     const next: Execution = {
       ...e,
       status: "settled",
@@ -264,6 +265,17 @@ export class MemoryStore implements HitlStore {
       .map(clone);
   }
 
+  private readonly taints = new Map<string, string>();
+  async taint(scope: string, reason: string): Promise<void> {
+    this.taints.set(scope, reason);
+  }
+  async taintedScopes(scopes: readonly string[]): Promise<string[]> {
+    return scopes.filter((s) => this.taints.has(s));
+  }
+  async clearTaint(scope: string): Promise<void> {
+    this.taints.delete(scope);
+  }
+
   async appendHistory(entry: HistoryEntry, o: HistoryAppendOptions): Promise<void> {
     const list = this.history.get(entry.scope) ?? [];
     list.push(clone(entry));
@@ -274,6 +286,18 @@ export class MemoryStore implements HitlStore {
 
   async readHistory(scope: string): Promise<HistoryEntry[]> {
     return (this.history.get(scope) ?? []).map(clone);
+  }
+
+  private readonly secrets = new Map<string, string>();
+  async getSecret(name: string): Promise<string | null> {
+    return this.secrets.get(name) ?? null;
+  }
+  async putSecretIfAbsent(name: string, value: string): Promise<string> {
+    if (!this.secrets.has(name)) this.secrets.set(name, value);
+    return this.secrets.get(name) as string;
+  }
+  async putSecret(name: string, value: string): Promise<void> {
+    this.secrets.set(name, value);
   }
 
   async putGrant(grant: Grant): Promise<void> {

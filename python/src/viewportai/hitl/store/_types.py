@@ -117,6 +117,21 @@ class WatchableStore(Protocol):
     def watch(self, approval_id: str) -> AsyncIterator[Approval]: ...
 
 
+@runtime_checkable
+class SecretStore(Protocol):
+    """Small named secrets (the redaction key, review R1). Optional for third-party stores; ``memory()``, ``sqlite()``
+    and ``postgres()`` implement it."""
+
+    async def get_secret(self, name: str) -> str | None: ...
+    async def put_secret_if_absent(self, name: str, value: str) -> str:
+        """Insert unless present; returns the stored value (the first writer's under a race)."""
+        ...
+
+    async def put_secret(self, name: str, value: str) -> None:
+        """Replace (explicit rotation only)."""
+        ...
+
+
 class LimitStore(Protocol):
     """Sliding-window usage for ``limit`` rules, with two-phase reservations so concurrent calls cannot overspend."""
 
@@ -167,7 +182,11 @@ class HistoryEntry:
 
 
 class HistoryStore(Protocol):
-    """Per-scope event history for ``after`` / ``not_after`` invariants, bounded by retention and a per-scope cap."""
+    """Per-scope event history for ``after`` / ``not_after`` invariants, bounded by retention and a per-scope cap.
+
+    Optional (R4): ``taint(scope, reason)`` marks a scope's history incomplete (an append was lost),
+    ``tainted_scopes(scopes)`` returns which of these scopes are tainted, and ``clear_taint(scope)`` clears one (an
+    operator action). The gate also keeps taints in process."""
 
     async def append_history(
         self, entry: HistoryEntry, *, now: float, retention_ms: float | None, max_entries: int
@@ -193,6 +212,11 @@ class ExecutionSettled(NamedTuple):
     """``hitl.execution_lost`` when a stale holder tried to settle a leased key (N2)."""
 
 
+def lease_live(e: Execution, by: float | None) -> bool:
+    """Is a non-re-entrant execution's lease still live at ``by``? (Sweep's settle re-check, R7.)"""
+    return by is not None and e.reentrant is not True and e.lease_until is not None and e.lease_until > by
+
+
 class ExecutionStore(Protocol):
     """Executions by key (DESIGN D1): put-if-absent at consume, compare-and-set at settle. Shared by every process on
     the store."""
@@ -209,10 +233,20 @@ class ExecutionStore(Protocol):
 
     async def get_execution(self, key: str) -> Execution | None: ...
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
+        self,
+        key: str,
+        *,
+        ok: bool,
+        settled_at: str,
+        error_type: str | None = None,
+        owner: str | None = None,
+        lease_expired_by: float | None = None,
     ) -> ExecutionSettled | None:
         """``consumed`` to ``settled``, once. ``changed`` is False when it was already settled, or when ``owner`` is
         given and is not the execution's current owner (N2: a stale holder never settles the winner's execution).
+        ``lease_expired_by`` (sweep, R7): settle only if the lease has lapsed by this time (Postgres: its own clock) or
+        the execution is a re-entrant host key, so a takeover between selecting and settling is never recorded
+        unsettled.
         ``None`` when the key is unknown."""
         ...
 
@@ -288,11 +322,13 @@ __all__ = [
     "Page",
     "ReceiptStore",
     "ReserveResult",
+    "SecretStore",
     "TenantFilter",
     "TenantSelector",
     "WatchableStore",
     "decode_cursor",
     "encode_cursor",
+    "lease_live",
     "tenant_list",
     "tenant_matches",
 ]

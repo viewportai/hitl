@@ -1418,6 +1418,21 @@ New codes: `execution_in_progress`, `identity_unavailable`, `scope_required`, `h
 | N8 Claude hook timeout | Wait bounded per call to min(hook timeout, tenant policy timeout) - 10s, then deny `hitl.hook_timeout`. (7437b11) |
 | N9 sweep vs takeover | Due executions need both the reservation TTL and a lapsed lease. (0a24e5f) |
 
+
+## Adversarial review round 3 (Nov 25): fixes
+
+No approval bypass remained; every round 1 and 2 repro fixed in both languages.
+
+| Finding | Fix |
+|---|---|
+| R1 (high) redaction marker was an unsalted SHA-256 prefix (crackable for low-entropy secrets) | Markers are `[redacted hmac:<12 hex>]` with HMAC-SHA256. Key: explicit `redact_key` / `VIEWPORT_HITL_REDACT_KEY` (production) > a key persisted per store and tenant (`hitl_secrets`, put-if-absent; stable across processes) > a per-gate random key for stores without secret support (warned). Explicit rotation only; the key never leaves the store. Markers never feed digests (digests are over the unredacted frozen args). (29bb1aa) |
+| R2 one failed renewal ended keep-alive | Renewal errors retry with backoff until the tracked lease end; stop only on a definite loss. Python runs keep-alive on a background loop so blocking sync tools cannot starve it. (7ddb92d; Python ecafc32) |
+| R3 Postgres wait-mode pool deadlock | One shared LISTEN connection per store, fanned out by approval id, reconnecting with backoff while waiters poll. (72ec1dc) |
+| R4 history_lost failed open | The affected scopes are tainted (in process and in the store); `after` / `not_after` / limit invariants there deny `hitl.history_unavailable` until `clear_history_taint(scope, by)`, recorded as an operator_action receipt. (5ddbfb3) |
+| R5 key-name masking hid free text | Under secret keys only whitespace-free strings up to 512 code points, numbers and booleans are masked; objects are walked; with an input schema, suffix matches apply only to declared keys. (77f1efe) |
+| R6 rule-level quorum over a webhook approver | Same `shared_secret_quorum` PolicyError. (710c122) |
+| R7 sweep raced a takeover | Sweep settles only after the lease has lapsed (store clock) or for host keys; docs: derived keys settle through the Authorization. (de2bba3) |
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1441,5 +1456,5 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Console H1-H8 in TS (414 tests, 91.8%); Python ported (141/141 conformance, 0 divergence). Note: TS `ReceiptAction | string` widening for `operator_action`
 - [x] Examples (no keys) both languages: 20 examples (`make examples` green)
 - [ ] README quickstarts, docs/ (index, quickstart, 8 concepts, 5 guides, 4 reference; `make docs` green); still to document: durable execution, tenancy, Console channel
-- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; round 2 found 1 high + mediums, fixed in TS (through 0a24e5f), Python mirroring; round 3 next
+- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; round 2 found 1 high + mediums, fixed in TS (through 0a24e5f), Python mirroring; round 3 found 1 high (R1) + mediums, fixed in TS (through de2bba3), Python mirroring; round 4 next
 - [ ] `make check` green

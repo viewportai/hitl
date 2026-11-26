@@ -348,7 +348,7 @@ def test_redact_key_list(file: str, doc: Doc) -> None:
 
 @pytest.mark.parametrize(("file", "doc", "case"), _cases("redact"))
 def test_redact(file: str, doc: Doc, case: Doc) -> None:
-    redacted = redact_secrets(case["args"])
+    redacted = redact_secrets(case["args"], str(doc["key"]), input_schema=case.get("input_schema"))
     _record(file, case["name"], {"redacted": redacted})
     assert redacted == case["expect"]
 

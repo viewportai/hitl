@@ -59,8 +59,8 @@ from .approvers import Approver, ApproverContext, Deferred, approve, auto, chain
 from .channel import Channel, InboundRequest, InboundResponse, RespondResult
 from .policy import Decision, Facts, Policy, PolicyInput, lint_policy, run_policy_tests
 from .receipts import FileReceipts, ReceiptLog, file_receipts, verify_receipts
-from .redact import REDACTED, SECRET_KEY_SUFFIXES, SECRET_KEYS, redact_secrets
-from .store import ExecutionStore, HistoryEntry, HistoryStore, HitlStore, MemoryStore, memory
+from .redact import SECRET_KEY_SUFFIXES, SECRET_KEYS, hmac_sha256_hex, redact_secrets, redaction_marker
+from .store import ExecutionStore, HistoryEntry, HistoryStore, HitlStore, MemoryStore, SecretStore, memory
 
 if TYPE_CHECKING:
     from . import claude_agent_sdk as claude_agent_sdk
@@ -107,7 +107,6 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    "REDACTED",
     "SECRET_KEYS",
     "SECRET_KEY_SUFFIXES",
     "TERMINAL",
@@ -159,6 +158,7 @@ __all__ = [
     "Review",
     "ReviewInput",
     "Reviewer",
+    "SecretStore",
     "SyncGate",
     "WebhookApp",
     "action_digest",
@@ -171,6 +171,7 @@ __all__ = [
     "file_receipts",
     "freeze_args",
     "gated_by",
+    "hmac_sha256_hex",
     "human",
     "is_terminal",
     "lint_policy",
@@ -178,6 +179,7 @@ __all__ = [
     "memory",
     "quorum",
     "redact_secrets",
+    "redaction_marker",
     "run_policy_tests",
     "short_digest",
     "verify_receipts",

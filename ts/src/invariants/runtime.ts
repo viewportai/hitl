@@ -75,7 +75,14 @@ export async function loadInvariantFacts(
       if (id !== null) history[inv.scope] = (await store.readHistory(id)).map((e) => e.event);
     }
   }
-  return { usage, history };
+  // R4: scopes whose history was lost (store side; the gate adds what it knows in process).
+  const kinds = [...new Set(invariants.filter((i) => applies(i, action) && i.kind !== "never").map((i) => i.scope))];
+  const ids = kinds
+    .map((k) => [k, scopeId(k, action)] as const)
+    .filter((x): x is readonly [InvariantScope, string] => x[1] !== null);
+  const tainted = store.taintedScopes ? await store.taintedScopes(ids.map(([, id]) => id)) : [];
+  const taintedKinds = ids.filter(([, id]) => tainted.includes(id)).map(([k]) => k);
+  return { usage, history, ...(taintedKinds.length > 0 ? { tainted: taintedKinds } : {}) };
 }
 
 /**

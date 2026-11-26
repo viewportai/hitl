@@ -73,6 +73,7 @@ def lint_policy(
     code_approvers: Sequence[str] = (),
     tools: Sequence[ToolSpec] | None = None,
     channel_kinds: Mapping[str, str] | None = None,
+    default_channel: str | None = None,
 ) -> list[LintFinding]:
     """Fail-open timeouts, allows a deny fully covers, unreachable approvers, ``default: allow``, uncovered tools and
     conditions on args no tool has."""
@@ -98,6 +99,32 @@ def lint_policy(
                     file=a.source.file if a.source else None,
                     line=a.source.line if a.source else None,
                     column=a.source.column if a.source else None,
+                )
+            )
+
+    # R6: a rule-level quorum routed to an approver on a webhook channel is the same impossible quorum.
+    def kind_of(channel: str | None) -> str | None:
+        if channel is None:
+            return None
+        return (channel_kinds or {}).get(channel) or ("webhook" if channel == "webhook" else None)
+
+    for r in policy.rules:
+        if r.effect != "ask" or (r.quorum or 1) <= 1:
+            continue
+        for name in r.approvers:
+            spec = policy.approvers.get(name)
+            channel = spec.channel if spec is not None else (default_channel if name == "default" else None)
+            if kind_of(channel) != "webhook":
+                continue
+            out.append(
+                LintFinding(
+                    level="error",
+                    code="shared_secret_quorum",
+                    message=(
+                        f'quorum {r.quorum} routes to approver "{name}" on webhook channel "{channel}": one shared '
+                        f"secret is one identity, so it can never supply {r.quorum} distinct approvals"
+                    ),
+                    **_at(r, ".quorum"),
                 )
             )
     denies = [r for r in policy.rules if r.effect == "deny" and _unconditional(r)]

@@ -32,12 +32,13 @@ from .store import (
     ReserveResult,
     decode_cursor,
     encode_cursor,
+    lease_live,
     tenant_list,
 )
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from .store._types import TenantSelector
 
@@ -93,6 +94,14 @@ CREATE TABLE IF NOT EXISTS hitl_executions (
   doc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hitl_executions_due ON hitl_executions (status, consumed_at);
+CREATE TABLE IF NOT EXISTS hitl_taints (
+  scope TEXT PRIMARY KEY,
+  reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hitl_secrets (
+  name TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hitl_receipts (
   seq INTEGER PRIMARY KEY,
   entry_digest TEXT NOT NULL,
@@ -274,6 +283,51 @@ class SqliteStore:
 
     async def _all(self, sql: str, params: tuple[Any, ...]) -> builtins.list[Any]:
         return await self._run(lambda db: db.execute(sql, params).fetchall())
+
+    # ---------------------------------------------------------------- history taints (R4)
+
+    async def taint(self, scope: str, reason: str) -> None:
+        await self._write(
+            lambda db: db.execute(
+                "INSERT INTO hitl_taints (scope, reason) VALUES (?, ?) "
+                "ON CONFLICT (scope) DO UPDATE SET reason = excluded.reason",
+                (scope, reason),
+            )
+        )
+
+    async def tainted_scopes(self, scopes: Sequence[str]) -> builtins.list[str]:
+        if not scopes:
+            return []
+        marks = ", ".join("?" for _ in scopes)
+        rows = await self._all(f"SELECT scope FROM hitl_taints WHERE scope IN ({marks})", tuple(scopes))
+        return [str(r[0]) for r in rows]
+
+    async def clear_taint(self, scope: str) -> None:
+        await self._write(lambda db: db.execute("DELETE FROM hitl_taints WHERE scope = ?", (scope,)))
+
+    # ---------------------------------------------------------------- secrets
+
+    async def get_secret(self, name: str) -> str | None:
+        row = await self._one("SELECT value FROM hitl_secrets WHERE name = ?", (name,))
+        return str(row[0]) if row else None
+
+    async def put_secret_if_absent(self, name: str, value: str) -> str:
+        def run(db: sqlite3.Connection) -> str:
+            db.execute(
+                "INSERT INTO hitl_secrets (name, value) VALUES (?, ?) ON CONFLICT (name) DO NOTHING", (name, value)
+            )
+            return str(db.execute("SELECT value FROM hitl_secrets WHERE name = ?", (name,)).fetchone()[0])
+
+        return await self._tx(run)
+
+    async def put_secret(self, name: str, value: str) -> None:
+        await self._write(
+            lambda db: db.execute(
+                "INSERT INTO hitl_secrets (name, value) VALUES (?, ?) "
+                "ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                (name, value),
+            )
+        )
 
     def _notify(self, a: Approval) -> None:
         with _listeners_lock:
@@ -554,7 +608,14 @@ class SqliteStore:
         return await self._tx(run)
 
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
+        self,
+        key: str,
+        *,
+        ok: bool,
+        settled_at: str,
+        error_type: str | None = None,
+        owner: str | None = None,
+        lease_expired_by: float | None = None,
     ) -> ExecutionSettled | None:
         def run(db: sqlite3.Connection) -> ExecutionSettled | None:
             row = db.execute("SELECT doc FROM hitl_executions WHERE key = ?", (key,)).fetchone()
@@ -564,6 +625,8 @@ class SqliteStore:
             if e.status == "settled":
                 return ExecutionSettled(e, False)
             if owner is not None and e.owner != owner:
+                return ExecutionSettled(e, False)
+            if lease_live(e, lease_expired_by):
                 return ExecutionSettled(e, False)
             nxt = e.model_copy(
                 update={"status": "settled", "ok": ok, "settled_at": settled_at, "error_type": error_type}

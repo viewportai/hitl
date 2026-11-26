@@ -25,12 +25,13 @@ from ._types import (
     HistoryEntry,
     Page,
     ReserveResult,
+    lease_live,
     tenant_matches,
 )
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
     from ._types import TenantSelector
 
@@ -107,6 +108,8 @@ class MemoryStore:
         self._receipts = MemoryReceipts()
         self._history: dict[str, list[str]] = {}
         self._executions: dict[str, str] = {}
+        self._secrets: dict[str, str] = {}
+        self._taints: dict[str, str] = {}
 
     @property
     def name(self) -> str:
@@ -251,6 +254,34 @@ class MemoryStore:
         with self._lock:
             self._usage = [u for u in self._usage if not (u.id == reservation_id and u.state == "reserved")]
 
+    # ---------------------------------------------------------------- history taints (R4)
+
+    async def taint(self, scope: str, reason: str) -> None:
+        with self._lock:
+            self._taints[scope] = reason
+
+    async def tainted_scopes(self, scopes: Sequence[str]) -> builtins.list[str]:
+        with self._lock:
+            return [s for s in scopes if s in self._taints]
+
+    async def clear_taint(self, scope: str) -> None:
+        with self._lock:
+            self._taints.pop(scope, None)
+
+    # ---------------------------------------------------------------- secrets
+
+    async def get_secret(self, name: str) -> str | None:
+        with self._lock:
+            return self._secrets.get(name)
+
+    async def put_secret_if_absent(self, name: str, value: str) -> str:
+        with self._lock:
+            return self._secrets.setdefault(name, value)
+
+    async def put_secret(self, name: str, value: str) -> None:
+        with self._lock:
+            self._secrets[name] = value
+
     async def usage(self, key: str, window_ms: float, now: float) -> float:
         with self._lock:
             return self._live(key, window_ms, now)
@@ -310,7 +341,14 @@ class MemoryStore:
             return nxt
 
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
+        self,
+        key: str,
+        *,
+        ok: bool,
+        settled_at: str,
+        error_type: str | None = None,
+        owner: str | None = None,
+        lease_expired_by: float | None = None,
     ) -> ExecutionSettled | None:
         with self._lock:
             cur = self._executions.get(key)
@@ -320,6 +358,8 @@ class MemoryStore:
             if e.status == "settled":
                 return ExecutionSettled(e, False)
             if owner is not None and e.owner != owner:
+                return ExecutionSettled(e, False)
+            if lease_live(e, lease_expired_by):
                 return ExecutionSettled(e, False)
             nxt = e.model_copy(
                 update={"status": "settled", "ok": ok, "settled_at": settled_at, "error_type": error_type}

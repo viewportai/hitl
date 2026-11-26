@@ -33,6 +33,7 @@ import { Authorization } from "./authorization.js";
 import type { ApprovalRequest, Channel, RespondResult } from "./channel/types.js";
 import { env as envVar } from "./channel/util.js";
 import { CONSOLE_URL_ENV, consoleChannel } from "./console/index.js";
+import { fromBase64, randomBytes, toBase64 } from "./crypto/index.js";
 import { actionDigest, freezeArgs, matchDigest } from "./digest.js";
 import { HitlError, PolicyError } from "./errors.js";
 import { emitApproval } from "./events.js";
@@ -67,6 +68,7 @@ import {
 import { actionFields, approvalEntry, decisionEntry, responseEntry } from "./gate/receipts.js";
 import { safeCall, type ToolArgs, validateArgs } from "./gate/tools.js";
 import { type WebhookOptions, webhookHandler } from "./gate/webhooks.js";
+import { HISTORY_UNAVAILABLE } from "./invariants/evaluate.js";
 import {
   appendHistoryEvent,
   DEFAULT_HISTORY_MAX_ENTRIES,
@@ -75,13 +77,14 @@ import {
   loadInvariantFacts,
   recordApproval,
   reserveInvariants,
+  scopeId,
 } from "./invariants/runtime.js";
 import { initOtel, type SpanLike, startSpan, withSpan } from "./otel.js";
 import { Decision, type Facts, limitAmount, limitPartition, refusal, ruleScopeMatches } from "./policy/evaluate.js";
 import { lintPolicy } from "./policy/lint.js";
 import type { ApproverSpec, Rule } from "./policy/normalize.js";
 import { Policy, type PolicyInput } from "./policy/policy.js";
-import { type ReceiptEntry, ReceiptLog } from "./receipts/chain.js";
+import { operatorActionEntry, type ReceiptEntry, ReceiptLog } from "./receipts/chain.js";
 import { FileReceipts } from "./receipts/file.js";
 import { redactSecrets } from "./redact.js";
 import { terminalChannel } from "./runtime.js";
@@ -198,6 +201,9 @@ export class Gate {
     this.defaultTimeoutMs = parseDuration(options.defaultTimeout ?? DEFAULT_TIMEOUT);
     this.reservationTtlMs = parseDuration(options.reservationTtl ?? DEFAULT_RESERVATION_TTL);
     this.executionLeaseMs = parseDuration(options.executionLease ?? "5m");
+    const rk = options.redactKey ?? envVar("VIEWPORT_HITL_REDACT_KEY");
+    if (rk !== undefined && (typeof rk === "string" ? new TextEncoder().encode(rk) : rk).length < 16)
+      throw new HitlError("hitl.gate_options", "redactKey must be at least 16 bytes");
     this.receiptLog = this.makeReceipts(options.receipts);
     if (options.policyResolver && options.policy !== undefined)
       throw new HitlError("hitl.gate_options", "pass policy or policyResolver, not both");
@@ -264,7 +270,11 @@ export class Gate {
   /** N6: a quorum over a shared-secret webhook channel can never be met by distinct people: a load error. */
   private checkSharedSecrets(policy: Policy): void {
     const kinds = Object.fromEntries([...this.channelMap.values()].map((c) => [c.name, c.kind ?? ""]));
-    const errors = lintPolicy(policy, { channelKinds: kinds }).filter((f) => f.code === "shared_secret_quorum");
+    const defaultChannel = this.defaultChannelName();
+    const errors = lintPolicy(policy, {
+      channelKinds: kinds,
+      ...(defaultChannel !== undefined ? { defaultChannel } : {}),
+    }).filter((f) => f.code === "shared_secret_quorum");
     if (errors.length > 0)
       throw new PolicyError(
         errors.map((f) => ({
@@ -281,6 +291,82 @@ export class Gate {
   /** The gate's clock (the fake clock inside `fakeApprovals`). Adapters time their own waits on it. */
   get clock(): Clock {
     return this.env().clock;
+  }
+
+  /** Scopes whose invariant history was lost in this process (R4). */
+  private readonly taintedScopes = new Set<string>();
+
+  /**
+   * Clear a history taint (R4): an operator confirms the scope's history may be trusted again. Recorded as an
+   * `operator_action` receipt (`history.clear_taint`) on the scope's tenant chain.
+   */
+  async clearHistoryTaint(scope: string, options: { by: string }): Promise<void> {
+    const env = this.env();
+    this.taintedScopes.delete(scope);
+    await env.store.clearTaint?.(scope);
+    const tenant = scope.slice(0, scope.indexOf("|"));
+    await env.receipts?.append(
+      operatorActionEntry({
+        action: "history.clear_taint",
+        target: scope,
+        by: options.by,
+        ...(tenant && tenant !== "-" ? { tenant } : {}),
+      }),
+    );
+  }
+
+  private readonly redactKeys = new Map<string, Uint8Array>();
+  private processKey: Uint8Array | undefined;
+
+  /**
+   * The key for redaction markers (R1), stable across processes. In order: the explicit `redactKey` option or
+   * `VIEWPORT_HITL_REDACT_KEY` (recommended for production, from a secret manager); a key kept in the store per tenant
+   * (`redact:<tenant or "">`, created once by put-if-absent); for a store without secret support (or read-only), a
+   * random key for this gate, with a warning. The key never appears in receipts, events, logs or deliveries.
+   */
+  private async redactKeyFor(env: Env, tenant: string | undefined): Promise<Uint8Array | string> {
+    if (this.options.redact !== undefined) return "unused";
+    const explicit = this.explicitRedactKey();
+    if (explicit !== undefined) return explicit;
+    const name = `redact:${tenant ?? ""}`;
+    const cached = this.redactKeys.get(name);
+    if (cached) return cached;
+    const store = env.store;
+    if (store.getSecret && store.putSecretIfAbsent && (store as { readOnly?: boolean }).readOnly !== true) {
+      try {
+        const got = (await store.getSecret(name)) ?? (await store.putSecretIfAbsent(name, toBase64(randomBytes(32))));
+        const key = fromBase64(got);
+        this.redactKeys.set(name, key);
+        return key;
+      } catch (e) {
+        this.log("warn", "could not read or create the stored redaction key; using a key for this gate", {
+          error: errorType(e),
+        });
+      }
+    } else if (!this.processKey) {
+      this.log("warn", "the store keeps no redaction key: markers differ across processes; set redactKey");
+    }
+    this.processKey ??= randomBytes(32);
+    return this.processKey;
+  }
+
+  private explicitRedactKey(): Uint8Array | string | undefined {
+    return this.options.redactKey ?? envVar("VIEWPORT_HITL_REDACT_KEY");
+  }
+
+  /**
+   * Replace the stored redaction key for a tenant (explicit rotation only). Markers written before keep their old
+   * form. Not available with an explicit `redactKey` (rotate it in your secret manager).
+   */
+  async rotateRedactKey(tenant: string | null = null): Promise<void> {
+    if (this.explicitRedactKey() !== undefined)
+      throw new HitlError("hitl.redact_key", "The redaction key is explicit (redactKey or VIEWPORT_HITL_REDACT_KEY)");
+    const store = this.env().store;
+    if (!store.putSecret) throw new HitlError("hitl.redact_key", `store "${store.name}" keeps no secrets`);
+    const name = `redact:${tenant ?? ""}`;
+    const key = randomBytes(32);
+    await store.putSecret(name, toBase64(key));
+    this.redactKeys.set(name, key);
   }
 
   /** The approval timeout used when neither the rule nor the approver sets one (`defaultTimeout`), in ms. */
@@ -533,7 +619,15 @@ export class Gate {
       invariants.length === 0
         ? undefined
         : {
-            ...(await this.io(() => loadInvariantFacts(env.store, invariants, action, now))),
+            ...(await this.io(async () => {
+              const loaded = await loadInvariantFacts(env.store, invariants, action, now);
+              const local = [...new Set(invariants.map((i) => i.scope))].filter((k) => {
+                const id = scopeId(k, action);
+                return id !== null && this.taintedScopes.has(id);
+              });
+              const tainted = [...new Set([...(loaded.tainted ?? []), ...local])];
+              return tainted.length > 0 ? { ...loaded, tainted } : loaded;
+            })),
             ownOutcomes: this.options.invariants?.ownApprovals ?? true,
             ...(self ? { self } : {}),
             ...(toolCallId !== undefined ? { toolCallId } : {}),
@@ -658,7 +752,11 @@ export class Gate {
             opts,
             options.toolCallId,
           ),
-        { tool: auth.action.tool, ...(auth.action.call_id !== undefined ? { call_id: auth.action.call_id } : {}) },
+        {
+          tool: auth.action.tool,
+          ...(auth.action.call_id !== undefined ? { call_id: auth.action.call_id } : {}),
+          scopes: historyFor(env.policy.invariants, auth.action)?.scopes ?? [],
+        },
       );
     }
     this.observe(env, auth, options, started);
@@ -829,7 +927,12 @@ export class Gate {
       }
       await this.receipt(env, decisionEntry(action, frozen, decision, "authorize"), true);
       if (decision.effect === "deny")
-        return this.refuse(action, decision, undefined, this.refusalMessage(null, decision, "denied"));
+        return this.refuse(
+          action,
+          decision,
+          decision.reason.includes(HISTORY_UNAVAILABLE) ? HISTORY_UNAVAILABLE : undefined,
+          this.refusalMessage(null, decision, "denied"),
+        );
       if (decision.effect === "allow") {
         if (options.consume === false)
           return new Authorization({
@@ -880,8 +983,9 @@ export class Gate {
         );
       }
       if (!approval) {
+        const redactKey = await this.redactKeyFor(env, action.tenant);
         const created = await this.io(() =>
-          env.store.createOrGet(this.newApproval(env, action, frozen, decision, key, options)),
+          env.store.createOrGet(this.newApproval(env, action, frozen, decision, key, options, redactKey)),
         );
         approval = created.approval;
         if (created.created) {
@@ -964,9 +1068,10 @@ export class Gate {
     decision: Decision,
     key: string,
     options: AuthorizeOptions,
+    redactKey: Uint8Array | string,
   ): Approval {
     const now = env.clock.now();
-    const redacted = this.redactArgs(action, frozen.argsDigest);
+    const redacted = this.redactArgs(action, frozen.argsDigest, redactKey, options.inputSchema);
     return {
       id: this.ids.next("apr"),
       idempotency_key: key,
@@ -1013,9 +1118,18 @@ export class Gate {
   }
 
   /** The args to store and show, and whether the redact hook changed them (compared by JCS digest). */
-  private redactArgs(action: Action, argsDigest: string): { args: unknown; changed: boolean } {
+  private redactArgs(
+    action: Action,
+    argsDigest: string,
+    redactKey: Uint8Array | string,
+    inputSchema?: Record<string, unknown>,
+  ): { args: unknown; changed: boolean } {
     // M3: secrets are masked by default; `redact: false` opts out and a function replaces the default.
-    const redact = this.options.redact === false ? undefined : (this.options.redact ?? redactSecrets);
+    const redact =
+      this.options.redact === false
+        ? undefined
+        : (this.options.redact ??
+          ((args: unknown) => redactSecrets(args, redactKey, inputSchema !== undefined ? { inputSchema } : {})));
     if (!redact) return { args: action.args, changed: false };
     let args: unknown;
     try {
@@ -1454,6 +1568,7 @@ export class Gate {
         this.evaluateWith(env, action, await this.facts(env, action, frozen)),
         `${approval.idempotency_key}~${approval.id}`,
         options,
+        await this.redactKeyFor(env, action.tenant),
       );
       const created = await this.io(() => env.store.createOrGet(fresh));
       const sup = await this.io(() =>
@@ -1807,7 +1922,7 @@ export class Gate {
     env: Env,
     enabled: boolean,
     write: (options: HistoryOptions) => Promise<void>,
-    about: { tool: string; call_id?: string },
+    about: { tool: string; call_id?: string; scopes: readonly string[] },
   ): Promise<void> {
     if (!enabled) return;
     const opts = {
@@ -1834,10 +1949,23 @@ export class Gate {
             last = e;
           }
         }
+        // R4: the scopes it was for are tainted, so their invariants deny until an operator clears them.
+        for (const scope of about.scopes) {
+          this.taintedScopes.add(scope);
+          try {
+            await env.store.taint?.(scope, "hitl.history_lost");
+          } catch (e) {
+            this.log("warn", "could not record a history taint in the store", { error: errorType(e) });
+          }
+        }
         this.reportError(
           new HitlError("hitl.history_lost", "Invariant history for an action was lost after retries", {
             cause: last,
-            details: { ...about },
+            details: {
+              tool: about.tool,
+              ...(about.call_id ? { call_id: about.call_id } : {}),
+              scopes: [...about.scopes],
+            },
           }),
         );
         try {
@@ -1873,33 +2001,56 @@ export class Gate {
   }
 
   private async renewFor(env: Env, key: string, owner: string): Promise<boolean> {
+    return (await this.tryRenew(env, key, owner)) === "renewed";
+  }
+
+  /** `lost` is definite (another owner, settled, unknown, or no takeover support); `error` is worth retrying. */
+  private async tryRenew(env: Env, key: string, owner: string): Promise<"renewed" | "lost" | "error"> {
     const take = env.store.takeoverExecution;
-    if (!take) return false;
+    if (!take) return "lost";
     try {
       const renewed = await take.call(env.store, key, owner, owner, this.executionLeaseMs, {
         now: env.clock.now(),
         expired: false,
       });
-      return renewed !== null;
+      return renewed !== null ? "renewed" : "lost";
     } catch (e) {
-      this.log("warn", "could not renew an execution lease", { error: errorType(e) });
-      return false;
+      this.log("warn", "could not renew an execution lease; retrying", { error: errorType(e) });
+      return "error";
     }
   }
 
-  /** Renew every `executionLease / 3` on the clock until stopped or the lease is lost. Returns the stop function. */
+  /**
+   * Renew every `executionLease / 3` on the clock until stopped or the lease is lost (R2: a failed renewal is retried
+   * with backoff until the lease would end; only a definite loss or completion stops it). Returns the stop function.
+   */
   private keepAlive(env: Env, key: string, owner: string): () => void {
     const stop = new AbortController();
     const every = Math.max(1, Math.floor(this.executionLeaseMs / 3));
     this.track(
       (async () => {
+        let leaseEnd = env.clock.now() + this.executionLeaseMs;
+        let wait = every;
+        let backoff = Math.min(1000, every);
         for (;;) {
           try {
-            await sleepOn(env.clock, every, stop.signal);
+            await sleepOn(env.clock, wait, stop.signal);
           } catch {
             return;
           }
-          if (stop.signal.aborted || !(await this.renewFor(env, key, owner))) return;
+          if (stop.signal.aborted) return;
+          const r = await this.tryRenew(env, key, owner);
+          if (r === "lost") return;
+          if (r === "renewed") {
+            leaseEnd = env.clock.now() + this.executionLeaseMs;
+            wait = every;
+            backoff = Math.min(1000, every);
+            continue;
+          }
+          const left = leaseEnd - env.clock.now();
+          if (left <= 0) return;
+          wait = Math.max(1, Math.min(backoff, left));
+          backoff = Math.min(backoff * 2, every);
         }
       })(),
     );
@@ -1992,6 +2143,7 @@ export class Gate {
         settled_at: isoTimestamp(env.clock.now()),
         ...(outcome.errorType !== undefined ? { error_type: outcome.errorType } : {}),
         ...(leased && outcome.owner !== undefined ? { owner: outcome.owner } : {}),
+        ...(system ? { lease_expired_by: env.clock.now() } : {}),
       });
     } catch (e) {
       throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", { cause: e });
@@ -2021,7 +2173,11 @@ export class Gate {
         env,
         true,
         (opts) => appendHistoryEvent(env.store, h, outcome.ok, env.clock.now(), this.ids, opts),
-        { tool: exec.action.tool, ...(exec.action.call_id !== undefined ? { call_id: exec.action.call_id } : {}) },
+        {
+          tool: exec.action.tool,
+          ...(exec.action.call_id !== undefined ? { call_id: exec.action.call_id } : {}),
+          scopes: h.scopes,
+        },
       );
     }
     await this.executedReceipt(env, exec, outcome.ok, outcome.errorType);

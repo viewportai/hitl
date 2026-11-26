@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from viewportai import hitl
 from viewportai.hitl.approval._lifecycle import person_of
+from viewportai.hitl.webhook import webhook
 
 from .helpers import Inbox, gate_with
 
@@ -33,3 +36,18 @@ async def test_two_webhook_senders_count_once_toward_two_approvers() -> None:
     await gate.respond(p.approval.id, hitl.approve(by="webhook:hooks:bob"))
     got = await gate.get(p.approval.id)
     assert got is not None and got.status == "pending"
+
+
+def test_a_rule_level_quorum_over_a_webhook_approver_is_a_load_error() -> None:
+    """R6: a named approver, and the default approver, on a webhook channel."""
+    hooks = webhook(name="hooks", secret="s", url="https://hooks.test")
+    with pytest.raises(hitl.PolicyError) as err:
+        gate_with(
+            {"approvers": {"ops": {"channel": "hooks"}}, "rules": {"r": {"ask": "x", "approver": "ops", "quorum": 2}}},
+            channels=[hooks],
+        )
+    assert [(i.code, i.path) for i in err.value.issues] == [("shared_secret_quorum", "rules.r.quorum")]
+    with pytest.raises(hitl.PolicyError) as err2:
+        gate_with({"rules": {"r": {"ask": "x", "quorum": 2}}}, channels=[hooks])
+    assert [i.code for i in err2.value.issues] == ["shared_secret_quorum"]
+    gate_with({"rules": {"r": {"ask": "x", "quorum": 2}}}, channels=[Inbox("people")], default_channel="people")

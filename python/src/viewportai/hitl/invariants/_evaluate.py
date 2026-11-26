@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 
 MISSING_PATH: Final = object()
 
+HISTORY_UNAVAILABLE: Final = "hitl.history_unavailable"
+"""The reason prefix of a denial because invariant history was lost (R4)."""
+
 
 @dataclass(frozen=True, slots=True)
 class InvariantFacts:
@@ -35,6 +38,8 @@ class InvariantFacts:
     """A policy allow counts as this call's ``allowed`` approval outcome (gate option ``own_approvals``)."""
     tool_call_id: str | None = None
     """Id of the guarded ``tool_call`` event (the gate's ``tool_call_id``), for approvals correlated by it."""
+    tainted: tuple[InvariantScope, ...] = ()
+    """Scope kinds whose history was lost (R4): their after, not_after and limit invariants deny."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +115,9 @@ def _check_one(inv: CompiledInvariant, action: Action, guarded: EventDoc, facts:
         )
     if (inv.each.test(guarded) if inv.each is not None else "fail") == "fail":
         return r("not_applicable", "")
+    if inv.scope in facts.tainted:
+        why = f"{HISTORY_UNAVAILABLE}: history for this {inv.scope} was lost; an operator must clear it"
+        return InvariantResult(inv.name, inv.kind, "deny", "violated", why)
     if inv.kind == "limit":
         lim = inv.limit
         if lim is None:

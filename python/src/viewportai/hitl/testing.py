@@ -21,7 +21,7 @@ from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias, cast
 from urllib.parse import quote, urlencode
 
-from viewportai.core import MatchResult, iso_timestamp, match, parse_duration
+from viewportai.core import MatchResult, iso_timestamp, match, new_id, parse_duration
 from viewportai.core.testing import FakeClock, SequentialIds
 
 from ._conflict import Conflict
@@ -700,6 +700,39 @@ async def _executions(store: HitlStore, writers: int) -> None:
     assert await store.get_execution("exe:missing") is None
 
 
+async def _secrets(store: HitlStore, writers: int) -> None:
+    get = getattr(store, "get_secret", None)
+    put_if_absent = getattr(store, "put_secret_if_absent", None)
+    if get is None or put_if_absent is None:
+        return
+    name = f"redact:{new_id('t')}"
+    assert await get(name) is None
+    wins = await asyncio.gather(*(put_if_absent(name, f"v{i}") for i in range(min(writers, 5))))
+    assert len(set(wins)) == 1, "put-if-absent keeps one value"
+    assert await get(name) == wins[0]
+    put = getattr(store, "put_secret", None)
+    if put is not None:
+        await put(name, "rotated")
+        assert await get(name) == "rotated"
+
+
+async def _taints(store: HitlStore, writers: int) -> None:
+    del writers
+    taint = getattr(store, "taint", None)
+    tainted = getattr(store, "tainted_scopes", None)
+    clear = getattr(store, "clear_taint", None)
+    if taint is None or tainted is None or clear is None:
+        return
+    a = f"-|thread:{new_id('t')}"
+    b = f"{a}-other"
+    await taint(a, "hitl.history_lost")
+    await taint(a, "hitl.history_lost")
+    assert list(await tainted([a, b])) == [a], "tainted scopes are listed"
+    assert list(await tainted([])) == []
+    await clear(a)
+    assert list(await tainted([a])) == [], "a cleared taint is gone"
+
+
 async def _watch(store: HitlStore, writers: int) -> None:
     watch = getattr(store, "watch", None)
     if watch is None:
@@ -730,6 +763,8 @@ _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("keeps per-scope history ordered and bounded by retention and count", _history),
     ("puts executions if absent, settles once under races, lists due and deletes only unsettled", _executions),
     ("pushes new versions to watchers when it supports watch", _watch),
+    ("keeps named secrets: put-if-absent keeps the first writer's value (R1)", _secrets),
+    ("records, lists and clears history taints (R4)", _taints),
 )
 STORE_CONTRACT_CHECKS: tuple[str, ...] = tuple(n for n, _ in _CHECKS)
 

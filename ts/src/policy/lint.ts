@@ -18,6 +18,8 @@ export interface LintOptions {
   channels?: readonly string[];
   /** Channel kinds by name (`webhook`, `slack`, ...). A channel named `webhook` is a webhook when absent. */
   channelKinds?: Readonly<Record<string, string>>;
+  /** The channel the implicit `default` approver uses, when known. */
+  defaultChannel?: string;
   /** Approver names registered in code. */
   codeApprovers?: readonly string[];
   /** Tool names and input schemas the agent has (enables coverage and dead-path checks). */
@@ -64,6 +66,25 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
         path: `approvers.${a.name}.quorum`,
         message: `quorum ${a.quorum} on webhook channel "${a.channel}": one shared secret is one identity, so it can never supply ${a.quorum} distinct approvals; use a channel that authenticates people`,
         ...(a.source ?? {}),
+      });
+    }
+  }
+  // R6: a rule-level quorum routed to an approver on a webhook channel is the same impossible quorum.
+  const kindOf = (channel: string | undefined) =>
+    channel === undefined
+      ? undefined
+      : (options.channelKinds?.[channel] ?? (channel === "webhook" ? "webhook" : undefined));
+  for (const r of policy.rules) {
+    if (r.effect !== "ask" || (r.quorum ?? 1) <= 1) continue;
+    for (const name of r.approvers) {
+      const spec = policy.approvers.get(name);
+      const channel = spec?.channel ?? (name === "default" ? options.defaultChannel : undefined);
+      if (kindOf(channel) !== "webhook") continue;
+      out.push({
+        level: "error",
+        code: "shared_secret_quorum",
+        ...at(r, ".quorum"),
+        message: `quorum ${r.quorum} routes to approver "${name}" on webhook channel "${channel}": one shared secret is one identity, so it can never supply ${r.quorum} distinct approvals`,
       });
     }
   }
