@@ -9,11 +9,13 @@ import {
   type Clock,
   currentSpanId,
   type DefineToolOptions,
+  decodeRedactKey,
   defineTool,
   emit,
   type IdGenerator,
   isoTimestamp,
   type JsonSchemaObject,
+  jcs,
   jcsDigest,
   newId,
   parseDuration,
@@ -66,6 +68,7 @@ import {
   type ToolCallOptions,
 } from "./gate/options.js";
 import { actionFields, approvalEntry, decisionEntry, responseEntry } from "./gate/receipts.js";
+import { coreParser, stableArgs } from "./gate/stable.js";
 import { safeCall, type ToolArgs, validateArgs } from "./gate/tools.js";
 import { type WebhookOptions, webhookHandler } from "./gate/webhooks.js";
 import { HISTORY_UNAVAILABLE } from "./invariants/evaluate.js";
@@ -82,6 +85,7 @@ import {
 import { initOtel, type SpanLike, startSpan, withSpan } from "./otel.js";
 import { Decision, type Facts, limitAmount, limitPartition, refusal, ruleScopeMatches } from "./policy/evaluate.js";
 import { lintPolicy } from "./policy/lint.js";
+import { type Masked, maskedPaths } from "./policy/masked.js";
 import type { ApproverSpec, Rule } from "./policy/normalize.js";
 import { Policy, type PolicyInput } from "./policy/policy.js";
 import { operatorActionEntry, type ReceiptEntry, ReceiptLog } from "./receipts/chain.js";
@@ -145,38 +149,26 @@ class IdentityUnavailable extends Error {}
 
 /** Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything. */
 /**
- * A redaction master key: at least 32 bytes after decoding. `base64:<...>` and `hex:<...>` are decoded; any other
- * string is its UTF-8 bytes and must be at least 32 characters. Anything shorter is `hitl.config_invalid`.
+ * A redaction master key, decoded and checked by core (`decodeRedactKey`: `hex:` / canonical `base64:` / UTF-8, at
+ * least 32 bytes with 16 distinct byte values). Bytes are checked by the same rules. Invalid keys are
+ * `hitl.config_invalid`, carrying core's reason and error as the cause.
  */
 function decodeMasterKey(k: string | Uint8Array): Uint8Array {
-  let bytes: Uint8Array;
-  const invalid = () => new HitlError("hitl.config_invalid", "The redaction key is not valid base64: or hex:");
-  if (typeof k !== "string") bytes = k;
-  else if (k.startsWith("hex:")) {
-    // Strict: an even number of hex digits, nothing else.
-    const hex = k.slice(4);
-    if (!/^(?:[0-9a-fA-F]{2})+$/.test(hex)) throw invalid();
-    bytes = Uint8Array.from(hex.match(/../g) as string[], (b) => Number.parseInt(b, 16));
-  } else if (k.startsWith("base64:")) {
-    // Strict: canonical standard base64 with padding (it must re-encode to exactly the same text).
-    const text = k.slice(7);
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4 !== 0) throw invalid();
-    try {
-      bytes = fromBase64(text);
-    } catch {
-      throw invalid();
-    }
-    if (toBase64(bytes) !== text) throw invalid();
-  } else bytes = new TextEncoder().encode(k);
-  if (bytes.length < 32)
+  try {
+    return decodeRedactKey(typeof k === "string" ? k : `base64:${toBase64(k)}`);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
     throw new HitlError(
       "hitl.config_invalid",
-      "The redaction key must be at least 32 bytes (VIEWPORT_HITL_REDACT_KEY: 64 hex chars as hex:..., base64:..., or 32+ characters)",
+      `The redaction key is invalid (${why}): use a generated key (openssl rand -hex 32, then VIEWPORT_REDACT_KEY=hex:<that>)`,
+      { cause: e },
     );
-  return bytes;
+  }
 }
 
 const NO_POLICY = Policy.fromObject({ default: "deny" });
+/** A throwaway redaction key: H6-4 only compares which values the redaction changes. */
+const MASK_PROBE_KEY = "viewport-hitl-mask-probe-0000000000000000";
 
 export class Gate {
   /** The single policy; null when `policyResolver` resolves one per tenant. */
@@ -362,6 +354,16 @@ export class Gate {
       throw new HitlError("hitl.unknown_execution", `No execution ${executionKey}`);
     const scopes = options.scopes ?? exec?.history?.scopes;
     if (!scopes) throw new HitlError("hitl.unknown_execution", `No execution ${executionKey}; pass its scopes`);
+    // Round 6 low: explicit scopes carry the tenant prefix (`<tenant>|<kind>:<id>`); they must be the caller's tenant.
+    const prefix = `${exec ? (exec.action.tenant ?? "-") : (options.tenant ?? "-")}|`;
+    const foreign = scopes.filter(
+      (sc) => !sc.startsWith(prefix) || !/^(thread|session|actor|tenant):/.test(sc.slice(prefix.length)),
+    );
+    if (foreign.length > 0)
+      throw new HitlError(
+        "hitl.tenant_mismatch",
+        `Scopes outside tenant ${prefix.slice(0, -1)}: ${foreign.join(", ")}`,
+      );
     if (!env.store.updateHistory)
       throw new HitlError("hitl.store_unsupported", `store "${env.store.name}" cannot update history`);
     let changed = 0;
@@ -372,7 +374,8 @@ export class Gate {
       const { pending: _p, ...event } = entry.event;
       if (await env.store.updateHistory(id, { ...event, ok: false, abandoned: true })) changed++;
     }
-    const tenant = options.tenant ?? exec?.action.tenant ?? undefined;
+    // The receipt goes to the execution's tenant chain.
+    const tenant = exec ? (exec.action.tenant ?? undefined) : (options.tenant ?? undefined);
     await env.receipts?.append(
       operatorActionEntry({
         action: "history.clear_pending",
@@ -389,23 +392,27 @@ export class Gate {
   private readonly redactMode: "custom" | "master" | "store" | "process";
 
   /**
-   * How the default redactor gets its key (R1, F2). An explicit master key (`redactKey` / VIEWPORT_HITL_REDACT_KEY)
+   * How the default redactor gets its key (R1, F2). An explicit master key (`redactKey` / VIEWPORT_REDACT_KEY)
    * derives a key per tenant with no storage; `redactKey: "store"` opts into a key persisted per tenant in the store
    * (development only: store readers could brute-force masked values); a memory store without a key uses a random key
    * per gate. A shared store with no key and no opt-in is a configuration error: no silent fallback in production.
    */
   private decideRedactMode(): "custom" | "master" | "store" | "process" {
-    if (this.options.redact !== undefined) return "custom";
+    // Resolved eagerly (round 7 low): a conflicting alias or an invalid key fails construction, not the first request.
     const rk = this.explicitRedactKey();
-    if (this.options.redactKey === undefined && envVar("VIEWPORT_HITL_REDACT_KEY") === "store")
+    if (this.options.redact !== undefined) {
+      if (this.options.redact !== false && rk !== undefined && rk !== "store") this.masterKey = decodeMasterKey(rk);
+      return "custom";
+    }
+    if (this.options.redactKey === undefined && rk === "store")
       throw new HitlError(
         "hitl.config_invalid",
-        'VIEWPORT_HITL_REDACT_KEY=store is refused: store mode must be chosen in code (redactKey: "store")',
+        'VIEWPORT_REDACT_KEY=store is refused: store mode must be chosen in code (redactKey: "store")',
       );
     if (rk === "store") {
       this.log(
         "warn",
-        "redactKey store: set VIEWPORT_HITL_REDACT_KEY in production; store readers can brute-force masked values",
+        "redactKey store: set VIEWPORT_REDACT_KEY in production; store readers can brute-force masked values",
       );
       return "store";
     }
@@ -416,7 +423,7 @@ export class Gate {
     if (this.store.getSecret && this.store.name !== "memory")
       throw new HitlError(
         "hitl.config_invalid",
-        `The default redactor needs a key with a shared store ("${this.store.name}"): set VIEWPORT_HITL_REDACT_KEY (from a secret manager) or redactKey, or pass redactKey: "store" for development`,
+        `The default redactor needs a key with a shared store ("${this.store.name}"): set VIEWPORT_REDACT_KEY (from a secret manager) or redactKey, or pass redactKey: "store" for development`,
       );
     return "process";
   }
@@ -456,9 +463,28 @@ export class Gate {
 
   private masterKey: Uint8Array | undefined;
 
+  /**
+   * The master key: option `redactKey` > `VIEWPORT_REDACT_KEY` > `VIEWPORT_HITL_REDACT_KEY` (deprecated alias, warned
+   * once). Both variables set to different values is `hitl.config_invalid`.
+   */
   private explicitRedactKey(): Uint8Array | string | undefined {
-    return this.options.redactKey ?? envVar("VIEWPORT_HITL_REDACT_KEY");
+    if (this.options.redactKey !== undefined) return this.options.redactKey;
+    const shared = envVar("VIEWPORT_REDACT_KEY");
+    const legacy = envVar("VIEWPORT_HITL_REDACT_KEY");
+    if (shared && legacy && shared !== legacy)
+      throw new HitlError(
+        "hitl.config_invalid",
+        "VIEWPORT_REDACT_KEY and VIEWPORT_HITL_REDACT_KEY are both set and differ: keep VIEWPORT_REDACT_KEY only",
+      );
+    if (shared) return shared;
+    if (legacy && !this.warnedLegacyKey) {
+      this.warnedLegacyKey = true;
+      this.log("warn", "VIEWPORT_HITL_REDACT_KEY is deprecated: rename it to VIEWPORT_REDACT_KEY (shared with core)");
+    }
+    return legacy || undefined;
   }
+
+  private warnedLegacyKey = false;
 
   /**
    * Replace the stored redaction key for a tenant (`redactKey: "store"` only; explicit rotation). Markers written
@@ -764,8 +790,35 @@ export class Gate {
     };
   }
 
-  private evaluateWith(env: Env, action: Action, facts: Facts): Decision {
-    return env.policy.evaluate(action, facts, { defaultTimeoutMs: this.defaultTimeoutMs });
+  private evaluateWith(env: Env, action: Action, facts: Facts, schemas: AuthorizeOptions = {}): Decision {
+    return env.policy.evaluate(action, facts, {
+      defaultTimeoutMs: this.defaultTimeoutMs,
+      masked: this.maskedFor(env, action, schemas) ?? null,
+    });
+  }
+
+  /** The schemas declared secrets come from: inputSchema and the adapter's secretsSchema (deduped). */
+  private schemasOf(options: Pick<AuthorizeOptions, "inputSchema" | "secretsSchema">): Record<string, unknown>[] {
+    const { inputSchema, secretsSchema } = options;
+    if (secretsSchema === undefined || secretsSchema === inputSchema)
+      return inputSchema === undefined ? [] : [inputSchema];
+    return inputSchema === undefined ? [secretsSchema] : [inputSchema, secretsSchema];
+  }
+
+  /**
+   * H6-4: which paths of this action the redaction masks (declared secrets, policy `secrets:`, the default rules or a
+   * custom redactor), found by redacting with a throwaway key and comparing. Reasons never print those values.
+   */
+  private maskedFor(env: Env, action: Action, options: AuthorizeOptions): Masked | undefined {
+    if (this.options.redact === false) return undefined;
+    const { args } = this.redactArgs(
+      action,
+      "",
+      MASK_PROBE_KEY,
+      this.schemasOf(options),
+      env.policy.secretPaths(action.tool),
+    );
+    return maskedPaths(action.args, args);
   }
 
   /** Policy only: loads facts (limit usage, grants), then runs the pure engine. Store failures deny. */
@@ -974,7 +1027,7 @@ export class Gate {
     const digest0 = env.policy.digest;
     // 1. Args fail the tool's input schema: deny before any rule runs.
     if (options.inputSchema) {
-      const problem = validateArgs(options.inputSchema, action0.args);
+      const problem = validateArgs(options.inputSchema, action0.args, this.maskedFor(env, action0, options));
       if (problem) {
         const d = refusal(digest0, `Invalid args: ${problem}`);
         await this.receipt(env, decisionEntry(action0, null, d, "authorize", "hitl.invalid_args"), false);
@@ -1019,7 +1072,7 @@ export class Gate {
       // 2. Evaluate with fresh facts.
       const key = `${options.key ?? `${options.adapter ?? "gate"}:${options.scope ?? "-"}:${action.call_id ?? discriminator}`}:${frozen.digest}`;
       const facts = await this.facts(env, action, frozen, undefined, options.toolCallId);
-      let decision = this.evaluateWith(env, action, facts);
+      let decision = this.evaluateWith(env, action, facts, options);
       // A call with an approval of its own resolves (and consumes) that approval, with its granted args: a grant
       // remembered by the same review never turns it into a plain allow of the original args.
       let own: Approval | null = null;
@@ -1029,7 +1082,7 @@ export class Gate {
           (discriminator?.startsWith("nonce") === true
             ? null
             : await this.findEdited(env, key.slice(0, key.length - frozen.digest.length), action));
-        if (own) decision = this.evaluateWith(env, action, { ...facts, grants: [] });
+        if (own) decision = this.evaluateWith(env, action, { ...facts, grants: [] }, options);
       }
       await this.receipt(env, decisionEntry(action, frozen, decision, "authorize"), true);
       if (decision.effect === "deny")
@@ -1181,7 +1234,7 @@ export class Gate {
       action,
       frozen.argsDigest,
       redactKey,
-      options.inputSchema,
+      this.schemasOf(options),
       env.policy.secretPaths(action.tool),
     );
     return {
@@ -1234,22 +1287,30 @@ export class Gate {
     action: Action,
     argsDigest: string,
     redactKey: Uint8Array | string,
-    inputSchema: Record<string, unknown> | undefined,
+    schemas: readonly Record<string, unknown>[],
     secretPaths: readonly string[],
   ): { args: unknown; changed: boolean } {
     // `redact: false` turns all redaction off explicitly.
     if (this.options.redact === false) return { args: action.args, changed: false };
     const mark = (v: string) => redactionMarker(v, redactKey);
-    const declared = { ...(inputSchema !== undefined ? { inputSchema } : {}), paths: secretPaths };
+    // Declared masking runs per schema (inputSchema and the adapter's secretsSchema, each with its own $refs);
+    // suffix scoping uses the one schema, or both under allOf.
+    const declare = (v: unknown): unknown => {
+      let out = v;
+      for (const inputSchema of schemas) out = maskDeclared(out, mark, { inputSchema });
+      return maskDeclared(out, mark, { paths: secretPaths });
+    };
+    const scope =
+      schemas.length === 0 ? {} : { inputSchema: schemas.length === 1 ? schemas[0] : { allOf: [...schemas] } };
     let args: unknown;
     try {
       // The guarantee first: declared secrets (schema annotations, policy secrets:) are masked in every shape.
-      const masked = maskDeclared(structuredClone(action.args), mark, declared);
+      const masked = declare(structuredClone(action.args));
       const custom = this.options.redact;
       args = custom
         ? // A custom function sees the declared masking and cannot undo it: the gate re-applies it after.
-          maskDeclared(custom(masked, action), mark, declared)
-        : redactSecrets(masked, redactKey, inputSchema !== undefined ? { inputSchema } : {});
+          declare(custom(masked, action))
+        : redactSecrets(masked, redactKey, scope);
     } catch (e) {
       this.log("warn", "redact threw; args are withheld", { error: errorType(e) });
       return { args: "[redacted]", changed: true };
@@ -1681,7 +1742,7 @@ export class Gate {
         env,
         action,
         frozen,
-        this.evaluateWith(env, action, await this.facts(env, action, frozen)),
+        this.evaluateWith(env, action, await this.facts(env, action, frozen), options),
         `${approval.idempotency_key}~${approval.id}`,
         options,
         await this.redactKeyFor(env, action.tenant),
@@ -1724,6 +1785,7 @@ export class Gate {
       env,
       runAction,
       await this.facts(env, runAction, this.freeze(env, runAction, approval.nonce), "approved", options.toolCallId),
+      options,
     );
     await this.receipt(env, { ...decisionEntry(runAction, null, fresh, "consume"), approval_id: approval.id }, true);
     if (fresh.effect === "deny") {
@@ -2854,6 +2916,7 @@ export class Gate {
     if (mark?.gate === this) return tool;
     const inner = (mark?.tool ?? tool) as Tool<A, R>;
     const schema = inner.input_schema;
+    const parser = coreParser(tool) ?? coreParser(inner);
     const mw = toolMiddleware(async (call, next) => {
       const per = (call.context.attributes?.hitl ?? {}) as ToolCallOptions;
       const resource = per.resource ?? (defaults.resource ? safeCall(defaults.resource, call.args) : undefined);
@@ -2887,10 +2950,22 @@ export class Gate {
         ...(currentSpanId() !== undefined ? { toolCallId: currentSpanId() as string } : {}),
       });
       auth.raiseForStatus();
+      // H6-3: core passes args JCS-equal to the call's validated args straight through and validates other args once;
+      // edited args must survive that validation unchanged, so what runs is what the approver approved.
+      const granted = auth.args;
+      let runWith: unknown = granted;
+      if (jcs(granted as never) !== jcs(call.args as never)) {
+        try {
+          runWith = await stableArgs(parser, granted, inner.name);
+        } catch (e) {
+          await auth.failed(e);
+          throw e;
+        }
+      }
       let result: unknown;
       const stop = auth.keepAlive();
       try {
-        result = await next(auth.args, call.context);
+        result = await next(runWith, call.context);
       } catch (e) {
         stop();
         await auth.failed(e);

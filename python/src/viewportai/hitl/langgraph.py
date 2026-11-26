@@ -16,6 +16,7 @@ use), in the same wrapper that interrupted, so it is the execution-time check as
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,8 +31,10 @@ from langgraph.types import Command, Interrupt, interrupt
 from pydantic import ConfigDict
 from viewportai.core import Tool, ToolContext
 
+from ._digest import freeze_args
 from ._errors import HitlError
 from ._gate import gated_by
+from ._pydantic_args import pydantic_parser
 from ._sync import run_sync
 from ._types import Actor
 
@@ -81,9 +84,23 @@ class LangGraphToolCall:
     id: str | None
     config: Mapping[str, Any]
     """The LangGraph config of the running task (``configurable.thread_id``...)."""
+    schema: Mapping[str, Any] | None = None
+    """The tool's JSON schema, when known: it declares secrets for masking (review H6-2), never validates."""
 
 
 ActionFn: TypeAlias = Callable[[LangGraphToolCall], "ActionFields | None"]
+
+
+def _tool_schema(tool: object) -> dict[str, Any] | None:
+    """A LangChain tool's input JSON schema (``get_input_jsonschema``), or None when it has none."""
+    get = getattr(tool, "get_input_jsonschema", None)
+    if not callable(get):
+        return None
+    try:
+        out = get()
+    except Exception:
+        return None
+    return dict(cast("Mapping[str, Any]", out)) if isinstance(out, Mapping) else None
 
 
 class ViewportInterrupt(TypedDict):
@@ -259,6 +276,8 @@ class _Gating:
         if thread_id is not None:
             resume["thread_id"] = thread_id
         opts: dict[str, Any] = {"wait": False, "adapter": ADAPTER, "scope": thread_id or "-", "resume": resume}
+        if call.schema is not None:
+            opts["secrets_schema"] = call.schema
         return action, opts
 
     async def authorize(self, action: Mapping[str, Any], opts: Mapping[str, Any]) -> Authorization:
@@ -317,11 +336,37 @@ def _reraise(e: BaseException) -> bool:
     return isinstance(e, GraphBubbleUp) or (isinstance(e, HitlError) and e.code == "hitl.checkpointer_required")
 
 
+def _unstable(parse: Callable[[Any], Any] | None, granted: Any) -> HitlError | None:  # noqa: ANN401
+    """H6-3: the tool validates the granted args again; an error when that would change them."""
+    if parse is None:
+        return None
+    try:
+        if freeze_args(parse(granted)).args == granted:
+            return None
+    except Exception:  # noqa: S110 - a validation failure is unstable too
+        pass
+    return HitlError(
+        "hitl.args_unstable", "Not approved: the tool's input validation changes the approved args, so they cannot run"
+    )
+
+
+def _bind(call: LangGraphToolCall, parse: Callable[[Any], Any] | None) -> LangGraphToolCall | _Refuse:
+    """H6-3: gate the args the tool will run with (its schema's output), not the model's raw args. Args the schema
+    rejects are refused here; the tool never runs ungated."""
+    if parse is None:
+        return call
+    try:
+        return dataclasses.replace(call, args=parse(call.args))
+    except Exception:
+        return _Refuse(f"Not approved: the args do not match {call.name}'s input schema")
+
+
 async def _agate(
     g: _Gating,
     call: LangGraphToolCall,
     run: Callable[[Any], Awaitable[R]],
     failed: Callable[[R], bool],
+    parse: Callable[[Any], Any] | None = None,
 ) -> R | _Refuse:
     """Gate one call inside a running LangGraph task (async driver). Every error that is not LangGraph control flow
     denies."""
@@ -345,6 +390,10 @@ async def _agate(
     out = g.outcome(auth, responded)
     if out is not None:
         return out
+    unstable = _unstable(parse, auth.args)
+    if unstable is not None:
+        await auth.failed(unstable)
+        return _Refuse(unstable.message)
     stop = auth.keep_alive()
     try:
         result = await run(auth.args)
@@ -365,6 +414,7 @@ def _gate_sync(
     call: LangGraphToolCall,
     run: Callable[[Any], R],
     failed: Callable[[R], bool],
+    parse: Callable[[Any], Any] | None = None,
 ) -> R | _Refuse:
     """The sync driver: the same steps, with the gate's coroutines run to completion and ``interrupt()`` called in the
     graph's own thread (it reads the task's config)."""
@@ -387,6 +437,10 @@ def _gate_sync(
     out = g.outcome(auth, responded)
     if out is not None:
         return out
+    unstable = _unstable(parse, auth.args)
+    if unstable is not None:
+        run_sync(auth.failed(unstable))
+        return _Refuse(unstable.message)
     try:
         result = run(auth.args)
     except BaseException as e:
@@ -452,7 +506,11 @@ class HitlMiddleware(AgentMiddleware):
         runtime: object = cast("Any", request).runtime
         runtime_config = cast("Mapping[str, Any] | None", getattr(runtime, "config", None))
         return LangGraphToolCall(
-            name=tc["name"], args=tc["args"], id=tc.get("id"), config=_current_config(runtime_config)
+            name=tc["name"],
+            args=tc["args"],
+            id=tc.get("id"),
+            config=_current_config(runtime_config),
+            schema=_tool_schema(request.tool),
         )
 
     def _passes(self, request: ToolCallRequest) -> bool:
@@ -465,15 +523,19 @@ class HitlMiddleware(AgentMiddleware):
     ) -> ToolMessage | Command[Any]:
         if self._passes(request):
             return handler(request)
-        call = self._call(request)
         inner = _core_tool_of(request.tool, self._g.gate)
+        parse = None if inner is not None else pydantic_parser(getattr(request.tool, "args_schema", None))
+        bound = _bind(self._call(request), parse)
+        if isinstance(bound, _Refuse):
+            return _refusal_message(self._call(request), bound)
+        call = bound
 
         def run(args: Any) -> ToolMessage | Command[Any]:  # noqa: ANN401 - args are any JSON
             if inner is not None:
                 return _core_result(call, run_sync(inner.execute(args, ToolContext(call_id=call.id))))
             return handler(request.override(tool_call={**request.tool_call, "args": args}))
 
-        out = _gate_sync(self._g, call, run, _is_error_message)
+        out = _gate_sync(self._g, call, run, _is_error_message, parse)
         return _refusal_message(call, out) if isinstance(out, _Refuse) else out
 
     async def awrap_tool_call(
@@ -483,15 +545,19 @@ class HitlMiddleware(AgentMiddleware):
     ) -> ToolMessage | Command[Any]:
         if self._passes(request):
             return await handler(request)
-        call = self._call(request)
         inner = _core_tool_of(request.tool, self._g.gate)
+        parse = None if inner is not None else pydantic_parser(getattr(request.tool, "args_schema", None))
+        bound = _bind(self._call(request), parse)
+        if isinstance(bound, _Refuse):
+            return _refusal_message(self._call(request), bound)
+        call = bound
 
         async def run(args: Any) -> ToolMessage | Command[Any]:  # noqa: ANN401 - args are any JSON
             if inner is not None:
                 return _core_result(call, await inner.execute(args, ToolContext(call_id=call.id)))
             return await handler(request.override(tool_call={**request.tool_call, "args": args}))
 
-        out = await _agate(self._g, call, run, _is_error_message)
+        out = await _agate(self._g, call, run, _is_error_message, parse)
         return _refusal_message(call, out) if isinstance(out, _Refuse) else out
 
 
@@ -532,14 +598,23 @@ class _GatedTool(BaseTool):
     def _split(self, input: Any, config: RunnableConfig | None) -> LangGraphToolCall:  # noqa: ANN401
         cfg = _current_config(cast("Mapping[str, Any] | None", config))
         if _is_mapping(input) and input.get("type") == "tool_call":
-            return LangGraphToolCall(name=self.name, args=input.get("args"), id=input.get("id"), config=cfg)
-        return LangGraphToolCall(name=self.name, args=input, id=None, config=cfg)
+            return LangGraphToolCall(
+                name=self.name, args=input.get("args"), id=input.get("id"), config=cfg, schema=_tool_schema(self)
+            )
+        return LangGraphToolCall(name=self.name, args=input, id=None, config=cfg, schema=_tool_schema(self))
 
     def _lc_input(self, call: LangGraphToolCall, args: Any) -> Any:  # noqa: ANN401
         return {"name": self.name, "args": args, "id": call.id, "type": "tool_call"}
 
+    def _parser(self) -> Callable[[Any], Any] | None:
+        return None if self.inner_core is not None else pydantic_parser(getattr(self.inner_lc, "args_schema", None))
+
     def invoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:  # noqa: ANN401
-        call = self._split(input, config)
+        parse = self._parser()
+        bound = _bind(self._split(input, config), parse)
+        if isinstance(bound, _Refuse):
+            return _refusal_message(self._split(input, config), bound)
+        call = bound
         g = cast("_Gating", self.gating)
 
         def run(args: Any) -> Any:  # noqa: ANN401
@@ -548,11 +623,15 @@ class _GatedTool(BaseTool):
                 return _core_result(call, run_sync(core.execute(args, ToolContext(call_id=call.id))))
             return cast("BaseTool", self.inner_lc).invoke(self._lc_input(call, args), config, **kwargs)
 
-        out = _gate_sync(g, call, run, _is_error_message)
+        out = _gate_sync(g, call, run, _is_error_message, parse)
         return _refusal_message(call, out) if isinstance(out, _Refuse) else out
 
     async def ainvoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:  # noqa: ANN401
-        call = self._split(input, config)
+        parse = self._parser()
+        bound = _bind(self._split(input, config), parse)
+        if isinstance(bound, _Refuse):
+            return _refusal_message(self._split(input, config), bound)
+        call = bound
         g = cast("_Gating", self.gating)
 
         async def run(args: Any) -> Any:  # noqa: ANN401
@@ -561,7 +640,7 @@ class _GatedTool(BaseTool):
                 return _core_result(call, await core.execute(args, ToolContext(call_id=call.id)))
             return await cast("BaseTool", self.inner_lc).ainvoke(self._lc_input(call, args), config, **kwargs)
 
-        out = await _agate(g, call, run, _is_error_message)
+        out = await _agate(g, call, run, _is_error_message, parse)
         return _refusal_message(call, out) if isinstance(out, _Refuse) else out
 
 

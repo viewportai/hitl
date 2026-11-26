@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "@viewportai/core";
@@ -61,13 +61,13 @@ describe("R1: redaction markers are keyed (HMAC), not a crackable hash", () => {
   });
 
   it("a shared store without a key is a configuration error unless redactKey: store opts in (F2)", async () => {
-    vi.stubEnv("VIEWPORT_HITL_REDACT_KEY", "");
+    vi.stubEnv("VIEWPORT_REDACT_KEY", "");
     try {
       const path = join(dir, "r1b.sqlite");
       expect(() => new Gate(policy, { store: new SqliteStore(path, { driver: "better-sqlite3" }) })).toThrow(
         expect.objectContaining({
           code: "hitl.config_invalid",
-          message: expect.stringMatching(/VIEWPORT_HITL_REDACT_KEY/),
+          message: expect.stringMatching(/VIEWPORT_REDACT_KEY/),
         }),
       );
       expect(
@@ -100,8 +100,17 @@ describe("R1: redaction markers are keyed (HMAC), not a crackable hash", () => {
         expect.objectContaining({ code: "hitl.config_invalid" }),
       );
       expect(() => new Gate(policy, { redactKey: `hex:${"ab".repeat(31)}` })).toThrow(/32 bytes/);
-      expect(() => new Gate(policy, { redactKey: `hex:${"ab".repeat(32)}` })).not.toThrow();
-      expect(() => new Gate(policy, { redactKey: `base64:${btoa("x".repeat(32))}` })).not.toThrow();
+      const hex32 = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
+      expect(() => new Gate(policy, { redactKey: `hex:${hex32}` })).not.toThrow();
+      expect(() => new Gate(policy, { redactKey: `base64:${btoa("abcdefghijklmnopqrstuvwxyz012345")}` })).not.toThrow();
+      // Round 6 low: fewer than 16 distinct byte values is refused, whatever the length.
+      for (const weak of [
+        `hex:${"ab".repeat(32)}`,
+        `base64:${btoa("x".repeat(32))}`,
+        "abcabcabcabcabcabcabcabcabcabcabcabc",
+      ])
+        expect(() => new Gate(policy, { redactKey: weak })).toThrow(/distinct.*use a generated key/);
+      expect(() => new Gate(policy, { redactKey: "abcdefghijklmnopabcdefghijklmnop" })).not.toThrow();
       expect(() => new Gate(policy, { redactKey: "hex:zz" })).toThrow(
         expect.objectContaining({ code: "hitl.config_invalid" }),
       );
@@ -116,9 +125,96 @@ describe("R1: redaction markers are keyed (HMAC), not a crackable hash", () => {
         expect(() => new Gate(policy, { redactKey: bad })).toThrow(
           expect.objectContaining({ code: "hitl.config_invalid" }),
         );
+      vi.stubEnv("VIEWPORT_REDACT_KEY", "store");
+      expect(() => new Gate(policy, {})).toThrow(/chosen in code/);
+      vi.stubEnv("VIEWPORT_REDACT_KEY", "");
       vi.stubEnv("VIEWPORT_HITL_REDACT_KEY", "store");
       expect(() => new Gate(policy, {})).toThrow(/chosen in code/);
       vi.stubEnv("VIEWPORT_HITL_REDACT_KEY", "");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("shared redaction key with core (core ade43ef)", () => {
+  const vectors = JSON.parse(
+    readFileSync(new URL("../../../core/spec/conformance/secrets/keys.json", import.meta.url), "utf8"),
+  ) as {
+    derive: { master: string; tenant: string | null; key_hex: string }[];
+    markers: { master: string; tenant: string | null; value: unknown; marker: string }[];
+    invalid: { text: string; code: string; message: string }[];
+  };
+  const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+  it("HITL markers equal core's vectors, through the gate's own derivation", async () => {
+    for (const d of vectors.derive) expect(hex(deriveRedactKey(d.master, d.tenant))).toBe(d.key_hex);
+    for (const m of vectors.markers)
+      expect(redactionMarker(m.value, deriveRedactKey(m.master, m.tenant))).toBe(m.marker);
+    const m = vectors.markers.find((x) => typeof x.value === "string") as (typeof vectors.markers)[number];
+    const gate = new Gate(policy, {
+      store: new MemoryStore(),
+      channels: [inbox()],
+      defaultChannel: "inbox",
+      redactKey: m.master,
+    });
+    expect(await marker(gate, m.value as string, m.tenant ?? undefined, "v1")).toBe(m.marker);
+  });
+
+  it("invalid keys are hitl.config_invalid with core's reason as the cause", () => {
+    for (const v of vectors.invalid) {
+      let err: unknown;
+      try {
+        new Gate(policy, { redactKey: v.text });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toMatchObject({ code: "hitl.config_invalid", cause: { code: v.code } });
+      expect((err as Error).message).toContain(v.message);
+    }
+  });
+
+  it("VIEWPORT_REDACT_KEY is primary; VIEWPORT_HITL_REDACT_KEY is a deprecated alias; both differing is refused", async () => {
+    const m = vectors.markers.find(
+      (x) => typeof x.value === "string" && x.tenant === null,
+    ) as (typeof vectors.markers)[number];
+    const warns: string[] = [];
+    const logger = { debug() {}, info() {}, warn: (msg: string) => warns.push(msg), error() {} };
+    try {
+      vi.stubEnv("VIEWPORT_REDACT_KEY", "");
+      vi.stubEnv("VIEWPORT_HITL_REDACT_KEY", m.master);
+      const legacy = new Gate(policy, {
+        store: new MemoryStore(),
+        channels: [inbox()],
+        defaultChannel: "inbox",
+        logger,
+      });
+      expect(await marker(legacy, m.value as string, undefined, "a1")).toBe(m.marker);
+      expect(warns.filter((w) => w.includes("deprecated"))).toHaveLength(1);
+      vi.stubEnv("VIEWPORT_REDACT_KEY", m.master);
+      expect(() => new Gate(policy, {})).not.toThrow();
+      vi.stubEnv("VIEWPORT_HITL_REDACT_KEY", "another-redaction-key-with-enough-entropy-0123");
+      expect(() => new Gate(policy, {})).toThrow(expect.objectContaining({ code: "hitl.config_invalid" }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("the master key resolves at construction (round 7 low)", () => {
+  it("a conflicting alias or an invalid key fails new Gate(), whatever the redact option", () => {
+    const p = { approvers: { a: { channel: "inbox" } }, rules: {} };
+    try {
+      vi.stubEnv("VIEWPORT_REDACT_KEY", "construction-time-redaction-key-0123456789");
+      vi.stubEnv("VIEWPORT_HITL_REDACT_KEY", "a-different-redaction-key-abcdefghijklmnop");
+      for (const options of [{}, { redact: (a: unknown) => a }, { redact: false as const }])
+        expect(() => new Gate(p, options)).toThrow(expect.objectContaining({ code: "hitl.config_invalid" }));
+      vi.stubEnv("VIEWPORT_HITL_REDACT_KEY", "");
+      vi.stubEnv("VIEWPORT_REDACT_KEY", "short");
+      expect(() => new Gate(p, { redact: (a: unknown) => a })).toThrow(
+        expect.objectContaining({ code: "hitl.config_invalid" }),
+      );
+      expect(() => new Gate(p, { redact: false })).not.toThrow();
     } finally {
       vi.unstubAllEnvs();
     }

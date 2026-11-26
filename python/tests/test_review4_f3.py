@@ -137,3 +137,20 @@ async def test_clear_pending_history_finalizes_a_stuck_entry_as_abandoned_and_re
     assert await gate.clear_pending_history("orphan", by="x", scopes=["-|thread:t1"]) == 0
     kinds = [f"{r['kind']}:{r.get('action', '')}" async for r in store.receipts.read()]
     assert "operator_action:history.clear_pending" in kinds
+
+
+async def test_clear_pending_history_refuses_scopes_outside_the_callers_tenant() -> None:
+    """Round 6 low: explicit scopes carry the tenant prefix; the receipt goes to the execution's tenant chain."""
+    store = Outage()
+    gate = hitl.Gate(POLICY, store=store, clock=FakeClock(T0), receipts=True)
+    for scopes in (["acme|thread:t1"], ["-|thread:t1", "acme|thread:t1"], ["-|x|thread:t1"]):
+        with pytest.raises(hitl.HitlError) as err:
+            await gate.clear_pending_history("orphan", by="x", scopes=scopes)
+        assert err.value.code == "hitl.tenant_mismatch"
+    with pytest.raises(hitl.HitlError) as other:
+        await gate.clear_pending_history("orphan", by="x", tenant="acme", scopes=["-|thread:t1"])
+    assert other.value.code == "hitl.tenant_mismatch"
+    assert await gate.clear_pending_history("orphan", by="x", tenant="acme", scopes=["acme|thread:t1"]) == 0
+    assert store.receipts is not None
+    tenants = [r.get("tenant") async for r in store.receipts.read(chain="acme")]
+    assert "acme" in tenants

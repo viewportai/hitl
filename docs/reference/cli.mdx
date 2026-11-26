@@ -10,7 +10,7 @@ with `npx @viewportai/hitl <command>` (or `viewport-hitl` from an npm script). P
 viewport-hitl <command>
 
   check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
-  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
+  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]... [--schema input-schema.json]
   test [paths]                                               run tests: blocks and *.test.yaml
   receipts verify <file.jsonl|store.sqlite|postgres://...> [--chain TENANT] [--anchor sha256:...]
   pending --store <path|dsn> [paths]
@@ -50,6 +50,10 @@ ASK by large-refunds: Refunds over $50 need a human
   * large-refunds (ask): match
   needs: support x1 (large-refunds)
 ```
+
+Values the gate would mask never appear in the trace: the policy's `secrets:` paths, the default secret rules and,
+with `--schema input-schema.json`, the tool schema's declared secrets. A rule that cannot decide on such a value reads
+`args.card: gt could not be decided on a string (value masked)`. `test` follows the same rule.
 
 ## test
 

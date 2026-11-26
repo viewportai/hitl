@@ -79,10 +79,18 @@ export function check(
   return errors > 0 ? 1 : 0;
 }
 
-/** `explain --tool t --args '{...}' [--context k=v] [--actor id] [--tenant t]`. */
+/** `explain --tool t --args '{...}' [--context k=v] [--actor id] [--tenant t] [--schema input-schema.json]`. */
 export function explain(
   paths: readonly string[],
-  options: { tool: string; args?: string; context?: string[]; actor?: string; tenant?: string; usage?: string[] },
+  options: {
+    tool: string;
+    args?: string;
+    context?: string[];
+    actor?: string;
+    tenant?: string;
+    usage?: string[];
+    schema?: string;
+  },
   io: Io = consoleIo,
 ): number {
   const policy = load(paths, io);
@@ -131,7 +139,19 @@ export function explain(
   }
   // Limit rules without --usage start from zero usage, so they are decidable offline.
   for (const r of policy.rules) if (r.limit && usage[r.id] === undefined) usage[r.id] = 0;
-  io.out(policy.evaluate(action, { usage, grants: [] }).explain());
+  // The tool's input schema (--schema): its declared secrets are never printed (M7-1); the policy's secrets: always apply.
+  let inputSchema: Record<string, unknown> | undefined;
+  if (options.schema) {
+    try {
+      const parsed = JSON.parse(readFileSync(options.schema, "utf8")) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not a JSON object");
+      inputSchema = parsed as Record<string, unknown>;
+    } catch (e) {
+      io.err(`--schema ${options.schema}: ${(e as Error).message}`);
+      return 2;
+    }
+  }
+  io.out(policy.evaluate(action, { usage, grants: [] }, inputSchema ? { inputSchema } : {}).explain());
   return 0;
 }
 

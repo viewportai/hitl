@@ -63,3 +63,62 @@ describe("declared secrets: the redaction guarantee", () => {
     expect(off.requests[0]?.args).toEqual(action.args);
   });
 });
+
+import { z } from "zod";
+import { maskDeclared } from "../src/redact-declared.js";
+
+describe("schema walker on a zod-generated schema (review H6-1)", () => {
+  it("masks declared fields through nested objects, optionals, records and arrays", () => {
+    const Card = z.object({ number: z.string().meta({ "x-viewport-secret": true }), holder: z.string() });
+    const schema = z.toJSONSchema(
+      z.object({
+        card: Card,
+        backup: Card.optional(),
+        pin: z.string().meta({ writeOnly: true }).nullable().optional(),
+        env: z.record(z.string(), z.string().meta({ format: "password" })),
+        cards: z.array(Card),
+      }),
+    );
+    const out = maskDeclared(
+      {
+        card: { number: "4111", holder: "Dana" },
+        backup: { number: "5500", holder: "Bo" },
+        pin: "1234",
+        env: { DB: "x" },
+        cards: [{ number: "3700", holder: "Al" }],
+      },
+      (v) => `M(${v})`,
+      { inputSchema: schema },
+    );
+    expect(out).toEqual({
+      card: { number: "M(4111)", holder: "Dana" },
+      backup: { number: "M(5500)", holder: "Bo" },
+      pin: "M(1234)",
+      env: { DB: "M(x)" },
+      cards: [{ number: "M(3700)", holder: "Al" }],
+    });
+  });
+});
+
+describe("secretsSchema (review H6-2)", () => {
+  it("masks declared secrets from both inputSchema and secretsSchema, and secretsSchema never validates", async () => {
+    const ch = inbox();
+    const { gate, store } = testGate(
+      { approvers: { a: { channel: "inbox" } }, rules: { r: { ask: "pay", approver: "a" } } },
+      { channels: [ch] },
+    );
+    const inputSchema = { type: "object", properties: { a: { type: "string", writeOnly: true } } };
+    const secretsSchema = { type: "object", properties: { b: { type: "integer", "x-viewport-secret": true } } };
+    // b is a string: secretsSchema says integer but only locates secrets, so the call is not refused.
+    const auth = await gate.authorize(
+      { tool: "pay", args: { a: "alpha", b: "beta", c: "plain" }, call_id: "c1" },
+      { wait: false, inputSchema, secretsSchema },
+    );
+    expect(auth.status).toBe("pending");
+    const shown = (ch.requests[0]?.args ?? {}) as Record<string, string>;
+    expect(shown.a).toMatch(/^\[redacted hmac:/);
+    expect(shown.b).toMatch(/^\[redacted hmac:/);
+    expect(shown.c).toBe("plain");
+    expect(JSON.stringify((await store.list({})).items[0]?.action.args)).not.toMatch(/alpha|beta/);
+  });
+});

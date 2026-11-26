@@ -18,6 +18,7 @@
 
 import { ToolMessage } from "@langchain/core/messages";
 import { tool as lcTool, type StructuredToolInterface } from "@langchain/core/tools";
+import { toJsonSchema } from "@langchain/core/utils/json_schema";
 import {
   Command,
   getConfig,
@@ -28,7 +29,24 @@ import {
 } from "@langchain/langgraph";
 import type { Tool } from "@viewportai/core";
 import { createMiddleware } from "langchain";
+import { type JsonSchema, schemaOption, toolInputSchema } from "../gate/schema.js";
+import { coreParser, type ParseArgs, stableArgs, standardParser } from "../gate/stable.js";
 import { type Action, type Approval, type Authorization, type Gate, gatedBy, HitlError } from "../index.js";
+
+const lcParser = standardParser;
+
+/** A LangChain tool's schema as JSON Schema (zod 3 or 4, Standard JSON Schema, or JSON Schema already). */
+function lcSchema(schema: unknown): JsonSchema | undefined {
+  const direct = toolInputSchema(schema);
+  if (direct) return direct;
+  if (typeof schema !== "object" || schema === null) return undefined;
+  try {
+    const out = toJsonSchema(schema as never);
+    return typeof out === "object" && out !== null ? (out as JsonSchema) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const ADAPTER = "langgraph";
 const SELF_GATED = Symbol.for("viewportai.hitl.langgraph.gated");
@@ -185,6 +203,8 @@ async function gateCall<R>(
   call: LangGraphToolCall,
   run: (args: unknown) => Promise<R>,
   failed: (result: R) => boolean,
+  schema?: JsonSchema,
+  parse?: ParseArgs,
 ): Promise<Outcome<R>> {
   const conf = configurable(call.config);
   if (!conf.__pregel_checkpointer) {
@@ -215,6 +235,7 @@ async function gateCall<R>(
       adapter: ADAPTER,
       scope: threadId ?? "-",
       resume: { adapter: ADAPTER, ...(threadId !== undefined ? { thread_id: threadId } : {}), tool_call_id: call.id },
+      ...schemaOption(schema),
     };
     auth = await gate.authorize(action, authorizeOptions);
     while (auth.status === "pending" && auth.approval) {
@@ -247,10 +268,22 @@ async function gateCall<R>(
       return { kind: "refuse", status: "success", message: responded };
     return { kind: "refuse", status: "error", message: auth.message || `Not approved: ${auth.status}` };
   }
+  // H6-3: the tool validates the granted args again; refuse when that would change them.
+  let granted: unknown;
+  try {
+    granted = await stableArgs(parse, auth.args, call.name);
+  } catch (e) {
+    await auth.failed(e);
+    return {
+      kind: "refuse",
+      status: "error",
+      message: e instanceof HitlError ? e.message : `Not approved: ${errorText(e)}`,
+    };
+  }
   let result: R;
   const stop = auth.keepAlive();
   try {
-    result = await run(auth.args);
+    result = await run(granted);
   } catch (e) {
     stop();
     await auth.failed(e);
@@ -287,9 +320,24 @@ export function middleware(gate: Gate, options: LangGraphOptions = {}) {
     wrapToolCall: async (request, handler) => {
       if ((request.tool as { [SELF_GATED]?: Gate } | undefined)?.[SELF_GATED] === gate) return handler(request);
       const toolCall = request.toolCall;
+      const toolSchema = (request.tool as { schema?: unknown } | undefined)?.schema;
+      const parse = lcParser(toolSchema);
+      // H6-3: gate the args the tool will run with (its schema's output), not the model's raw args.
+      let args: unknown = toolCall.args;
+      if (parse) {
+        try {
+          args = await parse(toolCall.args);
+        } catch {
+          // Args the tool's schema rejects are refused here; the tool never runs ungated.
+          return refusalMessage(
+            { name: toolCall.name, args: toolCall.args, id: toolCall.id, config: {} },
+            { status: "error", message: `Not approved: the args do not match ${toolCall.name}'s input schema` },
+          );
+        }
+      }
       const call: LangGraphToolCall = {
         name: toolCall.name,
-        args: toolCall.args,
+        args,
         id: toolCall.id,
         config: (getConfig() as Record<string, unknown> | undefined) ?? {
           configurable: (request.runtime as { configurable?: unknown }).configurable,
@@ -301,6 +349,8 @@ export function middleware(gate: Gate, options: LangGraphOptions = {}) {
         call,
         async (args) => handler({ ...request, toolCall: { ...toolCall, args: args as Record<string, unknown> } }),
         (r) => ToolMessage.isInstance(r) && r.status === "error",
+        lcSchema(toolSchema),
+        parse,
       );
       return out.kind === "run" ? out.result : refusalMessage(call, out);
     },
@@ -333,10 +383,15 @@ export function tools(
     const inner: Tool | null = lc ? null : (((gatedBy(t)?.tool ?? t) as Tool) ?? null);
     const name = lc ? t.name : (inner as Tool).name;
     const description = lc ? t.description : ((inner as Tool).description ?? "");
+    const json = lc ? lcSchema(t.schema) : toolInputSchema((inner as Tool).input_schema);
     const schema = lc ? t.schema : ((inner as Tool).input_schema ?? { type: "object" });
+    // H6-3: the gate digests the tool schema's output and the tool's own validation of the granted args must leave
+    // them unchanged (LangChain parses in the wrapper and again in the tool; core parses in execute).
+    const parse = lc ? lcParser(t.schema) : coreParser(inner);
     const wrapped = lcTool(
-      async (input: unknown, config: unknown) => {
+      async (raw: unknown, config: unknown) => {
         const cfg = (config ?? {}) as Record<string, unknown> & { toolCall?: { id?: string } };
+        const input = !lc && parse ? await parse(raw) : raw;
         const call: LangGraphToolCall = { name, args: input, id: cfg.toolCall?.id, config: cfg };
         const out = await gateCall(
           gate,
@@ -348,6 +403,8 @@ export function tools(
             return (t as StructuredToolInterface).invoke(args as never, rest as never);
           },
           () => false,
+          json,
+          parse,
         );
         return out.kind === "run" ? out.result : refusalMessage(call, out);
       },

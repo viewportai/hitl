@@ -21,6 +21,7 @@ release limit reservations and write the ``executed`` receipt.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import math
 import re
@@ -40,6 +41,7 @@ from claude_agent_sdk import (
 from viewportai.core import glob_to_regex, jcs_digest
 
 from ._clock import ClockTimeout, within
+from ._digest import freeze_args
 from ._errors import HitlError
 from ._types import Actor
 
@@ -149,6 +151,8 @@ class _State:
     """Calls the hook (or ``can_use_tool``) let through to a wrapped handler, by tool name and args digest."""
     unsettled: dict[str, Authorization] = field(default_factory=dict[str, "Authorization"])
     """Consumed authorizations waiting for PostToolUse / PostToolUseFailure, by tool use id."""
+    schemas: dict[str, dict[str, Any]] = field(default_factory=dict[str, "dict[str, Any]"])
+    """JSON schemas of wrapped SDK MCP tools by full name: they declare secrets for masking (review H6-2)."""
     renewing: dict[str, Callable[[], None]] = field(default_factory=dict[str, "Callable[[], None]"])
     """Lease renewals of consumed calls, stopped when PostToolUse settles them (N2)."""
     inflight: dict[str, int] = field(default_factory=dict[str, int])
@@ -333,6 +337,7 @@ def hooks(
     mode: Literal["wait", "suspend"] = "wait",
     timeout: float | None = None,
     action: ActionFn | None = None,
+    on_error: Callable[[HitlError, ClaudeToolCall], object] | None = None,
 ) -> dict[HookEvent, list[HookMatcher]]:
     """``ClaudeAgentOptions.hooks``: a ``PreToolUse`` gate plus ``PostToolUse`` / ``PostToolUseFailure`` hooks that
     settle what the gate consumed. The gate's matcher uses ``on_failure="block"``, so a failing callback blocks the call
@@ -347,7 +352,10 @@ def hooks(
     ``timeout`` (seconds) is passed to the SDK's matchers. Default: the longest approval timeout the gate's policy can
     produce, plus 30 s, so a waiting hook outlives every approval it waits for (review M5). The SDK's own default is
     600 s; we have not verified an upper cap or what the SDK does with a callback that times out, so keep approval
-    timeouts within what your runtime allows and prefer ``mode="suspend"`` for long approvals. The default is recomputed
+    timeouts within what your runtime allows and prefer ``mode="suspend"`` for long approvals. ``on_error`` is called
+    with ``hitl.args_mismatch`` when PostToolUse shows the tool ran with args other than the approved ones (a PreToolUse
+    hook registered after these returned its own ``updatedInput``; register these hooks last); the executed receipt
+    then reads ``ok: false``. The default is recomputed
     per call from the tenant's current policy, and a waiting hook answers ``deny`` (``hitl.hook_timeout``) 10 s before
     its registered timeout, so the decision is always the gate's, never the SDK's timeout (review N8).
     """
@@ -390,6 +398,7 @@ def hooks(
                 "scope": session,
                 "consume": not self_consuming,
                 "resume": resume,
+                "secrets_schema": state.schemas.get(call.tool_name),
             }
             # N8: answer before the SDK's own timeout: the wait is bounded to the registered timeout (or this call's
             # policy default, whichever is shorter) minus 10 s, on the gate's clock; on expiry the hook denies.
@@ -464,7 +473,21 @@ def hooks(
         if stop is not None:
             stop()
         try:
-            if event == "PostToolUse":
+            mismatch = _args_mismatch(auth, data.get("tool_input"), tuid)
+            if mismatch is not None:
+                # M7-2: a later hook rewrote updatedInput, so what ran is not what was approved. Report it, and record
+                # the execution as failed (the executed receipt reads ok: false); the side effect cannot be undone.
+                if on_error is not None:
+                    call = ClaudeToolCall(
+                        tool_name=str(data.get("tool_name", "")),
+                        input=data.get("tool_input"),
+                        tool_use_id=cast("str", tuid),
+                        session_id=data.get("session_id") if isinstance(data.get("session_id"), str) else None,
+                    )
+                    with contextlib.suppress(Exception):  # a throwing on_error never changes the outcome
+                        on_error(mismatch, call)
+                await auth.failed(mismatch)
+            elif event == "PostToolUse":
                 await auth.succeeded()
             else:
                 await auth.failed(RuntimeError(str(data.get("error") or "the tool failed")))
@@ -526,6 +549,7 @@ class GatedCanUseTool:
                 adapter=ADAPTER,
                 scope="-",
                 consume=not self_consuming,
+                secrets_schema=self._state.schemas.get(tool_name),
             )
             if not auth.granted:
                 return PermissionResultDeny(message=_refusal(auth))
@@ -575,6 +599,53 @@ def _session_permissions(
 # ---------------------------------------------------------------- SDK MCP tools
 
 
+_PY_TYPES: Final[dict[type, str]] = {
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    dict: "object",
+    list: "array",
+}
+
+
+def _mcp_schema(input_schema: object) -> dict[str, Any]:
+    """An SDK MCP tool's input schema as JSON Schema: a JSON Schema as given, or ``{name: type}`` shorthand converted
+    (the SDK's own mapping)."""
+    if isinstance(input_schema, Mapping):
+        m = cast("Mapping[str, Any]", input_schema)
+        if "type" in m or "properties" in m or "$ref" in m:
+            return dict(m)
+        return {
+            "type": "object",
+            "properties": {
+                k: {"type": _PY_TYPES.get(v, "string")} if isinstance(v, type) else {} for k, v in m.items()
+            },
+        }
+    to_schema = getattr(input_schema, "model_json_schema", None)
+    if callable(to_schema):
+        return dict(cast("Mapping[str, Any]", to_schema()))
+    return {"type": "object"}
+
+
+def _args_mismatch(auth: Authorization, executed: object, tool_use_id: object) -> HitlError | None:
+    """``hitl.args_mismatch`` when the input Claude reports it ran (PostToolUse ``tool_input``) does not digest to the
+    approved args (M7-2); None when they match or the input is not reported."""
+    if executed is None:
+        return None
+    try:
+        same = freeze_args(executed).digest == freeze_args(auth.args).digest
+    except Exception:
+        same = False
+    if same:
+        return None
+    return HitlError(
+        "hitl.args_mismatch",
+        f"The tool ran with input that differs from the approved args ({auth.action.tool}); a later hook rewrote it",
+        details={"tool": auth.action.tool, "tool_use_id": tool_use_id, "execution_key": auth.execution_key},
+    )
+
+
 def _error_result(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "is_error": True}
 
@@ -606,6 +677,7 @@ def tools(
     for d in tools:
         name = f"mcp__{server}__{d.name}"
         state.wrapped.add(name)
+        state.schemas[name] = _mcp_schema(d.input_schema)
         marker = getattr(d, _WRAPPED, None)
         if marker == (gate, session):
             out.append(d)
@@ -637,9 +709,13 @@ def _wrap_tool(
             # With a ticket the hook already decided: redeem only, never ask again. Without one (a tool no hook
             # covers) this wrapper is the only gate, so it runs the full lifecycle.
             auth = (
-                await gate.redeem(act, adapter=ADAPTER, scope=ticket.session_id or "-")
+                await gate.redeem(
+                    act, adapter=ADAPTER, scope=ticket.session_id or "-", secrets_schema=state.schemas.get(name)
+                )
                 if ticket is not None
-                else await gate.authorize(act, wait=True, adapter=ADAPTER, scope="-")
+                else await gate.authorize(
+                    act, wait=True, adapter=ADAPTER, scope="-", secrets_schema=state.schemas.get(name)
+                )
             )
         except Exception as e:
             return _error_result(_fail_text(e))

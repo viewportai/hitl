@@ -18,7 +18,14 @@
 //    share by name outside main.* (policies) are identical, so both languages run the same policy.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { fail, log, repoRoot } from "./lib/proc.mjs";
+
+// Frontmatter is parsed with core's YAML loader (the same strict loader policies use), so invalid YAML such as an
+// unquoted ": " in a value fails here instead of in the docs site sync.
+const coreRoot = join(repoRoot, "ts", "node_modules", "@viewportai", "core");
+const coreExports = JSON.parse(readFileSync(join(coreRoot, "package.json"), "utf8")).exports;
+const { loadYaml } = await import(pathToFileURL(join(coreRoot, coreExports["./yaml"].default)).href);
 
 const EM_DASH = "—";
 const BANNED_FENCES = new Set(["ts", "tsx", "typescript", "js", "jsx", "javascript", "mjs", "py", "python"]);
@@ -193,9 +200,19 @@ for (const file of pages) {
 
   // 4. Frontmatter.
   if (file.endsWith(".mdx")) {
-    const fm = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? "";
-    for (const key of ["title", "description"]) {
-      if (!new RegExp(`^${key}: \\S`, "m").test(fm)) problems.push(`${rel(file)}: frontmatter needs ${key}`);
+    const fm = /^---\n([\s\S]*?)\n---/.exec(text)?.[1];
+    let data;
+    try {
+      data = fm === undefined ? undefined : loadYaml(fm).value;
+    } catch (err) {
+      problems.push(`${rel(file)}: frontmatter is not valid YAML: ${err instanceof Error ? err.message : String(err)}`);
+      data = null;
+    }
+    if (data !== null) {
+      for (const key of ["title", "description"]) {
+        const value = data && typeof data === "object" ? data[key] : undefined;
+        if (typeof value !== "string" || value.trim() === "") problems.push(`${rel(file)}: frontmatter needs ${key}`);
+      }
     }
   }
 }

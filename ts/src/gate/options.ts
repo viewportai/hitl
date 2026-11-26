@@ -95,7 +95,7 @@ export interface GateOptions {
   redact?: ((args: unknown, action: Readonly<Action>) => unknown) | false;
   /**
    * Key for the default redaction markers (`[redacted hmac:...]`), at least 16 bytes. Default
-   * `VIEWPORT_HITL_REDACT_KEY`, else a key kept in the store per tenant, else a random key per gate. Pass one from a
+   * `VIEWPORT_REDACT_KEY` (`VIEWPORT_HITL_REDACT_KEY` is a deprecated alias), else a key kept in the store per tenant, else a random key per gate. Pass one from a
    * secret manager in production: a reader of the store's secrets could brute-force low-entropy masked values.
    */
   redactKey?: string | Uint8Array;
@@ -174,6 +174,11 @@ export interface AuthorizeOptions {
   trace?: Record<string, unknown>;
   /** The tool's input schema: args that fail it are denied with `hitl.invalid_args` before any rule runs. */
   inputSchema?: Record<string, unknown>;
+  /**
+   * The framework tool's JSON Schema, used only to find declared secrets (`x-viewport-secret`, `writeOnly`,
+   * `format: password`) for masking, never to validate. Adapters pass it (review H6-2). Defaults to `inputSchema`.
+   */
+  secretsSchema?: Record<string, unknown>;
   sink?: SinkLike;
 }
 

@@ -5,7 +5,7 @@ export default defineConfig({
     include: ["test/**/*.test.ts"],
     testTimeout: 20000,
     // Gates on shared stores need a redaction key (F2); tests that check the error unset it.
-    env: { VIEWPORT_HITL_REDACT_KEY: "test-redaction-master-key-0001-for-the-suite" },
+    env: { VIEWPORT_REDACT_KEY: "test-redaction-master-key-0001-for-the-suite" },
     coverage: {
       provider: "v8",
       include: ["src/**"],

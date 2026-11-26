@@ -4,9 +4,11 @@ import {
   compileMatcher,
   type defineTool,
   type JsonSchemaObject,
+  joinPath,
   type StandardJsonSchema,
   type Tool,
 } from "@viewportai/core";
+import { failureLine, type Masked } from "../policy/masked.js";
 
 /** The argument type `defineTool` infers from an `input_schema`. */
 export type ToolArgs<S extends JsonSchemaObject | StandardJsonSchema> =
@@ -22,8 +24,11 @@ export function safeCall<T>(fn: (args: never) => T, args: unknown): T | undefine
 
 const schemaCache = new WeakMap<object, ReturnType<typeof compileMatcher> | null>();
 
-/** Validate args against a tool's JSON Schema with core's `json_schema` matcher. Returns a problem or null. */
-export function validateArgs(schema: Record<string, unknown>, args: unknown): string | null {
+/**
+ * Validate args against a tool's JSON Schema with core's `json_schema` matcher. Returns the problem, one line per
+ * failure with paths over the action (`args.card`); lines about masked values are rebuilt without the value (H6-4).
+ */
+export function validateArgs(schema: Record<string, unknown>, args: unknown, masked?: Masked): string | null {
   let m = schemaCache.get(schema);
   if (m === undefined) {
     try {
@@ -35,5 +40,7 @@ export function validateArgs(schema: Record<string, unknown>, args: unknown): st
   }
   if (m === null) return null;
   const r = m.match(args);
-  return r.status === "pass" ? null : r.message;
+  if (r.status === "pass") return null;
+  if (r.failures.length === 0) return r.message;
+  return r.failures.map((f) => failureLine({ ...f, path: joinPath("args", f.path) }, masked)).join("\n");
 }

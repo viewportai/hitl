@@ -72,3 +72,47 @@ async def test_schema_annotations_mask_a_custom_redact_cannot_undo_them_and_fals
     g2, _ = gate_with({"x": "ask"}, channels=[off], default_channel="inbox", redact=False)
     await g2.authorize(action, wait=False, input_schema=schema)
     assert off.requests[0].args == action["args"]
+
+
+def test_a_real_pydantic_schema_masks_secret_str_fields_through_ref_and_optional() -> None:
+    """H6-1: Pydantic emits $ref for nested models and anyOf for Optional; SecretStr is format password, writeOnly."""
+    from pydantic import BaseModel, SecretStr
+
+    from viewportai.hitl.redact_declared import mask_declared
+
+    class Card(BaseModel):
+        number: SecretStr
+        holder: str
+
+    class Pay(BaseModel):
+        card: Card
+        backup: Card | None = None
+        pin: SecretStr | None = None
+        cards: list[Card] = []
+        note: str = ""
+
+    schema = Pay.model_json_schema()
+    assert schema["$defs"]["Card"]["properties"]["number"] == {
+        "format": "password",
+        "title": "Number",
+        "type": "string",
+        "writeOnly": True,
+    }
+    out = mask_declared(
+        {
+            "card": {"number": "4111", "holder": "Dana"},
+            "backup": {"number": "5500", "holder": "Bo"},
+            "pin": "1234",
+            "cards": [{"number": "3700", "holder": "Al"}],
+            "note": "hi",
+        },
+        lambda v: f"M({v})",
+        input_schema=schema,
+    )
+    assert out == {
+        "card": {"number": "M(4111)", "holder": "Dana"},
+        "backup": {"number": "M(5500)", "holder": "Bo"},
+        "pin": "M(1234)",
+        "cards": [{"number": "M(3700)", "holder": "Al"}],
+        "note": "hi",
+    }

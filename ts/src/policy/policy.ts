@@ -5,6 +5,7 @@ import { type FileSystem, fileSystem } from "../runtime.js";
 import type { Action } from "../types.js";
 import { isPlainObject } from "../util.js";
 import { applyInvariants, type Decision, type EvaluateOptions, evaluatePolicy, type Facts } from "./evaluate.js";
+import { maskedForAction } from "./masked.js";
 import {
   type ApproverSpec,
   effectRank,
@@ -129,7 +130,20 @@ export class Policy {
   }
 
   /** Pure, synchronous evaluation with the facts given (no IO). */
-  evaluate(action: Action, facts: Facts = {}, options: EvaluateOptions = {}): Decision {
+  evaluate(action: Action, facts: Facts = {}, options0: EvaluateOptions = {}): Decision {
+    // M7-1: failure lines never print a value the redaction masks, whoever calls (gate, CLI explain, policy tests).
+    const options: EvaluateOptions =
+      options0.masked !== undefined
+        ? options0
+        : {
+            ...options0,
+            masked:
+              maskedForAction(
+                action,
+                this.secretPaths(action.tool),
+                options0.inputSchema ? [options0.inputSchema] : [],
+              ) ?? null,
+          };
     const full = applyInvariants(
       this.merged,
       action,

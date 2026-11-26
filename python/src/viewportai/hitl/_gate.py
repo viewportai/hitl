@@ -45,9 +45,11 @@ from viewportai.core import (
     ViewportError,
     compile_matcher,
     current_span_id,
+    decode_redact_key,
     emit,
     iso_timestamp,
     jcs_digest,
+    join_path,
     new_id,
     parse_duration,
     tool_middleware,
@@ -132,6 +134,7 @@ from .invariants import (
 from .invariants._evaluate import HISTORY_UNAVAILABLE
 from .policy import ApproverSpec, Decision, Facts, Policy, PolicyInput, Rule, lint_policy, refusal
 from .policy._evaluate import limit_amount, limit_partition, rule_scope_matches
+from .policy._masked import Masked, failure_line, masked_paths
 from .receipts import ReceiptLog, operator_action_entry
 from .redact import derive_redact_key, redact_secrets, redaction_marker
 from .redact_declared import mask_declared
@@ -226,6 +229,9 @@ document's JCS digest, a path), never by tenant. A resolver that raises, times o
 denies that tenant's actions with ``hitl.policy_unavailable``."""
 
 _NO_POLICY = Policy.from_object({"default": "deny"})
+_SCOPE_KIND: Final = re.compile(r"(thread|session|actor|tenant):")
+MASK_PROBE_KEY: Final = "viewport-hitl-mask-probe-0000000000000000"
+"""A throwaway redaction key: H6-4 only compares which values the redaction changes."""
 """Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything."""
 
 
@@ -242,38 +248,18 @@ class _Env:
     tenant: str | None = None
 
 
-_HEX: Final = re.compile(r"(?:[0-9a-fA-F]{2})+")
-_B64: Final = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
-
-
 def _decode_master_key(k: bytes | str) -> bytes:
-    """A redaction master key: at least 32 bytes after decoding. ``base64:<...>`` and ``hex:<...>`` are decoded; any
-    other string is its UTF-8 bytes and must be at least 32 characters. Anything shorter is ``hitl.config_invalid``."""
+    """A redaction master key, decoded and checked by core (``decode_redact_key``: ``hex:`` / canonical ``base64:`` /
+    UTF-8, at least 32 bytes with 16 distinct byte values). Bytes are checked by the same rules. Invalid keys are
+    ``hitl.config_invalid``, carrying core's reason and error as the cause."""
     try:
-        if isinstance(k, bytes):
-            raw = k
-        elif k.startswith("base64:"):
-            text = k[7:]
-            if not _B64.fullmatch(text):
-                raise ValueError("not canonical base64")
-            raw = base64.b64decode(text, validate=True)
-            if base64.b64encode(raw).decode("ascii") != text:
-                raise ValueError("not canonical base64")
-        elif k.startswith("hex:"):
-            if not _HEX.fullmatch(k[4:]):
-                raise ValueError("not hex")
-            raw = bytes.fromhex(k[4:])
-        else:
-            raw = k.encode("utf-8")
-    except ValueError as e:
-        raise HitlError("hitl.config_invalid", "The redaction key is not valid base64: or hex:") from e
-    if len(raw) < 32:
+        return decode_redact_key(k if isinstance(k, str) else "base64:" + base64.b64encode(k).decode("ascii"))
+    except ViewportError as e:
         raise HitlError(
             "hitl.config_invalid",
-            "The redaction key must be at least 32 bytes (VIEWPORT_HITL_REDACT_KEY: 64 hex chars as hex:..., "
-            "base64:..., or 32+ characters)",
-        )
-    return raw
+            f"The redaction key is invalid ({e.message}): use a generated key (openssl rand -hex 32, then "
+            "VIEWPORT_REDACT_KEY=hex:<that>)",
+        ) from e
 
 
 def _about(tool: str, call_id: str | None, scopes: Sequence[str] = ()) -> dict[str, Any]:
@@ -437,6 +423,7 @@ class Gate:
         self._redact_key_option = redact_key
         self._redact_keys: dict[str, tuple[bytes, float]] = {}
         self._master_key: bytes | None = None
+        self._warned_legacy_key = False
         self._tainted_scopes: set[str] = set()
         """Scopes whose invariant history was lost in this process (R4)."""
         self._process_redact_key: bytes | None = None
@@ -576,6 +563,12 @@ class Gate:
         found = scopes if scopes is not None else (ex.history.scopes if ex is not None and ex.history else None)
         if found is None:
             raise HitlError("hitl.unknown_execution", f"No execution {execution_key}; pass its scopes")
+        # Explicit scopes carry the tenant prefix (``<tenant>|<kind>:<id>``); they must be the caller's tenant.
+        owner = ex.action.tenant if ex is not None else tenant
+        prefix = f"{owner if owner is not None else '-'}|"
+        foreign = [sc for sc in found if not sc.startswith(prefix) or not _SCOPE_KIND.match(sc[len(prefix) :])]
+        if foreign:
+            raise HitlError("hitl.tenant_mismatch", f"Scopes outside tenant {prefix[:-1]}: {', '.join(foreign)}")
         update = getattr(env.store, "update_history", None)
         if update is None:
             raise HitlError("hitl.store_unsupported", f'store "{env.store.name}" cannot update history')
@@ -588,7 +581,8 @@ class Gate:
             event = {k: v for k, v in entry.event.items() if k != "pending"}
             if await update(entry_id, {**event, "ok": False, "abandoned": True}):
                 changed += 1
-        who = tenant if tenant is not None else (ex.action.tenant if ex is not None else None)
+        # The receipt goes to the execution's tenant chain.
+        who = ex.action.tenant if ex is not None else tenant
         if env.receipts is not None:
             await env.receipts.append(
                 operator_action_entry(action="history.clear_pending", target=execution_key, by=by, tenant=who or None)
@@ -877,8 +871,35 @@ class Gate:
             invariants=inv_facts,
         )
 
-    def _evaluate_with(self, env: _Env, action: Action, facts: Facts) -> Decision:
-        return env.policy.evaluate(action, facts, default_timeout_ms=self._default_timeout_ms)
+    def _evaluate_with(
+        self, env: _Env, action: Action, facts: Facts, opts: _Opts | None = None, secret_paths: Sequence[str] = ()
+    ) -> Decision:
+        return env.policy.evaluate(
+            action,
+            facts,
+            default_timeout_ms=self._default_timeout_ms,
+            masked=self._masked_for(env, action, opts, secret_paths),
+        )
+
+    @staticmethod
+    def _schemas_of(opts: _Opts | None) -> list[Mapping[str, Any]]:
+        """The schemas declared secrets come from: ``input_schema`` and the adapter's ``secrets_schema``."""
+        if opts is None:
+            return []
+        return [x for x in (opts.input_schema, opts.secrets_schema) if x is not None]
+
+    def _masked_for(
+        self, env: _Env, action: Action, opts: _Opts | None, secret_paths: Sequence[str] = ()
+    ) -> Masked | None:
+        """H6-4: which paths of this action the redaction masks (declared secrets, policy ``secrets:``, ``SecretStr``,
+        the default rules or a custom redactor), found by redacting with a throwaway key and comparing. Reasons never
+        print those values."""
+        if self._redact is None and not self._redact_default:
+            return None
+        shown, _ = self._redact_args(
+            action, "", MASK_PROBE_KEY, self._schemas_of(opts), [*env.policy.secret_paths(action.tool), *secret_paths]
+        )
+        return masked_paths(freeze_args(action.args).args, shown)
 
     async def evaluate(self, action: Action | Mapping[str, Any]) -> Decision:
         """Policy only: loads facts (limit usage, grants), then runs the pure engine. Store failures deny."""
@@ -907,6 +928,7 @@ class Gate:
         adapter: str | None = None,
         scope: str | None = None,
         input_schema: Mapping[str, Any] | None = None,
+        secrets_schema: Mapping[str, Any] | None = None,
         sink: SinkLike | None = None,
         tool_call_id: str | None = None,
         execution_key: str | None = None,
@@ -924,6 +946,7 @@ class Gate:
             consume=True,
             create=False,
             input_schema=input_schema,
+            secrets_schema=secrets_schema,
             sink=sink,
             tool_call_id=tool_call_id,
             execution_key=execution_key,
@@ -941,6 +964,7 @@ class Gate:
         resume: Mapping[str, Any] | None = None,
         trace: Mapping[str, Any] | None = None,
         input_schema: Mapping[str, Any] | None = None,
+        secrets_schema: Mapping[str, Any] | None = None,
         sink: SinkLike | None = None,
         create: bool = True,
         tool_call_id: str | None = None,
@@ -948,7 +972,9 @@ class Gate:
     ) -> Authorization:
         """The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never
         raises for denied, expired or pending outcomes. Raises ``HitlError("hitl.key_required")`` in suspend mode
-        without a ``call_id`` or ``key``. Cancelling the task stops waiting; it does not cancel the approval."""
+        without a ``call_id`` or ``key``. ``input_schema`` validates args (a failure is ``hitl.invalid_args``) and
+        declares secrets; ``secrets_schema`` only declares secrets (review H6-2: adapters pass the framework's schema,
+        which may be laxer than the raw args). Cancelling the task stops waiting; it does not cancel the approval."""
         a0 = self._normalize(action)
         waiting = wait if wait is not None else self._mode == "wait"
         opts = _Opts(
@@ -960,6 +986,7 @@ class Gate:
             resume=dict(resume) if resume is not None else None,
             trace=dict(trace) if trace is not None else None,
             input_schema=input_schema,
+            secrets_schema=secrets_schema,
             create=create,
             execution_key=execution_key if consume else None,
             explicit_key=consume and execution_key is not None,
@@ -1124,7 +1151,7 @@ class Gate:
         digest0 = env.policy.digest
         # 1. Args that fail the tool's input schema are denied before any rule runs.
         if opts.input_schema:
-            problem = _validate_args(opts.input_schema, a0.args)
+            problem = _validate_args(opts.input_schema, a0.args, self._masked_for(env, a0, opts))
             if problem is not None:
                 d = refusal(digest0, f"Invalid args: {problem}")
                 await self._receipt(
@@ -1166,7 +1193,7 @@ class Gate:
             )
             key = f"{base_key}:{frozen.digest}"
             facts = await self._facts(env, action, frozen, None, opts.tool_call_id)
-            decision = self._evaluate_with(env, action, facts)
+            decision = self._evaluate_with(env, action, facts, opts, frozen.args.secret_paths)
             # A call with an approval of its own resolves (and consumes) that approval, with its granted args: a grant
             # remembered by the same review never turns it into a plain allow of the original args.
             own: Approval | None = None
@@ -1175,7 +1202,9 @@ class Gate:
                 if own is None and not (discriminator or "").startswith("nonce"):
                     own = await self._find_edited(env, f"{base_key}:", action)
                 if own is not None:
-                    decision = self._evaluate_with(env, action, replace(facts, grants=[]))
+                    decision = self._evaluate_with(
+                        env, action, replace(facts, grants=[]), opts, frozen.args.secret_paths
+                    )
             await self._receipt(env, self._decision_entry(action, frozen, decision, "authorize"), required=True)
             if decision.effect == "deny":
                 return self._refuse(
@@ -1281,30 +1310,44 @@ class Gate:
         return await self._load(env, a.id) if a is not None else None
 
     def _explicit_redact_key(self) -> bytes | str | None:
-        return (
-            self._redact_key_option
-            if self._redact_key_option is not None
-            else os.environ.get("VIEWPORT_HITL_REDACT_KEY") or None
-        )
+        """The master key: option ``redact_key`` > ``VIEWPORT_REDACT_KEY`` > ``VIEWPORT_HITL_REDACT_KEY`` (deprecated
+        alias, warned once). Both variables set to different values is ``hitl.config_invalid``."""
+        if self._redact_key_option is not None:
+            return self._redact_key_option
+        shared = os.environ.get("VIEWPORT_REDACT_KEY") or None
+        legacy = os.environ.get("VIEWPORT_HITL_REDACT_KEY") or None
+        if shared and legacy and shared != legacy:
+            raise HitlError(
+                "hitl.config_invalid",
+                "VIEWPORT_REDACT_KEY and VIEWPORT_HITL_REDACT_KEY are both set and differ: keep VIEWPORT_REDACT_KEY "
+                "only",
+            )
+        if shared:
+            return shared
+        if legacy and not self._warned_legacy_key:
+            self._warned_legacy_key = True
+            self._logger.warning(
+                "VIEWPORT_HITL_REDACT_KEY is deprecated: rename it to VIEWPORT_REDACT_KEY (shared with core)"
+            )
+        return legacy
 
     def _decide_redact_mode(self) -> Literal["custom", "master", "store", "process"]:
         """How the default redactor gets its key (R1, F2). An explicit master key (``redact_key`` /
-        ``VIEWPORT_HITL_REDACT_KEY``) derives a key per tenant with no storage; ``redact_key="store"`` opts into a key
+        ``VIEWPORT_REDACT_KEY``) derives a key per tenant with no storage; ``redact_key="store"`` opts into a key
         persisted per tenant in the store (development only: store readers could brute-force masked values); a memory
         store without a key uses a random key per gate. A shared store with no key and no opt-in is a configuration
         error: no silent fallback in production."""
         if not self._redact_default:
             return "custom"
         rk = self._explicit_redact_key()
-        if self._redact_key_option is None and os.environ.get("VIEWPORT_HITL_REDACT_KEY") == "store":
+        if self._redact_key_option is None and rk == "store":
             raise HitlError(
                 "hitl.config_invalid",
-                'VIEWPORT_HITL_REDACT_KEY=store is refused: store mode must be chosen in code (redact_key="store")',
+                'VIEWPORT_REDACT_KEY=store is refused: store mode must be chosen in code (redact_key="store")',
             )
         if rk == "store":
             self._logger.warning(
-                "redact_key store: set VIEWPORT_HITL_REDACT_KEY in production; store readers can brute-force masked "
-                "values"
+                "redact_key store: set VIEWPORT_REDACT_KEY in production; store readers can brute-force masked values"
             )
             return "store"
         if rk is not None:
@@ -1314,7 +1357,7 @@ class Gate:
             raise HitlError(
                 "hitl.config_invalid",
                 f'The default redactor needs a key with a shared store ("{self._store.name}"): set '
-                'VIEWPORT_HITL_REDACT_KEY (from a secret manager) or redact_key, or pass redact_key="store" for '
+                'VIEWPORT_REDACT_KEY (from a secret manager) or redact_key, or pass redact_key="store" for '
                 "development",
             )
         return "process"
@@ -1384,7 +1427,11 @@ class Gate:
         now = env.clock.now()
         tp = opts.span.traceparent()
         shown, redacted = self._redact_args(
-            action, frozen.args.digest, redact_key, opts.input_schema, env.policy.secret_paths(action.tool)
+            action,
+            frozen.args.digest,
+            redact_key,
+            [x for x in (opts.input_schema, opts.secrets_schema) if x is not None],
+            [*env.policy.secret_paths(action.tool), *frozen.args.secret_paths],
         )
         return Approval(
             id=self._ids.next("apr"),
@@ -1422,7 +1469,7 @@ class Gate:
         action: Action,
         args_digest: str,
         redact_key: bytes | str,
-        input_schema: Mapping[str, Any] | None = None,
+        schemas: Sequence[Mapping[str, Any]] = (),
         secret_paths: Sequence[str] = (),
     ) -> tuple[Any, bool]:
         """The args to store and show, and whether the redact hook changed them (compared by JCS digest)."""
@@ -1433,14 +1480,21 @@ class Gate:
         def mark(v: str) -> str:
             return redaction_marker(v, redact_key)
 
+        def declared(args: Any) -> Any:  # noqa: ANN401 - args are any JSON
+            out = args
+            for schema in schemas:
+                out = mask_declared(out, mark, input_schema=schema)
+            return mask_declared(out, mark, paths=secret_paths)
+
+        heuristic_schema = schemas[0] if len(schemas) == 1 else {"allOf": list(schemas)} if schemas else None
         try:
             # The guarantee first: declared secrets (schema annotations, policy secrets:) are masked in every shape.
-            masked = mask_declared(freeze_args(action.args).args, mark, input_schema=input_schema, paths=secret_paths)
+            masked = declared(freeze_args(action.args).args)
             args = (
                 # A custom function sees the declared masking and cannot undo it: the gate re-applies it after.
-                mask_declared(self._redact(masked, action), mark, input_schema=input_schema, paths=secret_paths)
+                declared(self._redact(masked, action))
                 if self._redact is not None
-                else redact_secrets(masked, redact_key, input_schema=input_schema)
+                else redact_secrets(masked, redact_key, input_schema=heuristic_schema)
             )
         except Exception:
             self._logger.warning("redact raised; args are withheld", exc_info=True)
@@ -1836,7 +1890,9 @@ class Gate:
                 env,
                 action,
                 frozen,
-                self._evaluate_with(env, action, await self._facts(env, action, frozen)),
+                self._evaluate_with(
+                    env, action, await self._facts(env, action, frozen), opts, frozen.args.secret_paths
+                ),
                 f"{approval.idempotency_key}~{approval.id}",
                 opts,
                 await self._redact_key_for(env, action.tenant),
@@ -1873,6 +1929,8 @@ class Gate:
             await self._facts(
                 env, run_action, self._freeze(env, run_action, approval.nonce), "approved", opts.tool_call_id
             ),
+            opts,
+            frozen.args.secret_paths,
         )
         await self._receipt(
             env, {**self._decision_entry(run_action, None, fresh, "consume"), "approval_id": approval.id}, required=True
@@ -3025,9 +3083,25 @@ class Gate:
                 opts["tool_call_id"] = span_id
             auth = await self.authorize(action, input_schema=schema, **opts)
             auth.raise_for_status()
+            # H6-3: core passes args JCS-equal to the call's validated args straight through and validates other args
+            # (an approver's edit) once; those must survive validation unchanged, so what runs is what was approved.
+            granted = auth.args
+            validate = getattr(inner, "_validate", None)
+            if validate is not None and freeze_args(granted).digest != freeze_args(call.args).digest:
+                try:
+                    stable = freeze_args(validate(granted)).args == granted
+                except Exception:
+                    stable = False
+                if not stable:
+                    unstable = HitlError(
+                        "hitl.args_unstable",
+                        f"{inner.name}'s input validation changes the approved args, so they cannot run as approved",
+                    )
+                    await auth.failed(unstable)
+                    raise unstable
             stop = auth.keep_alive()
             try:
-                result = await next_(auth.args, call.context)
+                result = await next_(granted, call.context)
             except BaseException as e:
                 stop()
                 await auth.failed(e)
@@ -3161,6 +3235,8 @@ class _Opts:
     resume: dict[str, Any] | None
     trace: dict[str, Any] | None
     input_schema: Mapping[str, Any] | None
+    secrets_schema: Mapping[str, Any] | None = None
+    """A schema used only to find declared secrets for masking (adapters pass the framework's), never to validate."""
     create: bool = True
     execution_key: str | None = None
     explicit_key: bool = False
@@ -3190,8 +3266,10 @@ def _json(status: int, body: object) -> InboundResponse:
 _schema_cache: dict[str, CompiledMatcher | None] = {}
 
 
-def _validate_args(schema: Mapping[str, Any], args: object) -> str | None:
-    """Validate args against a tool's JSON Schema with core's ``json_schema`` matcher; the problem, or ``None``."""
+def _validate_args(schema: Mapping[str, Any], args: object, masked: Masked | None = None) -> str | None:
+    """Validate args against a tool's JSON Schema with core's ``json_schema`` matcher. Returns the problem, one line
+    per failure with paths over the action (``args.card``); lines about masked values are rebuilt without the value
+    (H6-4)."""
     import json
 
     key = json.dumps(schema, sort_keys=True, default=str)
@@ -3204,7 +3282,11 @@ def _validate_args(schema: Mapping[str, Any], args: object) -> str | None:
     if m is None:
         return None
     r = m.match(args)
-    return None if r.status == "pass" else r.message
+    if r.status == "pass":
+        return None
+    if not r.failures:
+        return r.message
+    return "\n".join(failure_line(replace(f, path=join_path("args", f.path)), masked) for f in r.failures)
 
 
 # ---------------------------------------------------------------- gated functions
@@ -3377,6 +3459,7 @@ class SyncGate:
         adapter: str | None = None,
         scope: str | None = None,
         input_schema: Mapping[str, Any] | None = None,
+        secrets_schema: Mapping[str, Any] | None = None,
         sink: SinkLike | None = None,
         tool_call_id: str | None = None,
         execution_key: str | None = None,
@@ -3389,6 +3472,7 @@ class SyncGate:
                 adapter=adapter,
                 scope=scope,
                 input_schema=input_schema,
+                secrets_schema=secrets_schema,
                 sink=sink,
                 tool_call_id=tool_call_id,
                 execution_key=execution_key,

@@ -8,7 +8,7 @@
  * nobody can brute-force low-entropy secrets (PINs, short passwords) from it.
  */
 
-import { sha256Hex } from "@viewportai/core";
+import { deriveRedactKey, redactionMarker, sha256Hex } from "@viewportai/core";
 
 const encoder = new TextEncoder();
 const fromHex = (hex: string): Uint8Array => Uint8Array.from(hex.match(/../g) ?? [], (b) => Number.parseInt(b, 16));
@@ -30,18 +30,8 @@ export function hmacSha256Hex(key: Uint8Array | string, message: string): string
   return sha256Hex(outer);
 }
 
-/**
- * The per-tenant redaction key derived from a master key (F2): HMAC-SHA256(master, "viewport.hitl.redact:" + tag),
- * tag `t:<tenant>` or `none`. Nothing is stored.
- */
-export function deriveRedactKey(master: Uint8Array | string, tenant: string | null | undefined): Uint8Array {
-  const tag = tenant === null || tenant === undefined ? "none" : `t:${tenant}`;
-  return fromHex(hmacSha256Hex(master, `viewport.hitl.redact:${tag}`));
-}
-
-/** The marker for one masked value: `[redacted hmac:<first 12 hex of HMAC-SHA256(key, value)>]`. */
-export const redactionMarker = (value: string, key: Uint8Array | string): string =>
-  `[redacted hmac:${hmacSha256Hex(key, value).slice(0, 12)}]`;
+/** Per-tenant key derivation and markers are core's (shared with core's recorded tool calls and both languages). */
+export { deriveRedactKey, redactionMarker };
 
 /**
  * Keys whose values are masked. Compared case-insensitively, with `-` and `_` treated alike, exactly; plus any key

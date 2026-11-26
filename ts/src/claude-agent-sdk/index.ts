@@ -32,6 +32,8 @@ import type {
   SdkMcpToolDefinition,
 } from "@anthropic-ai/claude-agent-sdk";
 import { compileMatcher, jcsDigest } from "@viewportai/core";
+import { type JsonSchema, schemaOption, toolInputSchema } from "../gate/schema.js";
+import { type ParseArgs, standardParser } from "../gate/stable.js";
 import { type Action, type Approval, type Authorization, type Gate, HitlError } from "../index.js";
 import { sleepOn } from "../util.js";
 
@@ -69,6 +71,12 @@ export interface HooksOptions {
   timeout?: number;
   /** Per-call action fields: actor, tenant, resource, extra context. */
   action?: (call: ClaudeToolCall) => ActionFields | undefined;
+  /**
+   * Called when PostToolUse shows the tool ran with args other than the approved ones (`hitl.args_mismatch`): a
+   * PreToolUse hook registered after this one returned its own `updatedInput`. The executed receipt records
+   * `ok: false` with `error_type: "hitl.args_mismatch"`. Register these hooks last so nothing runs after them.
+   */
+  onError?: (error: HitlError, call: { toolName: string; toolUseId: string }) => void;
 }
 
 // ---------------------------------------------------------------- per-gate state
@@ -91,6 +99,10 @@ interface State {
   readonly inflight: Map<string, number>;
   /** Tool-name filters of the `hooks()` built for this gate: a covered call always passes PreToolUse first. */
   readonly covers: ((name: string) => boolean)[];
+  /** JSON Schemas of the wrapped MCP tools, by full name, for `authorize` / `redeem` (H6-2: declared secrets). */
+  readonly schemas: Map<string, JsonSchema>;
+  /** Validators of the wrapped MCP tools: the hook gates the args the handler will receive (H6-3). */
+  readonly parsers: Map<string, ParseArgs>;
 }
 
 const states = new WeakMap<Gate, State>();
@@ -105,6 +117,8 @@ function stateOf(gate: Gate): State {
       renewing: new Map(),
       inflight: new Map(),
       covers: [],
+      schemas: new Map(),
+      parsers: new Map(),
     };
     states.set(gate, s);
   }
@@ -260,9 +274,19 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
     const toolUseId = input.tool_use_id ?? toolUseID;
     if (typeof toolUseId !== "string" || toolUseId.length === 0)
       return deny("Not approved: the call has no tool use id");
+    // H6-3: for a wrapped MCP tool, gate (and hand back as updatedInput) the args its handler will receive.
+    let toolInput: unknown = input.tool_input;
+    const parse = state.parsers.get(input.tool_name);
+    if (parse) {
+      try {
+        toolInput = await parse(toolInput);
+      } catch {
+        return deny(`Not approved: the args do not match ${input.tool_name}'s input schema`);
+      }
+    }
     const call: ClaudeToolCall = {
       toolName: input.tool_name,
-      input: input.tool_input,
+      input: toolInput,
       toolUseId,
       sessionId: input.session_id,
     };
@@ -290,7 +314,14 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
         () => bounded.abort(HOOK_TIMEOUT),
         () => undefined,
       );
-      const common = { adapter: ADAPTER, scope: session, consume: !selfConsuming, signal: bounded.signal, resume };
+      const common = {
+        adapter: ADAPTER,
+        scope: session,
+        consume: !selfConsuming,
+        signal: bounded.signal,
+        resume,
+        ...schemaOption(state.schemas.get(call.toolName)),
+      };
       cleanups.push(() => {
         timer.abort();
         signal?.removeEventListener("abort", onAbort);
@@ -343,7 +374,26 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
     state.renewing.get(input.tool_use_id)?.();
     state.renewing.delete(input.tool_use_id);
     try {
-      if (input.hook_event_name === "PostToolUse") await auth.succeeded();
+      // M7-2: PostToolUse sees what actually ran. A later PreToolUse hook's updatedInput would make it differ from
+      // what was approved: report it and record the execution as failed (mismatch); the side effect cannot be undone.
+      let same = false;
+      try {
+        same = jcsDigest(input.tool_input as never) === jcsDigest(auth.args as never);
+      } catch {
+        same = false;
+      }
+      if (!same) {
+        const err = new HitlError(
+          "hitl.args_mismatch",
+          `${input.tool_name} ran with args that differ from the approved args: a PreToolUse hook after the gate changed updatedInput`,
+        );
+        try {
+          options.onError?.(err, { toolName: input.tool_name, toolUseId: input.tool_use_id });
+        } catch {
+          // A throwing onError never changes the outcome.
+        }
+        await auth.failed(err);
+      } else if (input.hook_event_name === "PostToolUse") await auth.succeeded();
       else await auth.failed(new Error(input.error));
     } catch {
       // Settling never changes an outcome that already happened.
@@ -378,7 +428,16 @@ export function canUseTool(gate: Gate, options: CanUseToolOptions = {}): CanUseT
       if (typeof toolUseId !== "string" || toolUseId.length === 0) {
         return { behavior: "deny", message: "Not approved: the call has no tool use id" };
       }
-      const call: ClaudeToolCall = { toolName, input, toolUseId, sessionId: undefined };
+      const parse = state.parsers.get(toolName);
+      let toolInput: unknown = input;
+      if (parse) {
+        try {
+          toolInput = await parse(input);
+        } catch {
+          return { behavior: "deny", message: `Not approved: the args do not match ${toolName}'s input schema` };
+        }
+      }
+      const call: ClaudeToolCall = { toolName, input: toolInput, toolUseId, sessionId: undefined };
       const selfConsuming = state.wrapped.has(toolName);
       const auth = await gate.authorize(buildAction(call, options.action?.(call) ?? {}), {
         wait: true,
@@ -386,6 +445,7 @@ export function canUseTool(gate: Gate, options: CanUseToolOptions = {}): CanUseT
         scope: "-",
         consume: !selfConsuming,
         signal: opts.signal,
+        ...schemaOption(state.schemas.get(toolName)),
       });
       if (!auth.granted) return { behavior: "deny", message: refusal(auth), toolUseID: toolUseId };
       const args = auth.args;
@@ -460,6 +520,10 @@ export function tools<T extends SdkMcpToolDefinition<any>>(gate: Gate, list: rea
   return list.map((def) => {
     const name = `mcp__${options.server}__${def.name}`;
     state.wrapped.add(name);
+    const schema = toolInputSchema(def.inputSchema);
+    if (schema) state.schemas.set(name, schema);
+    const parser = standardParser(def.inputSchema);
+    if (parser) state.parsers.set(name, parser);
     const mark = (def as { [WRAPPED]?: { gate: Gate; session: string | undefined; original: T } })[WRAPPED];
     if (mark?.gate === gate && mark.session === options.session) return def;
     // Re-wrapping for another session wraps the original handler, never a bound wrapper.
@@ -484,8 +548,8 @@ export function tools<T extends SdkMcpToolDefinition<any>>(gate: Gate, list: rea
         // With a ticket the PreToolUse hook already decided: redeem only, never ask again. Without one (a tool the
         // hook does not cover) this wrapper is the only gate, so it runs the full lifecycle.
         auth = ticket
-          ? await gate.redeem(action, { adapter: ADAPTER, scope: ticket.sessionId ?? "-" })
-          : await gate.authorize(action, { wait: true, adapter: ADAPTER, scope: "-" });
+          ? await gate.redeem(action, { adapter: ADAPTER, scope: ticket.sessionId ?? "-", ...schemaOption(schema) })
+          : await gate.authorize(action, { wait: true, adapter: ADAPTER, scope: "-", ...schemaOption(schema) });
       } catch (e) {
         return errorResult(failText(e));
       }

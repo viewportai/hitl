@@ -23,7 +23,7 @@ sent: list[str] = []
 # region process
 def process_start() -> hitl.Gate:
     """One process: a fresh gate on the shared SQLite file, with receipts in the same file."""
-    # redact_key="store" keeps a development redaction key in the store; production sets VIEWPORT_HITL_REDACT_KEY.
+    # redact_key="store" keeps a development redaction key in the store; production sets VIEWPORT_REDACT_KEY.
     return hitl.Gate(POLICY, store=hitl.sqlite(DB), receipts=True, clock=clock, redact_key="store")
 
 

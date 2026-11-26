@@ -1475,28 +1475,34 @@ No bypass; every round 1-4 repro fixed.
 | Guarantee | Declared secrets: schema `x-viewport-secret` / `writeOnly` / `format: password` and policy `secrets:` paths, masked in every shape, re-applied after custom redactors. (f50365a) |
 | Lows | Master key >= 32 bytes, env value `store` refused (code-only dev mode), equality-oracle caveat documented (1f47110); Claude bound servers take only their own session's tickets (Python 16a6628, TS 058c930); `clear_pending_history` operator remedy with an operator_action receipt (c504f33). |
 
+
+## Adversarial review round 6 (Nov 25): fixes, under the closing rule
+
+| Finding | Fix |
+|---|---|
+| H6-3 (critical: approved args differed from executed) Pydantic AI digested `SecretStr` as `**********`, so a swapped card was charged | Adapters digest the validated value that executes (secrets revealed before JCS; non-JSON values refused), re-validate granted args and refuse `hitl.args_unstable` if they change; OpenAI TS binds the SDK-prepared input (feature-detected, peers pinned) and Python parses with the SDK's own function schema, prebuilt tools that could change args are refused. Core fixed `SecretStr` masking before middleware (core f492e12) and double validation (core 820bf83). A shared adapter conformance invariant in both languages proves executed == approved by JCS for every exported adapter, with mutation cases, and fails CI if an adapter lacks a fixture. (Python 409f452, 502ae72, 55c7b04; TS 3880a4e, 6040a3a) |
+| H6-1 schema walker missed `$ref`, `anyOf`, maps, tuples | Local `$ref` with cycle guard (unresolvable = secret), any composition branch, if/then/else, properties/patternProperties/additionalProperties/unevaluatedProperties/dependentSchemas, prefixItems/items/contains. (TS eab049c; Python 621c065) |
+| H6-2 adapters never passed tool schemas | `secrets_schema` (masking only) on authorize and redeem from every adapter. (Python 0c7b88b; TS 3880a4e) |
+| H6-4 declared secrets leaked through reasons | Failure lines for masked paths are rebuilt without values (type only), across reasons, traces, explain, requests, stored approvals, events, receipts. (TS 37c9607) |
+| Lows | Master key >= 16 distinct bytes; `clear_pending_history` scopes must match the caller's tenant (`hitl.tenant_mismatch`); docs for the secrets path subset and the custom-redactor caveat. (1975a78, 0e228d5) |
+| Shared key (packages lead) | Redaction key decoding, per-tenant derivation (`viewport.redact:` label) and markers come from core (`decodeRedactKey` / `deriveRedactKey` / `redactionMarker`, core ade43ef), one scheme with core's trajectory masking; env `VIEWPORT_REDACT_KEY`, `VIEWPORT_HITL_REDACT_KEY` a deprecated alias. (TS 45b4a23) |
+
 ## Build status
 
-Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
-TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); infra (Makefile, hygiene, CI,
-`scripts/`); adapters per language after core; docs/examples/README last.
+Kept current by the HITL package lead. State at d9f2b01 (core 0e86e63), Nov 25: v0.1 complete to the definition of done.
 
-- [x] DESIGN.md approved (api-designer reviewed)
-- [x] TS: policy engine, lifecycle, memory store, receipts chain on real @viewportai/core (45 tests)
-- [x] TS: Gate, consume, grants, edits, approvers, sqlite/postgres stores, channels (cli, slack, webhook, web), crypto, events, otel, testing, CLI, index (192 tests, 90.8% stmts; `who-can` deferred)
-- [x] Python: full core surface (parity with TS; 205 tests, 94%)
-- [x] TS: invariants + HistoryStore (285 tests)
-- [x] Python: invariants + HistoryStore (core parse_invariants)
-- [ ] Conformance vectors: policy-eval, policy-invalid, digest, lifecycle, receipts, signatures written; TS and Python green (92 shared, 0 divergence); invariants vectors TS green
-- [x] Infra: Makefile, hygiene files, CI, release-please (scripts: conformance done; examples/docs runners in the docs phase)
-- [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk (53 tests, real SDKs, fakes)
-- [x] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (85 tests)
-- [x] Durable execution D1-D4: TS + Python, durable vectors 0 divergence; Harrison acceptance: CR-HITL-1 recovery and CR-HITL-3 pass at HEAD (settle needs gate.sync.settle + Harrison settle step)
-- [x] CR-HITL-4 (TS): explain --usage, facts in tests
-- [x] CR-HITL-4 and CR-HITL-6 tenancy, both languages
-- [ ] CR-HITL-7 previewer, CR-HITL-9 benchmark (v0.1 if time)
-- [x] Console H1-H8 in TS (414 tests, 91.8%); Python ported (141/141 conformance, 0 divergence). Note: TS `ReceiptAction | string` widening for `operator_action`
-- [x] Examples (no keys) both languages: 20 examples (`make examples` green)
-- [ ] README quickstarts, docs/ (index, quickstart, 8 concepts, 5 guides, 4 reference; `make docs` green); still to document: durable execution, tenancy, Console channel
-- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; round 2 found 1 high + mediums, fixed in TS (through 0a24e5f), Python mirroring; round 3 found 1 high (R1) + mediums, fixed in TS (through de2bba3), Python mirroring; round 4 found 1 high regression (F1) + 2 mediums, fixed in TS (through ea35d64), Python mirroring; round 5 found 1 high (heuristic coverage) + medium, fixed in TS (through 265414e), Python mirroring; round 6 next under the closing rule
-- [ ] `make check` green
+- [x] DESIGN.md approved (api-designer reviewed); build amendments recorded above
+- [x] TS core: Gate, consume, grants, edits, approvers, stores (memory, sqlite, postgres), channels (cli, slack, webhook, web, console), crypto, receipts, events, otel, testing, CLI
+- [x] Python core: full parity (same SQL tables, wire shapes, codes)
+- [x] Invariants (shared `invariant/v1` with Evals, schema in core), history store, write-ahead history
+- [x] Durable execution D1-D4 (execution keys, leases, settle, durable_contract, crash vectors via core's harness)
+- [x] Multi-tenancy (policy resolver, per-tenant receipt chains, tenant-filtered reads, read-only stores)
+- [x] Console H1-H8
+- [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk; Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai; executed == approved invariant suite per entry point, both languages
+- [x] Redaction: declared secrets (guarantee) + documented heuristics; keys from core
+- [x] Conformance: 194 cases, TS and Python agree (0 divergence), plus core's invariant/secrets vectors
+- [x] Infra: Makefile, hygiene files, CI (shared layout), release-please (manual only)
+- [x] Examples: 28 (14 TS, 14 Python), no keys; README quickstarts; docs/ 22 pages; CHANGELOG
+- [x] Adversarial review: 7 rounds; round 7 has no critical or high under the closing rule; its mediums fixed
+- [x] `make check` green (TS 639 tests 92.1% statements; Python 653 tests 94%)
+- [x] Harrison acceptance: green at current HEADs (patches routed through `_work/harrison-diffs/`)

@@ -54,14 +54,14 @@ function preInput(tool_name: string, tool_input: unknown, tool_use_id: string, s
   };
 }
 
-function postInput(tool_name: string, tool_use_id: string): PostToolUseHookInput {
+function postInput(tool_name: string, tool_use_id: string, tool_input: unknown = {}): PostToolUseHookInput {
   return {
     hook_event_name: "PostToolUse",
     session_id: "s-1",
     transcript_path: "/tmp/transcript.jsonl",
     cwd: "/work",
     tool_name,
-    tool_input: {},
+    tool_input,
     tool_response: "ok",
     tool_use_id,
   } as PostToolUseHookInput;
@@ -146,7 +146,7 @@ describe("claude-agent-sdk hooks", () => {
       permissionDecision: "allow",
       updatedInput: { file_path: "/a" },
     });
-    await post(h, postInput("Read", "t1"));
+    await post(h, postInput("Read", "t1", { file_path: "/a" }));
     const kinds = (await receipts(store)).map((r) => r.kind);
     expect(kinds).toContain("executed");
   });
@@ -174,7 +174,7 @@ describe("claude-agent-sdk hooks", () => {
       permissionDecisionReason: "This call is already executing elsewhere; retry after it settles",
     });
     // Once PostToolUse settled it, replaying the same tool use cannot use the approval again.
-    await post(h, postInput("Bash", "t1"));
+    await post(h, postInput("Bash", "t1", { command: "ls" }));
     expect(await pre(h, preInput("Bash", { command: "ls" }, "t1"))).toMatchObject({
       permissionDecision: "deny",
       permissionDecisionReason: "This approval was already used",

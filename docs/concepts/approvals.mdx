@@ -115,8 +115,19 @@ channel delivery and every persisted approval, whatever its shape (scalars by va
 Declare it in the tool's input schema (`"x-viewport-secret": true`; `"writeOnly": true` and `"format": "password"`
 count too, at any depth) or in the policy with a top-level `secrets:` mapping tool patterns to JSONPaths over the
 action, for example `secrets: { "payments_*": ["$.args.card.number", "$.args.cvv", "$.args.headers[*].value"] }`
-(unioned across policy files; an invalid path is a load error). A custom `redact` function sees the declared masking
-and cannot undo it: the gate applies it again afterwards. Only `redact: false` turns redaction off.
+(unioned across policy files; an invalid path is a load error). Paths use a subset of JSONPath: `$`, names (`.card`,
+`['card number']`), indexes (`[0]`) and wildcards (`[*]`, `.*`); recursive descent (`..`) and filters (`[?(...)]`)
+are not supported. The schema walker follows local `$ref`s, every `allOf` / `anyOf` / `oneOf` branch, `if` / `then` /
+`else`, `items`, `prefixItems`, `contains`, `additionalProperties`, `patternProperties`, `unevaluatedProperties` and
+`dependentSchemas`; a remote or broken `$ref` masks the whole field. Framework adapters pass the tool's own schema
+(zod, Standard Schema, JSON Schema) for this, never to validate. A custom `redact` function sees the declared masking
+and cannot undo it: the gate applies it again afterwards. It receives every other value unmasked (the default rules do
+not run before or after it), and a value it copies to a new key is not masked again, so keep secrets out of whatever it
+adds. Only `redact: false` turns redaction off.
+
+Reasons never show a masked value. When a rule cannot decide or does not match on a value the request masks, the
+reason names the path, the operator and the value's type instead: `args.card: gt could not be decided on a string
+(value masked)`.
 
 **Heuristics are defence in depth (best effort).** On top of declared secrets, the gate masks what looks secret. Keys are normalized before matching:
 camelCase and PascalCase are split (`accessToken`, `APIKey`), everything is lowercased, and any run of `-`, `.`,
@@ -138,8 +149,13 @@ A masked value reads `[redacted hmac:<12 hex>]`, an HMAC under the gate's redact
 apart without anyone being able to guess a short secret from it. Markers never affect digests: approvals bind the
 unredacted args.
 
-The redaction key. In production, set `VIEWPORT_HITL_REDACT_KEY` from a secret manager (at least 32 bytes: `hex:` plus 64 hex characters, `base64:...`, or a string of 32 or more characters), or pass
-`redact_key` / `redactKey`: the gate derives one key per tenant from it and stores nothing. With a shared store
+The redaction key. In production, set `VIEWPORT_REDACT_KEY` (shared with Viewport core's recorded tool calls, so a secret
+reads the same marker in a trajectory and in an approval) from a secret manager (at least 32 bytes with at
+least 16 distinct byte values: `hex:` plus 64 hex characters, `base64:...`, or a string of 32 or more characters), or pass
+`redact_key` / `redactKey`: the gate derives one key per tenant from it and stores nothing. Generate one with
+`openssl rand -hex 32` and set `VIEWPORT_REDACT_KEY=hex:<output>`; a patterned or repeated key is refused
+(`hitl.config_invalid`). `VIEWPORT_HITL_REDACT_KEY` still works as a deprecated alias (with a warning); setting both to
+different values is `hitl.config_invalid`. With a shared store
 (SQLite, Postgres) and no key, the gate refuses to start (`hitl.config_invalid`) rather than fall back silently.
 For development, `redactKey: "store"` (in code only; the environment cannot choose it) keeps a per-tenant key in the store
 (`hitl_secrets`) and logs a warning: anyone who can read that table could brute-force low-entropy masked values.

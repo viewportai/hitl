@@ -19,8 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypedDict, cast
 
+from pydantic import SecretStr
 from pydantic_ai import (
     AbstractToolset,
     ApprovalRequired,
@@ -37,8 +38,10 @@ from pydantic_ai import Tool as PydanticTool
 from pydantic_core import to_jsonable_python
 from viewportai.core import Tool, ToolContext
 
+from ._digest import freeze_args
 from ._errors import HitlError
 from ._gate import gated_by
+from ._pydantic_args import with_secrets
 from ._types import Actor
 
 if TYPE_CHECKING:
@@ -119,10 +122,29 @@ class _Options:
         return s if s else "-"
 
 
-def _json_args(args: object) -> Any:  # noqa: ANN401 - args are any JSON
-    """Validated tool args in their JSON form, the form ``DeferredToolRequests.validated_args`` carries. Values JSON
-    cannot represent raise, so the call is refused rather than digested loosely."""
-    return to_jsonable_python(args, bytes_mode="base64")
+_MASKED: Final = "**********"
+"""How Pydantic renders a ``SecretStr`` in JSON form."""
+
+
+def _secrets_from_raw(form: Any, raw: Any) -> Any:  # noqa: ANN401 - args are any JSON
+    """``form`` with each masked ``**********`` replaced by the raw string at the same place (as ``SecretStr``): the
+    JSON form ``DeferredToolRequests.validated_args`` carries, made to digest like the toolset does."""
+    if form == _MASKED and isinstance(raw, str):
+        return SecretStr(raw)
+    if isinstance(form, dict) and isinstance(raw, dict):
+        r = cast("dict[str, Any]", raw)
+        return {k: _secrets_from_raw(x, r.get(k)) for k, x in cast("dict[str, Any]", form).items()}
+    if isinstance(form, list) and isinstance(raw, list):
+        r_list = cast("list[Any]", raw)  # type: ignore[redundant-cast]
+        f_list = cast("list[Any]", form)  # type: ignore[redundant-cast]
+        return [_secrets_from_raw(x, r_list[i] if i < len(r_list) else None) for i, x in enumerate(f_list)]
+    return cast("Any", form)
+
+
+def _call_args(tool_args: dict[str, Any]) -> Any:  # noqa: ANN401 - args are any JSON
+    """What the gate digests (review H6-3): the args that will execute (validated, defaults and coercion applied),
+    in JSON form with ``SecretStr`` values restored. Values JSON cannot represent refuse the call."""
+    return with_secrets(to_jsonable_python(tool_args, bytes_mode="base64"), tool_args)
 
 
 def _refusal(auth: Authorization) -> str:
@@ -155,16 +177,18 @@ class GatedToolset(WrapperToolset[Any]):
         if gate is None or opts is None:  # pragma: no cover - always set by toolset()
             raise HitlError("hitl.adapter_options", "GatedToolset needs a gate; build it with toolset(gate, tools)")
         try:
-            call = PydanticAIToolCall(name=name, args=_json_args(tool_args), tool_call_id=ctx.tool_call_id, ctx=ctx)
-            if not call.tool_call_id:
+            if not ctx.tool_call_id:
                 raise ToolFailed(f"Not approved: the call to {name} has no tool call id")
+            call = PydanticAIToolCall(name=name, args=_call_args(tool_args), tool_call_id=ctx.tool_call_id, ctx=ctx)
             action = opts.action_of(call)
             scope = opts.scope_of(call)
+            # The tool's schema declares secrets for masking (review H6-2); it never validates here.
+            schema = dict(tool.tool_def.parameters_json_schema)
             if ctx.tool_call_approved:
                 # The approval arrived in DeferredToolResults, which the caller supplies: redeem only, never create.
-                auth = await gate.redeem(action, adapter=ADAPTER, scope=scope)
+                auth = await gate.redeem(action, adapter=ADAPTER, scope=scope, secrets_schema=schema)
             else:
-                auth = await gate.authorize(action, wait=False, adapter=ADAPTER, scope=scope)
+                auth = await gate.authorize(action, wait=False, adapter=ADAPTER, scope=scope, secrets_schema=schema)
         except ToolFailed:
             raise
         except Exception as e:
@@ -185,7 +209,18 @@ class GatedToolset(WrapperToolset[Any]):
         stop = auth.keep_alive()
         try:
             granted = auth.args
-            run_args = tool_args if granted == call.args else tool.args_validator.validate_python(granted)
+            # Run exactly what the gate digested: the validated args it bound, or the approver's edit validated by the
+            # tool, which must survive that validation unchanged (else nobody approved what would run).
+            if granted == freeze_args(call.args).args:
+                run_args = tool_args
+            else:
+                run_args = tool.args_validator.validate_python(granted)
+                if freeze_args(_call_args(run_args)).args != granted:
+                    raise HitlError(
+                        "hitl.args_unstable",
+                        f"Not approved: {name}'s input validation changes the approved args, so they cannot run as "
+                        "approved",
+                    )
             result = await self.wrapped.call_tool(name, run_args, ctx, tool)
         except BaseException as e:
             stop()
@@ -272,10 +307,12 @@ async def results(
     for part in requests.approvals:
         tid = part.tool_call_id
         try:
-            args = requests.validated_args.get(tid)
+            # The validated args, as the toolset digests them (H6-3), with SecretStr values taken from the raw args.
+            raw = part.args_as_dict(raise_if_invalid=True)
+            form = requests.validated_args.get(tid)
             call = PydanticAIToolCall(
                 name=part.tool_name,
-                args=args if args is not None else part.args_as_dict(raise_if_invalid=True),
+                args=_secrets_from_raw(form, raw) if form is not None else raw,
                 tool_call_id=tid,
                 ctx=None,
             )

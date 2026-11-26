@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import pytest
+from viewportai.core import ViewportError
 
 from viewportai import hitl
 
 from .helpers import Inbox
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 POLICY: dict[str, Any] = {"rules": {"r": {"ask": "call"}}}
 
@@ -73,11 +73,12 @@ async def test_a_shared_store_without_a_key_is_a_configuration_error_unless_stor
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """F2."""
+    monkeypatch.delenv("VIEWPORT_REDACT_KEY", raising=False)
     monkeypatch.delenv("VIEWPORT_HITL_REDACT_KEY", raising=False)
     path = tmp_path / "r1b.sqlite"
     with pytest.raises(hitl.HitlError) as err:
         hitl.Gate(POLICY, store=hitl.sqlite(path))
-    assert err.value.code == "hitl.config_invalid" and "VIEWPORT_HITL_REDACT_KEY" in err.value.message
+    assert err.value.code == "hitl.config_invalid" and "VIEWPORT_REDACT_KEY" in err.value.message
     hitl.Gate(POLICY, store=hitl.sqlite(path), redact=False)
 
     def mk() -> hitl.Gate:
@@ -109,8 +110,17 @@ async def test_a_shared_store_without_a_key_is_a_configuration_error_unless_stor
     assert short.value.code == "hitl.config_invalid"
     with pytest.raises(hitl.HitlError, match="32 bytes"):
         hitl.Gate(POLICY, redact_key=f"hex:{'ab' * 31}")
-    hitl.Gate(POLICY, redact_key=f"hex:{'ab' * 32}")
-    hitl.Gate(POLICY, redact_key="base64:" + base64.b64encode(b"x" * 32).decode())
+    hitl.Gate(POLICY, redact_key="hex:" + bytes(range(32)).hex())
+    hitl.Gate(POLICY, redact_key="base64:" + base64.b64encode(b"abcdefghijklmnopqrstuvwxyz012345").decode())
+    # Round 6 low: fewer than 16 distinct byte values is refused, whatever the length.
+    for weak in (
+        f"hex:{'ab' * 32}",
+        "base64:" + base64.b64encode(b"x" * 32).decode(),
+        "abcabcabcabcabcabcabcabcabcabcabcabc",
+    ):
+        with pytest.raises(hitl.HitlError, match=r"distinct.*use a generated key"):
+            hitl.Gate(POLICY, redact_key=weak)
+    hitl.Gate(POLICY, redact_key="abcdefghijklmnopabcdefghijklmnop")
     with pytest.raises(hitl.HitlError) as bad_hex:
         hitl.Gate(POLICY, redact_key="hex:zz")
     assert bad_hex.value.code == "hitl.config_invalid"
@@ -126,14 +136,64 @@ async def test_a_shared_store_without_a_key_is_a_configuration_error_unless_stor
         with pytest.raises(hitl.HitlError) as strict:
             hitl.Gate(POLICY, redact_key=bad)
         assert strict.value.code == "hitl.config_invalid", bad
-    monkeypatch.setenv("VIEWPORT_HITL_REDACT_KEY", "store")
+    monkeypatch.setenv("VIEWPORT_REDACT_KEY", "store")
     with pytest.raises(hitl.HitlError, match="chosen in code"):
         hitl.Gate(POLICY)
-    monkeypatch.delenv("VIEWPORT_HITL_REDACT_KEY")
+    monkeypatch.delenv("VIEWPORT_REDACT_KEY")
 
 
 async def test_the_environment_key_is_the_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
     k = "env-redaction-key-0123456789-at-least-32"
-    monkeypatch.setenv("VIEWPORT_HITL_REDACT_KEY", k)
+    monkeypatch.setenv("VIEWPORT_REDACT_KEY", k)
     gate = hitl.Gate(POLICY, channels=[Inbox()], default_channel="inbox")
     assert await _marker(gate, "v") == hitl.redaction_marker("v", hitl.derive_redact_key(k, None))
+
+
+KEYS_JSON = Path(__file__).resolve().parents[3] / "core" / "spec" / "conformance" / "secrets" / "keys.json"
+
+
+def _keys() -> dict[str, Any]:
+    return json.loads(KEYS_JSON.read_text("utf-8"))
+
+
+async def test_hitl_markers_equal_cores_vectors_through_the_gates_derivation() -> None:
+    """Shared redaction key with core (core ade43ef)."""
+    v = _keys()
+    for d in v["derive"]:
+        assert hitl.derive_redact_key(d["master"], d["tenant"]).hex() == d["key_hex"]
+    for m in v["markers"]:
+        assert hitl.redaction_marker(m["value"], hitl.derive_redact_key(m["master"], m["tenant"])) == m["marker"]
+    m = next(x for x in v["markers"] if isinstance(x["value"], str))
+    gate = hitl.Gate(
+        POLICY, store=hitl.MemoryStore(), channels=[Inbox()], default_channel="inbox", redact_key=m["master"]
+    )
+    assert await _marker(gate, m["value"], m["tenant"], "v1") == m["marker"]
+
+
+def test_invalid_keys_are_config_invalid_with_cores_reason_as_the_cause() -> None:
+    for v in _keys()["invalid"]:
+        with pytest.raises(hitl.HitlError) as err:
+            hitl.Gate(POLICY, redact_key=v["text"])
+        assert err.value.code == "hitl.config_invalid"
+        cause = err.value.__cause__
+        assert isinstance(cause, ViewportError) and cause.code == v["code"]
+        assert v["message"] in err.value.message
+
+
+async def test_viewport_redact_key_is_primary_and_the_hitl_name_is_a_deprecated_alias(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    m = next(x for x in _keys()["markers"] if isinstance(x["value"], str) and x["tenant"] is None)
+    monkeypatch.delenv("VIEWPORT_REDACT_KEY", raising=False)
+    monkeypatch.setenv("VIEWPORT_HITL_REDACT_KEY", m["master"])
+    with caplog.at_level(logging.WARNING, logger="viewportai.hitl"):
+        legacy = hitl.Gate(POLICY, store=hitl.MemoryStore(), channels=[Inbox()], default_channel="inbox")
+        assert await _marker(legacy, m["value"], None, "a1") == m["marker"]
+        assert await _marker(legacy, m["value"], None, "a2") == m["marker"]
+    assert caplog.text.count("deprecated") == 1
+    monkeypatch.setenv("VIEWPORT_REDACT_KEY", m["master"])
+    hitl.Gate(POLICY)
+    monkeypatch.setenv("VIEWPORT_HITL_REDACT_KEY", "another-redaction-key-with-enough-entropy-0123")
+    with pytest.raises(hitl.HitlError) as both:
+        hitl.Gate(POLICY)
+    assert both.value.code == "hitl.config_invalid"

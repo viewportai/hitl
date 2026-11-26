@@ -45,6 +45,12 @@ anything else, so arguments changed between the hook and the handler never run:
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/claude-agent-sdk/main.py#handler</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/claude-agent-sdk/main.ts#handler</include>
 
+**Hook order.** Register the gate's hooks last among your `PreToolUse` hooks. A hook that runs after the gate and
+returns its own `updatedInput` changes what a built-in tool runs (wrapped MCP tools still refuse it: their ticket is
+bound to the approved arguments). The gate cannot stop that, but it detects it: `PostToolUse` sees the arguments that
+ran, and when their digest differs from the approved one the gate reports `hitl.args_mismatch` to `onError` /
+`on_error` and records the execution as `ok: false` with `error_type: "hitl.args_mismatch"`.
+
 ## Details that matter
 
 - The hooks set `on_failure="block"` / `onFailure: "block"`: by default the SDK lets a tool run when its hook throws.

@@ -5,6 +5,7 @@ anything undecidable fails closed. No IO: facts (limit usage, grants) are an arg
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
@@ -12,6 +13,7 @@ from viewportai.core import MatchResult, ViewportError, format_number, jcs, quer
 
 from .._types import Action, Effect, Grant, OnTimeout, Requirement, requirement_rules
 from ..invariants._evaluate import InvariantFacts, InvariantResult, check_invariants
+from ._masked import Masked, failure_line, touches_masked
 from ._normalize import MergedPolicy, Rule, effect_rank
 
 if TYPE_CHECKING:
@@ -162,18 +164,22 @@ def path_target(action: Action) -> dict[str, Any]:
     return doc
 
 
-def _first_line(r: MatchResult) -> str:
+def _first_line(r: MatchResult, masked: Masked | None = None) -> str:
     if not r.failures:
         return ""
-    f = r.failures[0]
-    return f"{f.path or 'value'}: {f.message}"
+    return failure_line(r.failures[0], masked)
 
 
-def _unknown_line(r: MatchResult) -> str:
+def _unknown_line(r: MatchResult, masked: Masked | None = None) -> str:
     for f in r.failures:
         if f.status == "unknown":
-            return f"{f.path or 'value'}: {f.message}"
-    return _first_line(r)
+            return failure_line(f, masked)
+    return _first_line(r, masked)
+
+
+def _sum_masked(sum_path: str | None, masked: Masked | None) -> bool:
+    """Does a ``limit.sum`` JSONPath (``$.args.amount``) point at a masked value? Then the amount is not printed."""
+    return masked is not None and sum_path is not None and touches_masked(masked, re.sub(r"^\$\.?", "", sum_path))
 
 
 def _is_amount(v: object) -> bool:
@@ -223,7 +229,9 @@ def _num(v: float) -> str:
     return format_number(int(v) if float(v).is_integer() else v)
 
 
-def _evaluate_rule(rule: Rule, action: Action, target: Mapping[str, Any], facts: Facts) -> RuleTrace:
+def _evaluate_rule(
+    rule: Rule, action: Action, target: Mapping[str, Any], facts: Facts, masked: Masked | None = None
+) -> RuleTrace:
     def t(status: RuleStatus, why: str) -> RuleTrace:
         applied = status == "match" if rule.effect == "allow" else status != "no_match"
         return RuleTrace(rule=rule.id, effect=rule.effect, status=status, applied=applied, why=why)
@@ -237,10 +245,10 @@ def _evaluate_rule(rule: Rule, action: Action, target: Mapping[str, Any], facts:
     if rule.when is not None:
         r = rule.when.match(target)
         if r.status == "fail":
-            return t("no_match", _first_line(r))
+            return t("no_match", _first_line(r, masked))
         if r.status == "unknown":
             status = "unknown"
-            why = f"indeterminate: {_unknown_line(r)}"
+            why = f"indeterminate: {_unknown_line(r, masked)}"
     # unless: pass means the exception applies; unknown is treated as "the exception does not apply".
     if rule.unless is not None and rule.unless.match(target).status == "pass":
         return t("no_match", "unless matched")
@@ -256,21 +264,32 @@ def _evaluate_rule(rule: Rule, action: Action, target: Mapping[str, Any], facts:
         elif usage + amount <= rule.limit.max:
             return t(
                 "no_match",
-                f"within limit: {_num(usage)} + {_num(amount)} <= {_num(rule.limit.max)} per {rule.limit.per}",
+                f"within limit (amount masked) per {rule.limit.per}"
+                if _sum_masked(rule.limit.sum, masked)
+                else f"within limit: {_num(usage)} + {_num(amount)} <= {_num(rule.limit.max)} per {rule.limit.per}",
             )
         elif status == "match":
-            why = f"over limit: {_num(usage)} + {_num(amount)} > {_num(rule.limit.max)} per {rule.limit.per}"
+            why = (
+                f"over limit (amount masked): at most {_num(rule.limit.max)} per {rule.limit.per}"
+                if _sum_masked(rule.limit.sum, masked)
+                else f"over limit: {_num(usage)} + {_num(amount)} > {_num(rule.limit.max)} per {rule.limit.per}"
+            )
     return t(status, why)
 
 
 def evaluate_policy(
-    policy: MergedPolicy, action: Action, facts: Facts | None = None, *, default_timeout_ms: int | None = None
+    policy: MergedPolicy,
+    action: Action,
+    facts: Facts | None = None,
+    *,
+    default_timeout_ms: int | None = None,
+    masked: Masked | None = None,
 ) -> Decision:
     """Pure policy evaluation. Every rule is evaluated; the most restrictive applied effect wins (deny > ask > allow);
     no applied rule means the policy default. Ask rules combine: every applied ask rule's requirements are needed."""
     facts = facts or Facts()
     target = match_target(action)
-    trace = tuple(_evaluate_rule(r, action, target, facts) for r in policy.rules)
+    trace = tuple(_evaluate_rule(r, action, target, facts, masked) for r in policy.rules)
     applied = [t for t in trace if t.applied]
     risk = action.risk if action.risk is not None else 0
     effect: Effect = policy.default

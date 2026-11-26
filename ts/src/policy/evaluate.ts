@@ -1,6 +1,7 @@
 import { jcs, type MatchResult, queryPath } from "@viewportai/core";
 import { checkInvariants, type InvariantFacts } from "../invariants/evaluate.js";
 import { type Action, type Effect, type Grant, type Requirement, requirementRules } from "../types.js";
+import { failureLine, type Masked, touchesMasked } from "./masked.js";
 import { effectRank, type MergedPolicy, type Rule } from "./normalize.js";
 
 /** What the gate loads from the store before evaluating. Pure evaluation takes it as an argument. */
@@ -141,12 +142,16 @@ export function pathTarget(action: Action): Record<string, unknown> {
   };
 }
 
-const firstLine = (r: MatchResult): string =>
-  r.failures[0] ? `${r.failures[0].path || "value"}: ${r.failures[0].message}` : "";
-const unknownLine = (r: MatchResult): string => {
+const firstLine = (r: MatchResult, masked?: Masked): string =>
+  r.failures[0] ? failureLine(r.failures[0], masked) : "";
+const unknownLine = (r: MatchResult, masked?: Masked): string => {
   const f = r.failures.find((x) => x.status === "unknown");
-  return f ? `${f.path || "value"}: ${f.message}` : firstLine(r);
+  return f ? failureLine(f, masked) : firstLine(r, masked);
 };
+
+/** Does a `limit.sum` JSONPath (`$.args.amount`) point at a masked value? Then the amount is not printed. */
+const sumMasked = (sum: string, masked: Masked | undefined): boolean =>
+  masked !== undefined && touchesMasked(masked, sum.replace(/^\$\.?/, ""));
 
 /** The amount this action adds to a limit: the `sum` value, or 1 for counts. `undefined` means undecidable. */
 export function limitAmount(rule: Rule, action: Action): number | undefined {
@@ -179,7 +184,13 @@ export function ruleScopeMatches(rule: Rule, action: Action): boolean {
   return rule.when.match(matchTarget(action)).status !== "fail";
 }
 
-function evaluateRule(rule: Rule, action: Action, target: Record<string, unknown>, facts: Facts): RuleTrace {
+function evaluateRule(
+  rule: Rule,
+  action: Action,
+  target: Record<string, unknown>,
+  facts: Facts,
+  masked?: Masked,
+): RuleTrace {
   const t = (status: RuleStatus, why: string): RuleTrace => ({
     rule: rule.id,
     effect: rule.effect,
@@ -195,10 +206,10 @@ function evaluateRule(rule: Rule, action: Action, target: Record<string, unknown
   let why = "";
   if (rule.when) {
     const r = rule.when.match(target);
-    if (r.status === "fail") return t("no_match", firstLine(r));
+    if (r.status === "fail") return t("no_match", firstLine(r, masked));
     if (r.status === "unknown") {
       status = "unknown";
-      why = `indeterminate: ${unknownLine(r)}`;
+      why = `indeterminate: ${unknownLine(r, masked)}`;
     }
   }
   if (rule.unless) {
@@ -216,9 +227,16 @@ function evaluateRule(rule: Rule, action: Action, target: Record<string, unknown
       status = "unknown";
       why = "indeterminate: limit usage unavailable";
     } else if (usage + amount <= rule.limit.max) {
-      return t("no_match", `within limit: ${usage} + ${amount} <= ${rule.limit.max} per ${rule.limit.per}`);
+      return t(
+        "no_match",
+        sumMasked(rule.limit.sum ?? "", masked)
+          ? `within limit (amount masked) per ${rule.limit.per}`
+          : `within limit: ${usage} + ${amount} <= ${rule.limit.max} per ${rule.limit.per}`,
+      );
     } else if (status === "match") {
-      why = `over limit: ${usage} + ${amount} > ${rule.limit.max} per ${rule.limit.per}`;
+      why = sumMasked(rule.limit.sum ?? "", masked)
+        ? `over limit (amount masked): at most ${rule.limit.max} per ${rule.limit.per}`
+        : `over limit: ${usage} + ${amount} > ${rule.limit.max} per ${rule.limit.per}`;
     }
   }
   return t(status, why);
@@ -227,6 +245,14 @@ function evaluateRule(rule: Rule, action: Action, target: Record<string, unknown
 export interface EvaluateOptions {
   /** Timeouts and quorum defaults from approver specs and the gate. */
   defaultTimeoutMs?: number;
+  /**
+   * Paths masked in this action (H6-4): their values never appear in reasons or traces. Omitted, `Policy.evaluate`
+   * derives them from the policy's `secrets:`, `inputSchema` and the default rules (M7-1); `null` masks nothing
+   * (`redact: false`).
+   */
+  masked?: Masked | null;
+  /** The tool's input schema, for declared secrets when `masked` is omitted (`explain --schema`). */
+  inputSchema?: Record<string, unknown>;
 }
 
 /**
@@ -240,7 +266,7 @@ export function evaluatePolicy(
   options: EvaluateOptions = {},
 ): Decision {
   const target = matchTarget(action);
-  const trace = policy.rules.map((r) => evaluateRule(r, action, target, facts));
+  const trace = policy.rules.map((r) => evaluateRule(r, action, target, facts, options.masked ?? undefined));
   const applied = trace.filter((t) => t.applied);
   const risk = action.risk ?? 0;
   let effect: Effect = policy.default;

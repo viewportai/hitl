@@ -152,6 +152,9 @@ importers:
       '@openai/agents':
         specifier: 0.22.0
         version: 0.22.0(ws@8.23.0)(zod@4.6.7)
+      '@openai/agents-core':
+        specifier: 0.22.0
+        version: 0.22.0(ws@8.23.0)(zod@4.6.7)
       '@opentelemetry/api':
         specifier: 1.10.0
         version: 1.10.0

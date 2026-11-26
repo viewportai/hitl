@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 from viewportai.core import SpecIssue
 from viewportai.core.yaml import load_yaml
@@ -13,6 +13,7 @@ from viewportai.core.yaml import load_yaml
 from .._errors import HitlError, PolicyError
 from .._types import Action, Effect, as_action
 from ._evaluate import Decision, Facts, apply_invariants, evaluate_policy
+from ._masked import masked_for_action
 from ._normalize import (
     ApproverSpec,
     MergedPolicy,
@@ -26,7 +27,15 @@ from ._normalize import (
 
 if TYPE_CHECKING:
     from ..invariants._compiled import CompiledInvariant
+    from ._masked import Masked
     from ._normalize import SecretDeclaration
+
+
+class _Derive:
+    """``Policy.evaluate(masked=...)`` omitted: derive the masked paths from the policy (M7-1)."""
+
+
+_DERIVE: Final = _Derive()
 
 PolicyInput: TypeAlias = "str | Path | Sequence[str | Path] | Mapping[str, Any] | Policy"
 """A path, a folder, a list of either, an inline document, shorthand, or a ``Policy``."""
@@ -234,17 +243,24 @@ class Policy:
         facts: Facts | Mapping[str, Any] | None = None,
         *,
         default_timeout_ms: int | None = None,
+        masked: Masked | _Derive | None = _DERIVE,
+        input_schema: Mapping[str, Any] | None = None,
     ) -> Decision:
-        """Pure, synchronous evaluation with the facts given (no IO)."""
+        """Pure, synchronous evaluation with the facts given (no IO). ``masked``: the paths of this action whose values
+        never appear in reasons or traces (review H6-4). Omitted, they are derived from the policy's ``secrets:``,
+        ``input_schema`` and the default secret rules (M7-1), so ``explain`` and policy tests never print a declared
+        secret; ``None`` masks nothing (the gate's ``redact=False``)."""
         a = as_action(action)
         f = Facts.of(facts)
-        decision = evaluate_policy(self._merged, a, f, default_timeout_ms=default_timeout_ms)
+        if isinstance(masked, _Derive):
+            masked = masked_for_action(a, self.secret_paths(a.tool), [input_schema] if input_schema else [])
+        decision = evaluate_policy(self._merged, a, f, default_timeout_ms=default_timeout_ms, masked=masked)
         full = apply_invariants(self._merged, a, decision, f, default_timeout_ms=default_timeout_ms)
         # M2: a tenant overlay can only tighten. The base policy (its rules and its default) is evaluated on its own
         # and the more restrictive outcome wins, so an overlay rule never turns the base default deny into an ask.
         if a.tenant is not None and any(r.tenant == a.tenant for r in self._merged.rules):
             merged = replace(self._merged, rules=tuple(r for r in self._merged.rules if r.tenant is None))
-            base_decision = evaluate_policy(merged, a, f, default_timeout_ms=default_timeout_ms)
+            base_decision = evaluate_policy(merged, a, f, default_timeout_ms=default_timeout_ms, masked=masked)
             base = apply_invariants(merged, a, base_decision, f, default_timeout_ms=default_timeout_ms)
             if effect_rank(base.effect) > effect_rank(full.effect):
                 return base

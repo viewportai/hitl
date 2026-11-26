@@ -27,7 +27,7 @@ export default defineConfig({
   target: "es2022",
   platform: "neutral",
   removeNodeProtocol: false,
-  external: [/^node:/, "better-sqlite3", "pg", "vitest", /^@langchain\//, "langchain", "@openai/agents", "ai", "@anthropic-ai/claude-agent-sdk", "@opentelemetry/api", /^@viewportai\/core/],
+  external: [/^node:/, "better-sqlite3", "pg", "vitest", /^@langchain\//, "langchain", "@openai/agents", "@openai/agents-core", "ai", "@anthropic-ai/claude-agent-sdk", "@opentelemetry/api", /^@viewportai\/core/],
   onSuccess: async () => {
     mkdirSync("schemas", { recursive: true });
     cpSync("../spec/schemas/hitl", "schemas", { recursive: true });

@@ -13,7 +13,7 @@ import hmac
 import re
 from typing import Any, Final, Literal, cast
 
-from viewportai.core import jcs
+from viewportai.core import derive_redact_key, jcs, redaction_marker
 
 
 def _key_bytes(key: bytes | str) -> bytes:
@@ -23,18 +23,6 @@ def _key_bytes(key: bytes | str) -> bytes:
 def hmac_sha256_hex(key: bytes | str, message: str) -> str:
     """HMAC-SHA256 (RFC 2104) of ``message`` (UTF-8), hex."""
     return hmac.new(_key_bytes(key), message.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-def derive_redact_key(master: bytes | str, tenant: str | None) -> bytes:
-    """The per-tenant redaction key derived from a master key (F2): HMAC-SHA256(master, "viewport.hitl.redact:" + tag),
-    tag ``t:<tenant>`` or ``none``. Nothing is stored."""
-    tag = "none" if tenant is None else f"t:{tenant}"
-    return hmac.new(_key_bytes(master), f"viewport.hitl.redact:{tag}".encode(), hashlib.sha256).digest()
-
-
-def redaction_marker(value: str, key: bytes | str) -> str:
-    """The marker for one masked value: ``[redacted hmac:<first 12 hex of HMAC-SHA256(key, value)>]``."""
-    return f"[redacted hmac:{hmac_sha256_hex(key, value)[:12]}]"
 
 
 SECRET_KEYS: Final[tuple[str, ...]] = (

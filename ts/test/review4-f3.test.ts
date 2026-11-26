@@ -129,4 +129,21 @@ describe("clearPendingHistory: the operator remedy for pending history (review r
     for await (const r of store.receipts.read()) kinds.push(`${r.kind}:${(r as { action?: unknown }).action ?? ""}`);
     expect(kinds).toContain("operator_action:history.clear_pending");
   });
+
+  it("refuses explicit scopes outside the caller's tenant (round 6 low)", async () => {
+    const store = new Outage();
+    const gate = new Gate(policy, { store, clock: new FakeClock(), receipts: true });
+    for (const scopes of [["acme|thread:t1"], ["-|thread:t1", "acme|thread:t1"], ["-|x|thread:t1"]])
+      await expect(gate.clearPendingHistory("orphan", { by: "x", scopes })).rejects.toMatchObject({
+        code: "hitl.tenant_mismatch",
+      });
+    await expect(
+      gate.clearPendingHistory("orphan", { by: "x", tenant: "acme", scopes: ["-|thread:t1"] }),
+    ).rejects.toMatchObject({ code: "hitl.tenant_mismatch" });
+    expect(await gate.clearPendingHistory("orphan", { by: "x", tenant: "acme", scopes: ["acme|thread:t1"] })).toBe(0);
+    const tenants: unknown[] = [];
+    for await (const r of store.receipts.read({ chain: "acme" } as never))
+      tenants.push((r as { tenant?: unknown }).tenant);
+    expect(tenants).toContain("acme");
+  });
 });

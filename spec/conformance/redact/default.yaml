@@ -7,6 +7,22 @@ key: "conformance-redaction-key-0001"
 keys: ["session_token", "security_token", "secret_key", "signing_key", "encryption_key", "master_key", "private_key_pem", "password", "passwd", "passphrase", "pin", "passcode", "otp", "cvv", "cvc", "secret", "client_secret", "api_key", "apikey", "x_api_key", "token", "access_token", "refresh_token", "id_token", "auth_token", "x_auth_token", "authorization", "proxy_authorization", "cookie", "set_cookie", "private_key", "aws_secret_access_key", "db_password"]
 suffixes: ["_password", "_secret", "_token"]
 cases:
+  - name: "schema walker: $ref and $defs with a cycle, anyOf Optional (Pydantic shape)"
+    args: {"card": {"number": "4111 1111", "holder": "Dana", "next": {"number": "5500", "holder": "Bo"}}, "pin": "1234", "note": "n"}
+    input_schema: {"type": "object", "$defs": {"Card": {"type": "object", "properties": {"number": {"type": "string", "format": "password", "writeOnly": true}, "holder": {"type": "string"}, "next": {"$ref": "#/$defs/Card"}}}}, "properties": {"card": {"$ref": "#/$defs/Card"}, "pin": {"anyOf": [{"type": "string", "writeOnly": true, "format": "password"}, {"type": "null"}]}, "note": {"type": "string"}}}
+    expect: {"card": {"number": "[redacted hmac:eea56a7ae9b6]", "holder": "Dana", "next": {"number": "[redacted hmac:b92bc101e7ff]", "holder": "Bo"}}, "pin": "[redacted hmac:5534286f45f7]", "note": "n"}
+  - name: "schema walker: additionalProperties, patternProperties, unevaluatedProperties"
+    args: {"env": {"DB_PASS": "x y", "MODE": "prod"}, "tokens": {"t_live": "abc", "name": "n"}, "rest": {"a": 1}}
+    input_schema: {"type": "object", "properties": {"env": {"type": "object", "additionalProperties": {"type": "string", "x-viewport-secret": true}}, "tokens": {"type": "object", "patternProperties": {"^t_": {"x-viewport-secret": true}}}, "rest": {"type": "object", "unevaluatedProperties": {"writeOnly": true}}}}
+    expect: {"env": {"DB_PASS": "[redacted hmac:1220193c66f9]", "MODE": "[redacted hmac:49363227a969]"}, "tokens": {"t_live": "[redacted hmac:9f844c58ab3a]", "name": "n"}, "rest": {"a": "[redacted hmac:ecd5b6317987]"}}
+  - name: "schema walker: items, prefixItems, contains"
+    args: {"pins": ["1", "2"], "pair": ["visible", "hidden"], "bag": [{"k": 1}, "s"]}
+    input_schema: {"type": "object", "properties": {"pins": {"type": "array", "items": {"format": "password"}}, "pair": {"type": "array", "prefixItems": [{"type": "string"}, {"x-viewport-secret": true}]}, "bag": {"type": "array", "contains": {"x-viewport-secret": true}}}}
+    expect: {"pins": ["[redacted hmac:ecd5b6317987]", "[redacted hmac:8eef010b3a4f]"], "pair": ["visible", "[redacted hmac:14f3ef599aa9]"], "bag": ["[redacted hmac:cbfd332befdd]", "[redacted hmac:800fcf78765a]"]}
+  - name: "schema walker: if/then/else, dependentSchemas, allOf, and an unresolvable remote $ref fails closed"
+    args: {"kind": "card", "num": "4111", "x": {"secretish": "s", "open": "o"}, "remote": {"a": 1}, "both": "b"}
+    input_schema: {"type": "object", "if": {"properties": {"kind": {"const": "card"}}}, "then": {"properties": {"num": {"x-viewport-secret": true}}}, "dependentSchemas": {"x": {"properties": {"both": {"writeOnly": true}}}}, "properties": {"x": {"allOf": [{"properties": {"secretish": {"x-viewport-secret": true}}}, {"properties": {"open": {"type": "string"}}}]}, "remote": {"$ref": "https://example.com/schemas/remote.json"}}}
+    expect: {"kind": "card", "num": "[redacted hmac:d2ee383dc7e9]", "x": {"secretish": "[redacted hmac:800fcf78765a]", "open": "o"}, "remote": "[redacted hmac:ac0c3f79dd5e]", "both": "[redacted hmac:7c4ae266d370]"}
   - name: "named key secrets in any casing; _key is not a suffix"
     args: {"Secret Key": "a b", "secretKey": "k1", "SECRET_KEY": "k2", "signingKey": "s", "encryption-key": "e", "masterKey": "m", "privateKeyPem": "-----x-----", "idempotency_key": "idem-1", "sort_key": "s1"}
     expect: {"Secret Key": "[redacted hmac:e91110c45f7f]", "secretKey": "[redacted hmac:a1db76056694]", "SECRET_KEY": "[redacted hmac:b31e64fc6cf1]", "signingKey": "[redacted hmac:800fcf78765a]", "encryption-key": "[redacted hmac:189003ec6af9]", "masterKey": "[redacted hmac:e3808015c4f8]", "privateKeyPem": "[redacted hmac:d267a308683b]", "idempotency_key": "idem-1", "sort_key": "s1"}

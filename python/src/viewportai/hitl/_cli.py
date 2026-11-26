@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 HELP = """viewport-hitl <command>
 
   check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
-  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
+  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]... [--schema input-schema.json]
   test [paths]                                               run tests: blocks and *.test.yaml
   receipts verify <file.jsonl|store.sqlite|postgres://...> [--chain TENANT] [--anchor sha256:...]
   pending --store <path|dsn> [paths]
@@ -41,7 +41,7 @@ HELP = """viewport-hitl <command>
   deny <approval_id> --store <path|dsn> [--by ID] [--message TEXT] [paths...]
   init --tools tools.json [--out policies/starter.yaml] [--force]
 
-Paths default to policies/."""
+Paths default to policies/."""  # noqa: E501 - the help text matches the TypeScript CLI line for line
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,10 +109,12 @@ def explain(
     actor: str | None = None,
     tenant: str | None = None,
     usage: Sequence[str] = (),
+    schema: str | None = None,
     io: Io = CONSOLE,
 ) -> int:
     """Print the decision trace for one action. Limit rules without ``--usage`` start from zero usage, so they are
-    decidable offline."""
+    decidable offline. Values the gate would mask never appear (the policy's ``secrets:``, the default secret rules
+    and, with ``--schema``, the tool schema's declared secrets; M7-1)."""
     policy = _load(paths, io)
     if policy is None:
         return 1
@@ -159,7 +161,17 @@ def explain(
     for r in policy.rules:
         if r.limit is not None and r.id not in used:
             used[r.id] = 0
-    io.out(policy.evaluate(action, {"usage": used, "grants": []}).explain())
+    input_schema: dict[str, Any] | None = None
+    if schema:
+        try:
+            parsed = json.loads(Path(schema).read_text("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("not a JSON object")
+            input_schema = cast("dict[str, Any]", parsed)
+        except (OSError, ValueError) as e:
+            io.err(f"--schema {schema}: {e}")
+            return 2
+    io.out(policy.evaluate(action, {"usage": used, "grants": []}, input_schema=input_schema).explain())
     return 0
 
 
@@ -370,6 +382,7 @@ def _parser() -> argparse.ArgumentParser:
         "--reason",
         "--message",
         "--out",
+        "--schema",
     ):
         p.add_argument(flag)
     p.add_argument("--context", action="append", default=[])
@@ -403,6 +416,7 @@ def run(argv: Sequence[str], io: Io = CONSOLE) -> int:
             actor=ns.actor,
             tenant=ns.tenant,
             usage=ns.usage,
+            schema=ns.schema,
             io=io,
         )
     if cmd == "test":

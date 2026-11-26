@@ -73,6 +73,7 @@ Returned by `gate.webhooks()` with a 4xx status, before any review is read.
 | `hitl.adapter_options` | Invalid adapter options |
 | `hitl.receipts_unavailable` | `receipts=True` on a store without receipts |
 | `hitl.unknown_execution` | `settle` with a key no consume recorded |
+| `hitl.tenant_mismatch` | `clearPendingHistory` / `clear_pending_history` with scopes outside the caller's tenant |
 | `hitl.read_only` | A write on a store opened read-only |
 | `hitl.gate_options` | Conflicting gate options (a `policy` and a `policy_resolver`) |
 | `hitl.not_found` | `cancel` of an approval that does not exist |

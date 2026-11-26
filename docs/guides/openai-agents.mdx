@@ -21,6 +21,11 @@ runs.
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#agent</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#agent</include>
 
+In Python, pass plain functions to `tools()` for full binding: the gate validates their args with the SDK's own
+schema and approves exactly the args that will run, defaults, coercion and validators included. A prebuilt
+`FunctionTool` is parsed inside the SDK, so it must be strict with no defaults (`hitl.adapter_unsupported`
+otherwise), and a transforming validator inside one runs on the approved args after approval.
+
 ## Run, suspend, resume
 
 `run(agent, input, gate=...)` runs the agent and settles each interruption from the gate. In wait mode (the default)

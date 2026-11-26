@@ -27,7 +27,7 @@ const gate = new Gate({
   // denied (hitl.policy_unavailable); the others are unaffected.
   policyResolver: (tenant) => join(import.meta.dirname, "policies", `${tenant}.yaml`),
   store: sqlite(DB),
-  redactKey: "store", // development only: production sets VIEWPORT_HITL_REDACT_KEY from a secret manager
+  redactKey: "store", // development only: production sets VIEWPORT_REDACT_KEY from a secret manager
   receipts: true, // one hash chain per tenant, in the store
   channels: [desk],
   clock: new FakeClock("2026-11-25T10:00:00Z"),

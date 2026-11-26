@@ -16,7 +16,8 @@
  */
 
 import type { Tool } from "@viewportai/core";
-import { jsonSchema, type ModelMessage, type Tool as SdkTool, tool as sdkTool, type ToolSet } from "ai";
+import { asSchema, jsonSchema, type ModelMessage, type Tool as SdkTool, tool as sdkTool, type ToolSet } from "ai";
+import { type JsonSchema, schemaOption, toolInputSchema } from "../gate/schema.js";
 import { type Action, type Authorization, type Gate, gatedBy, HitlError } from "../index.js";
 
 const ADAPTER = "ai-sdk";
@@ -72,6 +73,28 @@ const isCoreTool = (t: unknown): t is Tool =>
   typeof (t as Tool).name === "string" &&
   "input_schema" in (t as object) &&
   typeof (t as Tool).execute === "function";
+
+const schemas = new WeakMap<object, Promise<JsonSchema | undefined>>();
+
+/** The JSON Schema of a tool's input (H6-2): core `input_schema`, or the SDK tool's `inputSchema` through `asSchema`. */
+function schemaOfTool(t: unknown): Promise<JsonSchema | undefined> {
+  if ((typeof t !== "object" && typeof t !== "function") || t === null) return Promise.resolve(undefined);
+  let hit = schemas.get(t);
+  if (hit === undefined) {
+    hit = (async () => {
+      if (isCoreTool(t)) return toolInputSchema(((gatedBy(t)?.tool ?? t) as Tool).input_schema);
+      const s = (t as { inputSchema?: unknown }).inputSchema;
+      if (s === undefined || s === null) return undefined;
+      try {
+        return toolInputSchema(await asSchema(s as never).jsonSchema);
+      } catch {
+        return toolInputSchema(s);
+      }
+    })();
+    schemas.set(t, hit);
+  }
+  return hit;
+}
 
 const refusal = (auth: Authorization): string => auth.message || `Not approved: ${auth.status}`;
 
@@ -167,6 +190,7 @@ export function approval<const T extends Record<string, ToolInput>>(
           auth = await gate.redeem(buildAction({ name, key, args, toolCallId: opts.toolCallId }, options), {
             adapter: ADAPTER,
             scope,
+            ...schemaOption(await schemaOfTool(base)),
             ...(opts.abortSignal ? { signal: opts.abortSignal } : {}),
           });
         } catch (e) {
@@ -201,6 +225,7 @@ export function approval<const T extends Record<string, ToolInput>>(
         wait: false,
         adapter: ADAPTER,
         scope,
+        ...schemaOption(await schemaOfTool(out[toolCall.toolName])),
         // Hook mode: a denial is this call's outcome (emitted here); a grant is emitted by the execution wrapper.
         consume: false,
       });
@@ -301,7 +326,13 @@ export async function responses(
           { name: nameOf(call.toolName), key: call.toolName, args: call.input, toolCallId: call.toolCallId },
           options,
         ),
-        { wait: false, adapter: ADAPTER, scope: scopeOf, consume: false },
+        {
+          wait: false,
+          adapter: ADAPTER,
+          scope: scopeOf,
+          consume: false,
+          ...schemaOption(await schemaOfTool(set?.[call.toolName])),
+        },
       );
       response =
         auth.status === "pending"

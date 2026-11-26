@@ -7,7 +7,7 @@ import { answer, check, consoleIo, explain, init, pending, receiptsVerify, test 
 const HELP = `viewport-hitl <command>
 
   check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
-  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
+  explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]... [--schema input-schema.json]
   test [paths]                                               run tests: blocks and *.test.yaml
   receipts verify <file.jsonl|store.sqlite|postgres://...> [--chain TENANT] [--anchor sha256:...]
   pending --store <path|dsn> [paths]
@@ -31,6 +31,7 @@ async function main(argv: string[]): Promise<number> {
       usage: { type: "string", multiple: true },
       actor: { type: "string" },
       tenant: { type: "string" },
+      schema: { type: "string" },
       anchor: { type: "string" },
       chain: { type: "string" },
       store: { type: "string" },
@@ -60,6 +61,7 @@ async function main(argv: string[]): Promise<number> {
         ...(values.actor ? { actor: values.actor } : {}),
         ...(values.tenant ? { tenant: values.tenant } : {}),
         ...(values.usage ? { usage: values.usage } : {}),
+        ...(values.schema ? { schema: values.schema } : {}),
       });
     case "test":
       return test(positionals);

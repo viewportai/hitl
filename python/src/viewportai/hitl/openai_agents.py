@@ -20,9 +20,22 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, TypeAlias, TypedDict, TypeGuard, TypeVar, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Generic,
+    Literal,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from agents import (
     Agent,
@@ -36,10 +49,14 @@ from agents import (
     function_tool,
     tool_input_guardrail,
 )
+from agents.function_schema import function_schema
+from pydantic_core import to_jsonable_python
 from viewportai.core import Tool, ToolContext
 
+from ._digest import freeze_args
 from ._errors import HitlError
 from ._gate import gated_by
+from ._pydantic_args import with_secrets
 from ._types import Actor
 
 if TYPE_CHECKING:
@@ -171,17 +188,64 @@ def _from_core(inner: Tool[Any]) -> FunctionTool:
     )
 
 
-def _base_tool(t: object) -> FunctionTool:
+Parse: TypeAlias = Callable[[Any], Any]
+"""Raw tool args to the validated args the tool will run with, in JSON form (``SecretStr`` restored)."""
+
+
+def _function_parser(fn: Callable[..., Any]) -> Parse:
+    """The SDK's own schema for ``fn`` (``function_schema``): the gate binds the validated args (review H6-3)."""
+    model = function_schema(fn).params_pydantic_model
+
+    def parse(raw: Any) -> Any:  # noqa: ANN401 - args are any JSON
+        validated = model.model_validate(raw)
+        return with_secrets(to_jsonable_python(validated, bytes_mode="base64"), validated)
+
+    return parse
+
+
+def _schema_unbindable(schema: object) -> str | None:
+    """Why a prebuilt FunctionTool's schema cannot be bound to what executes, or None: defaults the SDK fills in, or
+    a non-strict object (extra keys) whose parse happens inside the SDK."""
+    if isinstance(schema, Mapping):
+        m = cast("Mapping[str, Any]", schema)
+        if "default" in m:
+            return "its schema has defaults"
+        if (m.get("type") == "object" or "properties" in m) and m.get("additionalProperties") is not False:
+            return "its schema is not strict (additionalProperties is not false)"
+        for v in m.values():
+            why = _schema_unbindable(v)
+            if why is not None:
+                return why
+    elif isinstance(schema, list):
+        for v in cast("list[object]", schema):
+            why = _schema_unbindable(v)
+            if why is not None:
+                return why
+    return None
+
+
+def _base_tool(t: object) -> tuple[FunctionTool, Parse | None]:
+    """The tool to gate and, for a plain function, how its args validate. A prebuilt FunctionTool parses inside the
+    SDK, so it is accepted only when its schema cannot change the args (strict, no defaults); pass plain functions to
+    bind defaults, coercion and validators (``hitl.adapter_unsupported`` otherwise)."""
     if isinstance(t, FunctionTool):
-        return t
+        why = _schema_unbindable(t.params_json_schema)
+        if why is not None or not t.strict_json_schema:
+            raise HitlError(
+                "hitl.adapter_unsupported",
+                f"tools(): the FunctionTool {t.name!r} parses its args inside the SDK and {why or 'is not strict'}, "
+                "so the gate cannot bind what it executes; pass the plain function instead",
+            )
+        return t, None
     mark = gated_by(t)
     if mark is not None:
-        return _from_core(mark.tool)
+        return _from_core(mark.tool), None
     if isinstance(t, Tool):
         core: Tool[Any] = t  # pyright: ignore[reportUnknownVariableType]
-        return _from_core(core)
+        return _from_core(core), None
     if callable(t):
-        return function_tool(t)
+        fn = cast("Callable[..., Any]", t)
+        return function_tool(fn), _function_parser(fn)
     raise HitlError(
         "hitl.adapter_options", f"tools() takes FunctionTools, core Tools or functions, got {type(t).__name__}"
     )
@@ -209,13 +273,40 @@ def tools(
         if isinstance(t, FunctionTool) and getattr(t, _GATED, None) is gate:
             out.append(t)
         else:
-            out.append(_gate_tool(gate, _base_tool(t), opts))
+            base, parse = _base_tool(t)
+            out.append(_gate_tool(gate, base, opts, parse))
     return out
 
 
-def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options) -> FunctionTool:
+_SCHEMAS: weakref.WeakKeyDictionary[Gate, dict[str, dict[str, Any]]] = weakref.WeakKeyDictionary()
+"""Gated tools' parameter schemas by gate and tool name: they declare secrets for masking (review H6-2)."""
+_PARSERS: weakref.WeakKeyDictionary[Gate, dict[str, Parse]] = weakref.WeakKeyDictionary()
+"""Plain-function tools' parsers by gate and tool name, so resumed interruptions digest like the tool (H6-3)."""
+
+
+def _bind(gate: Gate, name: str, args: Any) -> Any:  # noqa: ANN401 - args are any JSON
+    """The args the gate digests for a call to ``name``: the validated form for plain-function tools, else raw."""
+    parse = _PARSERS.get(gate, {}).get(name)
+    return parse(args) if parse is not None else args
+
+
+def _schema_of(gate: Gate, name: str) -> dict[str, Any] | None:
+    return _SCHEMAS.get(gate, {}).get(name)
+
+
+def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options, parse: Parse | None = None) -> FunctionTool:
+    schema: dict[str, Any] = dict(base.params_json_schema)
+    _SCHEMAS.setdefault(gate, {})[base.name] = schema
+    if parse is not None:
+        _PARSERS.setdefault(gate, {})[base.name] = parse
+    else:
+        _PARSERS.get(gate, {}).pop(base.name, None)
+
     def call_of(args: Any, call_id: str | None, context: RunContextWrapper[Any] | None) -> OpenAIToolCall:  # noqa: ANN401
-        return OpenAIToolCall(name=base.name, args=args, call_id=call_id, context=context)
+        # H6-3: plain-function tools are gated on the args they will run with (validated), not the raw arguments.
+        return OpenAIToolCall(
+            name=base.name, args=parse(args) if parse is not None else args, call_id=call_id, context=context
+        )
 
     async def needs_approval(ctx: RunContextWrapper[Any], args: dict[str, Any], call_id: str) -> bool:
         try:
@@ -227,6 +318,7 @@ def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options) -> FunctionTool:
                 scope=opts.scope_of(call),
                 consume=False,
                 sink=_silent,
+                secrets_schema=schema,
             )
         except Exception:
             return (
@@ -241,7 +333,12 @@ def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options) -> FunctionTool:
         try:
             call = call_of(_parse_args(tc.tool_arguments), tc.tool_call_id, tc)
             auth = await gate.authorize(
-                opts.action_of(call), wait=False, adapter=ADAPTER, scope=opts.scope_of(call), consume=False
+                opts.action_of(call),
+                wait=False,
+                adapter=ADAPTER,
+                scope=opts.scope_of(call),
+                consume=False,
+                secrets_schema=schema,
             )
         except Exception as e:
             return ToolGuardrailFunctionOutput.reject_content(_fail_text(e))
@@ -253,11 +350,26 @@ def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options) -> FunctionTool:
         try:
             # Redeem only: tampered args find no approval and are refused without asking anyone again.
             call = call_of(_parse_args(args), ctx.tool_call_id, ctx)
-            auth = await gate.redeem(opts.action_of(call), adapter=ADAPTER, scope=opts.scope_of(call))
+            auth = await gate.redeem(
+                opts.action_of(call), adapter=ADAPTER, scope=opts.scope_of(call), secrets_schema=schema
+            )
         except Exception as e:
             return _fail_text(e)
         if not auth.granted:
             return _refusal(auth)
+        # H6-3: the SDK validates the granted args again; that must leave them unchanged, or nobody approved them.
+        if parse is not None:
+            try:
+                stable = freeze_args(parse(auth.args)).args == auth.args
+            except Exception:
+                stable = False
+            if not stable:
+                unstable = HitlError(
+                    "hitl.args_unstable",
+                    f"Not approved: {base.name}'s input validation changes the approved args, so they cannot run",
+                )
+                await auth.failed(unstable)
+                return unstable.message
         stop = auth.keep_alive()
         try:
             result = await base.on_invoke_tool(ctx, json.dumps(auth.args))
@@ -324,6 +436,7 @@ async def _settle_interruptions(
     for item in interruptions:
         call = _item_call(item, context)
         try:
+            call = dataclasses.replace(call, args=_bind(gate, call.name, call.args))
             # A resumed state is client data: it may only redeem approvals that exist, never mint new requests.
             auth = await gate.authorize(
                 opts.action_of(call),
@@ -332,6 +445,7 @@ async def _settle_interruptions(
                 scope=opts.scope_of(call),
                 consume=False,
                 create=create,
+                secrets_schema=_schema_of(gate, call.name),
             )
         except Exception as e:
             state.reject(item, rejection_message=_fail_text(e))
