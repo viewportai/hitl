@@ -46,8 +46,8 @@ export function webhookHandler(
     if (!receiver) return json(404, { error: "not_found" });
     const declared = Number(request.headers.get("content-length") ?? "0");
     if (declared > maxBody) return json(413, { error: "too_large" });
-    const body = await request.text();
-    if (body.length > maxBody) return json(413, { error: "too_large" });
+    const body = await readBounded(request, maxBody);
+    if (body === null) return json(413, { error: "too_large" });
     const inbound: InboundRequest = {
       method: request.method,
       path: `/${segments.slice(idx + 1).join("/")}`.replace(/\/$/, ""),
@@ -79,7 +79,10 @@ export function webhookHandler(
       }
       const parsed: Inbound = await receiver.parse(verified);
       if ("reply" in parsed) return toResponse(parsed.reply);
-      const result = await deps.respond(parsed.approvalId, parsed.review, { via: "channel" });
+      const result = await deps.respond(parsed.approvalId, parsed.review, {
+        via: "channel",
+        ...(parsed.approver !== undefined ? { forApprover: parsed.approver } : {}),
+      });
       if (receiver.reply) return toResponse(await receiver.reply(result, verified));
       return json(result.status === "not_found" ? 404 : 200, {
         status: result.status,
@@ -116,6 +119,31 @@ export function statusDoc(a: Approval): ApprovalStatusDoc {
       satisfied: r.satisfied === true,
     })),
   };
+}
+
+/** The body as text, read as a stream and bounded in bytes (not UTF-16 units); null when it is larger. */
+async function readBounded(request: Request, maxBytes: number): Promise<string | null> {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
 }
 
 function json(status: number, body: unknown): Response {

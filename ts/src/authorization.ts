@@ -57,6 +57,11 @@ export class Authorization {
     return this.frozenArgs === undefined ? undefined : structuredClone(this.frozenArgs);
   }
 
+  /** True for refusals worth retrying later (`hitl.execution_in_progress`: the same call is executing elsewhere). */
+  get retryable(): boolean {
+    return this.code === "hitl.execution_in_progress";
+  }
+
   /** True only for allow, or an ask that ended approved. */
   get granted(): boolean {
     return this.status === "allowed" || this.status === "approved";

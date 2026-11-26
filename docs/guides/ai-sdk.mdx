@@ -13,10 +13,14 @@ Verified against ai 7.0.182. The example uses `MockLanguageModelV4`, so it runs 
 
 ## Spread approval() into the call
 
-`approval(gate, tools)` returns `{ tools, toolApproval }`: your tools with an execution-time check wrapped around
+`approval(gate, tools, { scope })` returns `{ tools, toolApproval }`: your tools with an execution-time check wrapped around
 each `execute`, and the call-level `toolApproval` function (tool-level `needsApproval` is deprecated in AI SDK 7).
 Allowed calls run, denied calls return the policy reason to the model as the tool result, and asks end the call with
 a `tool-approval-request` part.
+
+`scope` is required (a conversation or user id), unless an `action` hook sets the actor or tenant: tool call ids
+come from the client, so an approval is only ever redeemed inside the scope it was asked in. Without either,
+`approval()` throws `hitl.scope_required`.
 
 <include lang="ts" meta='title="main.ts"'>../../examples/ts/ai-sdk/main.ts#setup</include>
 

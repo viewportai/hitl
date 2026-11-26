@@ -6,6 +6,7 @@ import type {
   Conflict,
   Execution,
   GrantQuery,
+  HeldReservation,
   HistoryAppendOptions,
   HistoryEntry,
   HitlStore,
@@ -178,9 +179,16 @@ export class MemoryStore implements HitlStore {
     return { ok: true, id };
   }
 
-  async commit(id: string): Promise<void> {
+  async commit(id: string, _now?: number, held?: HeldReservation): Promise<void> {
     const u = this.usageLog.find((x) => x.id === id);
     if (u) u.state = "committed";
+    else if (held)
+      this.usageLog.push({ id, key: held.key, amount: held.amount, at: held.at, state: "committed", expiresAt: 0 });
+  }
+
+  async hold(id: string): Promise<void> {
+    const u = this.usageLog.find((x) => x.id === id && x.state === "reserved");
+    if (u) u.expiresAt = Number.POSITIVE_INFINITY;
   }
 
   async release(id: string): Promise<void> {
@@ -205,6 +213,19 @@ export class MemoryStore implements HitlStore {
   async getExecution(key: string): Promise<Execution | null> {
     const e = this.executions.get(key);
     return e ? clone(e) : null;
+  }
+
+  async takeoverExecution(
+    key: string,
+    expectedOwner: string | null,
+    owner: string,
+    leaseUntil: number,
+  ): Promise<Execution | null> {
+    const e = this.executions.get(key);
+    if (e?.status !== "consumed" || (e.owner ?? null) !== expectedOwner) return null;
+    const next = { ...e, owner, lease_until: leaseUntil };
+    this.executions.set(key, next);
+    return clone(next);
   }
 
   async settleExecution(

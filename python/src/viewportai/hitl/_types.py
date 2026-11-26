@@ -89,12 +89,22 @@ class Action(Wire):
 
 
 class Requirement(Wire):
-    """One approver that must approve, ``quorum`` distinct people strong, for one rule."""
+    """One approver that must approve, ``quorum`` distinct people strong. Rules routed to the same approver merge into
+    one requirement (H2): ``rule`` is the first, ``rules`` lists them all."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"rules"})
 
     rule: str
     approver: str
     quorum: int = 1
     satisfied: bool = False
+    rules: tuple[str, ...] | None = None
+    """Every rule routed to this approver (absent: just ``rule``)."""
+
+
+def requirement_rules(r: Requirement) -> tuple[str, ...]:
+    """Every rule a requirement stands for."""
+    return r.rules if r.rules is not None else (r.rule,)
 
 
 class GrantSpec(Wire):
@@ -110,29 +120,44 @@ class GrantSpec(Wire):
 
 
 _REVIEW_OPTIONAL: Final = frozenset(
-    {"at", "reason", "message", "edited_args", "remember", "decided_via", "edit_digest", "eligible_for"}
+    {
+        "at",
+        "reason",
+        "message",
+        "edited_args",
+        "remember",
+        "decided_via",
+        "edit_digest",
+        "eligible_for",
+        "identity",
+        "for_approver",
+    }
 )
 
 
 class ReviewInput(Wire):
     """What a caller writes when answering: ``hitl.approve(by="slack:U1")``. The gate fills ``id`` (generated) and
-    ``digest`` (the approval's current digest) when they are absent."""
+    ``digest`` (the approval's current digest) when they are absent.
 
-    _omit_none: ClassVar[frozenset[str]] = _REVIEW_OPTIONAL | {"id", "by", "digest"}
+    Only ``id``, ``answer``, ``by``, ``reason``, ``message``, ``edited_args``, ``remember`` and ``digest`` are read.
+    Server-owned fields (``decided_via``, ``eligible_for``, ``edit_digest``, ``at``) and anything else are ignored:
+    ``decided_via`` comes only from ``respond(via=...)`` or ``trusted=True``."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset(
+        {"id", "by", "digest", "reason", "message", "edited_args", "remember"}
+    )
 
     answer: Answer
     id: str | None = None
     by: str | None = None
     digest: str | None = None
-    at: str | None = None
     reason: str | None = None
     message: str | None = None
     """Returned to the model on deny."""
     edited_args: Any = None
     remember: GrantSpec | None = None
-    decided_via: DecidedVia | None = None
-    edit_digest: str | None = None
-    eligible_for: tuple[str, ...] | None = None
 
 
 class Review(Wire):
@@ -157,6 +182,10 @@ class Review(Wire):
     """Set by the gate on an approve with edits: the digest of the edited action this review produced."""
     eligible_for: tuple[str, ...] | None = None
     """Set by the gate when a host reviewer decided membership: the approvers this review counts for."""
+    identity: str | None = None
+    """Set by the gate: the person behind ``by`` from the identities resolver, when it differs from ``by`` (H2)."""
+    for_approver: str | None = None
+    """Set by the gate for reviews that may count only for one approver (a signed web link's ``approver`` claim)."""
 
 
 class Delivered(Wire):
@@ -247,6 +276,13 @@ class Approval(Wire):
         return Approval.model_validate(data)
 
 
+class GrantRequirement(Wire):
+    """One ``{rule, approver}`` pair a grant covers."""
+
+    rule: str
+    approver: str
+
+
 class Grant(Wire):
     """A remembered approval ("always allow" in a scope), revocable, partitioned by tenant."""
 
@@ -258,6 +294,9 @@ class Grant(Wire):
     match: GrantMatch
     action_digest: str | None = None
     approval_id: str
+    requirements: tuple[GrantRequirement, ...] | None = None
+    """The requirements the creating approval satisfied (H1). A grant turns an ask into allow only when every
+    requirement of the new decision is in this set (same rule id and approver); a grant without it never applies."""
     created_at: str
     expires_at: str
     revoked_at: str | None = None
@@ -275,6 +314,16 @@ class ExecutionAction(Wire):
     tenant: str | None = None
 
 
+class HeldReservation(Wire):
+    """What an execution remembers of each reservation, so settle can commit it even if the row was cleaned (M1)."""
+
+    id: str
+    key: str
+    amount: float
+    at: float
+    """Epoch ms the usage counts at."""
+
+
 class ExecutionHistory(Wire):
     """Invariant history to append at settle: the scopes and the projected event (``ok`` is added then)."""
 
@@ -285,7 +334,9 @@ class ExecutionHistory(Wire):
 class Execution(Wire):
     """One consumed execution (DESIGN D1): what was granted under an execution key and how it settled."""
 
-    _omit_none: ClassVar[frozenset[str]] = frozenset({"ok", "error_type", "settled_at"})
+    _omit_none: ClassVar[frozenset[str]] = frozenset(
+        {"ok", "error_type", "settled_at", "owner", "lease_until", "reentrant", "held"}
+    )
 
     key: str
     approval_id: str | None = None
@@ -293,7 +344,15 @@ class Execution(Wire):
     """Digest of the action granted under this key (a re-entry must present the same)."""
     reservations: tuple[str, ...] = ()
     """Limit reservations to commit (ok) or release (failed) at settle."""
+    held: tuple[HeldReservation, ...] | None = None
+    """The same reservations with what they reserved, to commit even after their row was cleaned (M1)."""
     status: Literal["consumed", "settled"]
+    owner: str | None = None
+    """The consume holding it (C1): a random id, replaced by a takeover after ``lease_until``."""
+    lease_until: float | None = None
+    """Epoch ms on the gate's clock until which ``owner`` holds a non-re-entrant key."""
+    reentrant: bool | None = None
+    """True for a host-passed execution key: a consume with the same key and action re-grants while unsettled."""
     ok: bool | None = None
     error_type: str | None = None
     consumed_at: str
@@ -337,8 +396,10 @@ __all__ = [
     "ExecutionHistory",
     "Grant",
     "GrantMatch",
+    "GrantRequirement",
     "GrantScope",
     "GrantSpec",
+    "HeldReservation",
     "OnTimeout",
     "Requirement",
     "Review",
@@ -346,4 +407,5 @@ __all__ = [
     "Wire",
     "as_action",
     "is_terminal",
+    "requirement_rules",
 ]

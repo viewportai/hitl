@@ -36,6 +36,7 @@ import { parseInvariants } from "../src/invariants/schema.js";
 import { normalizeDocument } from "../src/policy/normalize.js";
 import { Policy } from "../src/policy/policy.js";
 import { digestReceipt, type Receipt, seal, verifyReceipts } from "../src/receipts/chain.js";
+import { redactSecrets, SECRET_KEYS } from "../src/redact.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { Action, Approval, Grant, Review } from "../src/types.js";
 
@@ -56,15 +57,18 @@ const record = (file: string, name: string, fields: Doc) => results.push({ file,
 const list = (v: unknown): Doc[] => (Array.isArray(v) ? (v as Doc[]) : []);
 const json = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
-function policyOf(spec: unknown): Policy {
+/** `overlays: { <tenant>: document | [documents] }` load as tenant overlays (`policies/tenants/<tenant>/`). */
+function policyOf(spec: unknown, overlays?: unknown): Policy {
   const docs = (Array.isArray(spec) ? spec : [spec]).map((d) => normalizeDocument(d));
+  for (const [tenant, o] of Object.entries((overlays ?? {}) as Record<string, unknown>))
+    for (const d of Array.isArray(o) ? o : [o]) docs.push(normalizeDocument(d, { tenant }));
   return Policy.fromDocuments(docs);
 }
 
 describe("policy-eval vectors", () => {
   for (const { file, doc } of read("policy-eval")) {
     describe(file, () => {
-      const policy = policyOf(doc.policy);
+      const policy = policyOf(doc.policy, doc.overlays);
       for (const c of list(doc.cases)) {
         it(String(c.name), () => {
           const facts = (c.facts ?? {}) as Doc;
@@ -108,7 +112,7 @@ describe("policy-invalid vectors", () => {
       it(String(c.name), () => {
         let err: unknown;
         try {
-          policyOf(c.policy);
+          policyOf(c.policy, c.overlays);
         } catch (e) {
           err = e;
         }
@@ -127,10 +131,17 @@ describe("digest vectors", () => {
     for (const c of list(doc.cases)) {
       it(String(c.name), () => {
         const out: Doc = {};
+        if (typeof c.args_json === "string") c.args = JSON.parse(c.args_json);
         if (c.args !== undefined) {
-          const f = freezeArgs(c.args);
-          out.args_jcs = f.text;
-          out.args_digest = f.digest;
+          try {
+            const f = freezeArgs(c.args);
+            out.args_jcs = f.text;
+            out.args_digest = f.digest;
+          } catch (e) {
+            out.error = (e as { code?: string }).code;
+          }
+          if (c.expect_error !== undefined) expect(out.error).toBe(c.expect_error);
+          else expect(out.error).toBeUndefined();
         }
         if (c.action !== undefined) {
           const action = c.action as Action;
@@ -342,6 +353,19 @@ describe("signatures vectors", () => {
   }
 });
 
+describe("redact vectors", () => {
+  for (const { file, doc } of read("redact")) {
+    it(`${file}: key list`, () => expect(doc.keys).toEqual([...SECRET_KEYS]));
+    for (const c of list(doc.cases)) {
+      it(String(c.name), () => {
+        const redacted = redactSecrets(c.args);
+        record(file, String(c.name), { redacted });
+        expect(redacted).toEqual(c.expect);
+      });
+    }
+  }
+});
+
 describe("invariants vectors", () => {
   const T0 = Date.UTC(2026, 10, 25, 9, 0, 0);
   for (const { file, doc } of read("invariants", coreRoot)) {
@@ -469,6 +493,7 @@ describe("durable vectors (core crash harness)", async () => {
           const a = await g.authorize(step.action as Action, {
             wait: false,
             ...(typeof step.key === "string" ? { executionKey: step.key } : {}),
+            ...(typeof step.adapter === "string" ? { adapter: step.adapter } : {}),
           });
           return done({
             status: a.status,

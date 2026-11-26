@@ -443,8 +443,8 @@ async def test_scorers() -> None:
 async def test_identities_and_self_approval() -> None:
     policy = {"approvers": {"ops": {"channel": "inbox"}}, "rules": {"x": {"ask": "x", "approver": "ops"}}}
 
-    async def by_function(p: str) -> str | None:
-        return "person:dana" if p in ("inbox:dana", "user:dana") else None
+    async def by_function(p: str) -> str:
+        return "person:dana" if p in ("inbox:dana", "user:dana") else p
 
     for resolver in ({"inbox:dana": "person:dana", "user:dana": "person:dana"}, by_function):
         gate, _ = gate_with(policy, channels=[Inbox()], mode="suspend", identities=resolver)
@@ -460,7 +460,9 @@ async def test_identities_and_self_approval() -> None:
     gate, _ = gate_with(policy, channels=[Inbox()], mode="suspend", identities=broken)
     a = await gate.authorize({"tool": "x", "call_id": "1", "actor": {"id": "user:dana"}})
     assert a.approval is not None
-    assert (await gate.respond(a.approval.id, hitl.approve(by="inbox:bob"))).status == "accepted"
+    # A failing resolver never falls back to raw ids (review H4).
+    r = await gate.respond(a.approval.id, hitl.approve(by="inbox:bob"))
+    assert (r.status, r.code) == ("rejected", "hitl.identity_unavailable")
 
 
 async def test_redact_and_deny_message_hooks(caplog: pytest.LogCaptureFixture) -> None:

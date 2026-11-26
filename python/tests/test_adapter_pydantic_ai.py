@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic_ai import (
@@ -85,7 +85,7 @@ class World:
     ) -> Agent[None, str | DeferredToolRequests]:
         return Agent(
             scripted(*calls),
-            toolsets=[pai.toolset(self.gate, self.tools(), **opts)],
+            toolsets=[pai.toolset(self.gate, self.tools(), **cast("dict[str, Any]", {"scope": SCOPE} | opts))],
             output_type=[str, DeferredToolRequests],
         )
 
@@ -94,6 +94,8 @@ class World:
 def world() -> World:
     return World()
 
+
+SCOPE = "conv-0"
 
 REFUND_900 = [("issue_refund", {"order_id": "A-1", "amount": 900}, "call_1")]
 
@@ -124,16 +126,16 @@ async def test_ask_defers_then_runs_once_after_approval(world: World) -> None:
     assert meta["rules"] == ["large-refunds"]
     approval = await world.gate.get(aid)
     assert approval is not None
-    assert approval.idempotency_key.startswith("pydantic-ai:-:call_1:")
+    assert approval.idempotency_key.startswith("pydantic-ai:conv-0:call_1:")
     assert world.ran == []
 
     # Not decided yet: nothing to resume with.
-    early = await pai.results(world.gate, r1.output)
+    early = await pai.results(world.gate, r1.output, scope=SCOPE)
     assert early.approvals == {}
     assert r1.output.remaining(early) is not None
 
     await world.gate.respond(aid, hitl.approve(by="inbox:dana"))
-    decided = await pai.results(world.gate, r1.output)
+    decided = await pai.results(world.gate, r1.output, scope=SCOPE)
     assert decided.approvals == {"call_1": ToolApproved()}
     r2 = await agent.run(message_history=r1.all_messages(), deferred_tool_results=decided)
     assert r2.output == "done"
@@ -150,7 +152,7 @@ async def test_ask_then_deny_sends_the_reviewers_message(world: World) -> None:
     assert isinstance(r1.output, DeferredToolRequests)
     aid = r1.output.metadata["call_1"]["viewport_approval_id"]
     await world.gate.respond(aid, hitl.deny(by="inbox:dana", message="Amount looks wrong"))
-    decided = await pai.results(world.gate, r1.output)
+    decided = await pai.results(world.gate, r1.output, scope=SCOPE)
     assert decided.approvals == {"call_1": ToolDenied("Amount looks wrong")}
     r2 = await agent.run(message_history=r1.all_messages(), deferred_tool_results=decided)
     assert world.ran == []
@@ -163,7 +165,7 @@ async def test_edits_come_from_the_store(world: World) -> None:
     assert isinstance(r1.output, DeferredToolRequests)
     aid = r1.output.metadata["call_1"]["viewport_approval_id"]
     await world.gate.respond(aid, hitl.approve(by="inbox:dana", edited_args={"order_id": "A-1", "amount": 300}))
-    decided = await pai.results(world.gate, r1.output)
+    decided = await pai.results(world.gate, r1.output, scope=SCOPE)
     await agent.run(message_history=r1.all_messages(), deferred_tool_results=decided)
     assert world.ran == [{"order_id": "A-1", "amount": 300.0}]
 
@@ -213,13 +215,13 @@ async def test_a_consumed_approval_cannot_be_replayed(world: World) -> None:
     assert isinstance(r1.output, DeferredToolRequests)
     aid = r1.output.metadata["call_1"]["viewport_approval_id"]
     await world.gate.respond(aid, hitl.approve(by="inbox:dana"))
-    decided = await pai.results(world.gate, r1.output)
+    decided = await pai.results(world.gate, r1.output, scope=SCOPE)
     await agent.run(message_history=r1.all_messages(), deferred_tool_results=decided)
     replay = await agent.run(message_history=r1.all_messages(), deferred_tool_results=decided)
     assert world.ran == [{"order_id": "A-1", "amount": 900.0}]
     assert any("already used" in str(c) for c in tool_returns(replay.all_messages()))
     # results() for a consumed approval still reports it granted; redeeming is what refuses it.
-    again = await pai.results(world.gate, r1.output)
+    again = await pai.results(world.gate, r1.output, scope=SCOPE)
     assert list(again.approvals) == ["call_1"]
 
 
@@ -244,7 +246,7 @@ async def test_gate_errors_fail_closed(world: World, monkeypatch: pytest.MonkeyP
         raise hitl.HitlError("hitl.contention", "x")
 
     monkeypatch.setattr(world.gate, "authorize", boom)
-    decided = await pai.results(world.gate, r1.output)
+    decided = await pai.results(world.gate, r1.output, scope=SCOPE)
     assert decided.approvals == {"call_1": ToolDenied("Not approved: hitl.contention")}
     result = await world.agent([("issue_refund", {"order_id": "A-2", "amount": 1}, "call_2")]).run("x")
     assert "Not approved: hitl.contention" in str(result.all_messages())
@@ -258,7 +260,9 @@ async def test_tool_failures_release_and_propagate(world: World) -> None:
         """Charge."""
         raise RuntimeError("payments down")
 
-    agent: Agent[None, str] = Agent(scripted([("charge", {"n": 1}, "c1")]), toolsets=[pai.toolset(gate, [charge])])
+    agent: Agent[None, str] = Agent(
+        scripted([("charge", {"n": 1}, "c1")]), toolsets=[pai.toolset(gate, [charge], scope=SCOPE)]
+    )
     with pytest.raises(RuntimeError, match="payments down"):
         await agent.run("x")
 
@@ -282,21 +286,23 @@ async def test_core_tools_toolsets_and_gate_functions(world: World) -> None:
         scripted(
             [("lookup_order", {"order_id": "A-1"}, "c0"), ("issue_refund", {"order_id": "A-1", "amount": 900}, "c1")]
         ),
-        toolsets=[pai.toolset(world.gate, [lookup_order, issue_refund])],
+        toolsets=[pai.toolset(world.gate, [lookup_order, issue_refund], scope=SCOPE)],
         output_type=[str, DeferredToolRequests],
     )
     r1 = await agent.run("go")
     assert lookups == ["A-1"]
     assert isinstance(r1.output, DeferredToolRequests)
     await world.gate.respond(r1.output.metadata["c1"]["viewport_approval_id"], hitl.approve(by="inbox:dana"))
-    await agent.run(message_history=r1.all_messages(), deferred_tool_results=await pai.results(world.gate, r1.output))
+    await agent.run(
+        message_history=r1.all_messages(), deferred_tool_results=await pai.results(world.gate, r1.output, scope=SCOPE)
+    )
     assert world.ran == [{"order_id": "A-1", "amount": 900}]
     assert len(world.inbox.requests) == 1
 
-    wrapped = pai.toolset(world.gate, FunctionToolset(world.tools()))
+    wrapped = pai.toolset(world.gate, FunctionToolset(world.tools()), scope=SCOPE)
     assert isinstance(wrapped, pai.GatedToolset)
     with pytest.raises(hitl.HitlError):
-        pai.toolset(world.gate, [42])  # type: ignore[list-item]
+        pai.toolset(world.gate, [42], scope=SCOPE)  # type: ignore[list-item]
 
 
 async def test_action_fields_and_scope(world: World) -> None:
@@ -326,10 +332,32 @@ async def test_results_can_wait_for_decisions(world: World) -> None:
     r1 = await agent.run("refund")
     assert isinstance(r1.output, DeferredToolRequests)
     requests = r1.output
-    task = asyncio.create_task(pai.results(world.gate, requests, wait=True))
+    task = asyncio.create_task(pai.results(world.gate, requests, scope=SCOPE, wait=True))
     # Let the waiter subscribe to the store first: under a FakeClock a decision recorded between its first load and
     # its subscription is only seen on the next poll, which a FakeClock never reaches.
     for _ in range(50):
         await asyncio.sleep(0)
     await world.gate.respond(requests.metadata["call_1"]["viewport_approval_id"], hitl.approve(by="inbox:dana"))
     assert (await task).approvals == {"call_1": ToolApproved()}
+
+
+async def test_a_scope_or_an_action_hook_is_required(world: World) -> None:
+    """Review M4: tool call ids come from the client, so approvals are keyed by a scope the host owns."""
+    with pytest.raises(hitl.HitlError) as e:
+        pai.toolset(world.gate, world.tools())
+    assert e.value.code == "hitl.scope_required"
+    assert isinstance(pai.toolset(world.gate, world.tools(), action=lambda c: {"tenant": "acme"}), pai.GatedToolset)
+    first = world.agent(REFUND_900, scope="conv-a")
+    second = world.agent(REFUND_900, scope="conv-b")
+    r1 = await first.run("refund")
+    r2 = await second.run("refund")
+    assert isinstance(r1.output, DeferredToolRequests) and isinstance(r2.output, DeferredToolRequests)
+    a1 = r1.output.metadata["call_1"]["viewport_approval_id"]
+    a2 = r2.output.metadata["call_1"]["viewport_approval_id"]
+    assert a1 != a2, "two conversations with the same tool call id never share an approval"
+    await world.gate.respond(a1, hitl.approve(by="inbox:dana"))
+    tools = pai.toolset(world.gate, world.tools(), scope="conv-a")
+    assert (await pai.results(world.gate, r1.output, toolset=tools)).approvals == {"call_1": ToolApproved()}
+    assert (await pai.results(world.gate, r2.output, scope="conv-b")).approvals == {}
+    with pytest.raises(hitl.HitlError):
+        await pai.results(world.gate, r1.output)

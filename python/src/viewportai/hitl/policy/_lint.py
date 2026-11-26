@@ -72,6 +72,7 @@ def lint_policy(
     channels: Sequence[str] | None = None,
     code_approvers: Sequence[str] = (),
     tools: Sequence[ToolSpec] | None = None,
+    channel_kinds: Mapping[str, str] | None = None,
 ) -> list[LintFinding]:
     """Fail-open timeouts, allows a deny fully covers, unreachable approvers, ``default: allow``, uncovered tools and
     conditions on args no tool has."""
@@ -82,6 +83,23 @@ def lint_policy(
                 "warning", "default_allow", "default", "default: allow lets every unmentioned tool run; prefer deny"
             )
         )
+    for a in policy.approvers.values():
+        kind = (channel_kinds or {}).get(a.channel) or ("webhook" if a.channel == "webhook" else None)
+        if kind == "webhook" and (a.quorum or 1) > 1 and not a.members:
+            out.append(
+                LintFinding(
+                    level="warning",
+                    code="hitl.shared_secret_quorum",
+                    path=f"approvers.{a.name}.quorum",
+                    message=(
+                        f'quorum {a.quorum} on webhook channel "{a.channel}": one shared secret is one identity, so a '
+                        "holder of it can supply every approval; use members, or a channel that authenticates people"
+                    ),
+                    file=a.source.file if a.source else None,
+                    line=a.source.line if a.source else None,
+                    column=a.source.column if a.source else None,
+                )
+            )
     denies = [r for r in policy.rules if r.effect == "deny" and _unconditional(r)]
     for r in policy.rules:
         on_timeout = r.on_timeout or next(

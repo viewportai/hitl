@@ -40,7 +40,7 @@ cases:
       - { gate: D, do: authorize, action: { tool: deploy, call_id: d1 }, key: k2, expect: { status: denied, code: hitl.already_used } }
       - { gate: D, do: settle, key: k1, ok: true, expect: { changed: true } }
     expect: { usage: { send-budget: 0 }, executed: [{ ok: true, execution_key: k1 }] }
-  - name: unsettled executions are released by sweep after the reservation TTL
+  - name: unsettled executions are committed by sweep after the reservation TTL (fail closed, M1)
     steps:
       - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: k1, expect: { status: allowed } }
       - { do: advance, by: 899999ms }
@@ -48,4 +48,27 @@ cases:
       - { do: advance, by: 1ms }
       - { gate: B, do: sweep, expect: { count: 1 } }
       - { gate: C, do: settle, key: k1, ok: true, expect: { changed: false } }
-    expect: { usage: { send-budget: 0 }, executed: [{ ok: false, error_type: hitl.unsettled, execution_key: k1 }] }
+    expect: { usage: { send-budget: 1 }, executed: [{ ok: false, error_type: hitl.unsettled, execution_key: k1 }] }
+  - name: an unsettled execution's usage outlives the reservation TTL; a late ok settle commits once (M1)
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: k1, expect: { status: allowed } }
+      - { do: advance, by: 20m }
+      - { gate: B, do: authorize, action: { tool: send, call_id: c2 }, key: k2, expect: { status: allowed } }
+      - { gate: B, do: authorize, action: { tool: send, call_id: c3 }, key: k3, expect: { status: pending } }
+      - { gate: C, do: settle, key: k1, ok: true, expect: { changed: true } }
+      - { gate: C, do: settle, key: k2, ok: true, expect: { changed: true } }
+    expect: { usage: { send-budget: 2 }, executed: [{ ok: true, execution_key: k1 }, { ok: true, execution_key: k2 }] }
+  - name: a derived key is leased, then taken over once after the lease (C1)
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, adapter: x, expect: { status: allowed, consumed: true } }
+      - { gate: B, do: authorize, action: { tool: send, call_id: c1 }, adapter: x, expect: { status: denied, code: hitl.execution_in_progress } }
+      - { do: advance, by: 5m }
+      - { gate: C, do: authorize, action: { tool: send, call_id: c1 }, adapter: x, expect: { status: allowed, consumed: true } }
+      - { gate: D, do: authorize, action: { tool: send, call_id: c1 }, adapter: x, expect: { status: denied, code: hitl.execution_in_progress } }
+    expect: { usage: { send-budget: 1 }, executed: [] }
+  - name: a host-passed key stays re-entrant while unsettled (C1)
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: wf1:step1, expect: { status: allowed, consumed: true } }
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: wf1:step1, expect: { status: allowed, consumed: true } }
+      - { gate: B, do: settle, key: wf1:step1, ok: true, expect: { changed: true } }
+    expect: { usage: { send-budget: 1 }, executed: [{ ok: true, execution_key: "wf1:step1" }] }

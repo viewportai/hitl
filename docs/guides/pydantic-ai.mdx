@@ -13,9 +13,13 @@ The example uses a `FunctionModel`, so it runs with no key.
 
 ## Wrap the tools in a toolset
 
-`hitl.pydantic_ai.toolset(gate, tools)` takes functions, Pydantic AI tools, `@gate` functions or a whole toolset
-(an MCP server, a `FunctionToolset`). Give the agent `output_type=[..., DeferredToolRequests]` so a pending approval
-ends the run instead of failing it.
+`hitl.pydantic_ai.toolset(gate, tools, scope=...)` takes functions, Pydantic AI tools, `@gate` functions or a whole
+toolset (an MCP server, a `FunctionToolset`). Give the agent `output_type=[..., DeferredToolRequests]` so a pending
+approval ends the run instead of failing it.
+
+`scope` is required (a conversation or user id, or a function of the call), unless an `action` hook sets the actor or
+tenant: tool call ids come from the model's client, so an approval is only ever redeemed inside the scope it was asked
+in. Without either, `toolset()` raises `hitl.scope_required`.
 
 <include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#agent</include>
 
@@ -26,9 +30,10 @@ Pydantic AI's `ApprovalRequired`, so the run ends with `DeferredToolRequests`.
 
 ## Resume
 
-`hitl.pydantic_ai.results(gate, requests)` builds `DeferredToolResults` from the gate's store: `ToolApproved()` for
-granted calls, `ToolDenied(message)` for refused ones, nothing for calls still pending (`wait=True` waits instead).
-The next run redeems each approval right before the function runs.
+`hitl.pydantic_ai.results(gate, requests, toolset=tools)` builds `DeferredToolResults` from the gate's store, with
+the toolset's scope and action hook: `ToolApproved()` for granted calls, `ToolDenied(message)` for refused ones,
+nothing for calls still pending (`wait=True` waits instead). The next run redeems each approval right before the
+function runs.
 
 <include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#resume</include>
 

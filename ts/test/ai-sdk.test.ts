@@ -62,7 +62,7 @@ function setup() {
       return "deleted";
     },
   });
-  const settings = approval(gate, { issue_refund, delete_user });
+  const settings = approval(gate, { issue_refund, delete_user }, { scope: "conv-1" });
   return { gate, store, ch, ran, settings };
 }
 
@@ -207,8 +207,8 @@ describe("ai-sdk approval()", () => {
         return "refunded";
       },
     });
-    const settings = approval(gate, { issueRefund });
-    expect(approval(gate, settings.tools).tools.issueRefund).toBe(settings.tools.issueRefund);
+    const settings = approval(gate, { issueRefund }, { scope: "conv-1" });
+    expect(approval(gate, settings.tools, { scope: "conv-1" }).tools.issueRefund).toBe(settings.tools.issueRefund);
     const first = await turn(settings, user, [callStep("issueRefund", { order_id: "A-1", amount: 900 })]);
     await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
     await turn(settings, await responses(gate, first.messages, settings), [textStep("done")]);
@@ -238,9 +238,37 @@ describe("ai-sdk approval()", () => {
     const s = approval(
       gate,
       { web: { type: "provider", id: "x.web", args: {}, inputSchema: z.object({}) } as never },
-      { secret: "s3cret", onWarning: (m) => warnings.push(m) },
+      { scope: "conv-1", secret: "s3cret", onWarning: (m) => warnings.push(m) },
     );
     expect(s.experimental_toolApprovalSecret).toBe("s3cret");
     expect(warnings[0]).toMatch(/provider-executed/);
+  });
+});
+
+describe("ai-sdk scope (review M4)", () => {
+  it("needs a scope or an action hook: tool call ids come from the client", () => {
+    const { gate } = setup();
+    expect(() => approval(gate, {})).toThrow(expect.objectContaining({ code: "hitl.scope_required" }));
+    expect(() => approval(gate, {}, { action: () => ({ actor: { id: "u1" } }) })).not.toThrow();
+  });
+
+  it("two conversations with the same tool call id never share an approval", async () => {
+    const { gate, ch } = setup();
+    const refund = tool({
+      inputSchema: z.object({ order_id: z.string(), amount: z.number() }),
+      execute: async () => "refunded",
+    });
+    const a = approval(gate, { issue_refund: refund }, { scope: "conv-a" });
+    const b = approval(gate, { issue_refund: refund }, { scope: "conv-b" });
+    const toolCall = { toolCallId: "call_1", toolName: "issue_refund", input: { order_id: "A-1", amount: 900 } };
+    await a.toolApproval({ toolCall });
+    await b.toolApproval({ toolCall });
+    expect(ch.requests).toHaveLength(2);
+    await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
+    const opts = { toolCallId: "call_1", messages: [] };
+    const execB = b.tools.issue_refund.execute as (x: unknown, o: unknown) => Promise<unknown>;
+    await expect(execB(toolCall.input, opts)).rejects.toThrow(/Waiting for approval|Not approved/);
+    const execA = a.tools.issue_refund.execute as (x: unknown, o: unknown) => Promise<unknown>;
+    expect(await execA(toolCall.input, opts)).toBe("refunded");
   });
 });

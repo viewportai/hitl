@@ -156,7 +156,6 @@ def _to_review(d: object, review_id: str) -> ReviewInput | str:
         answer=m["answer"],
         by=by,
         digest=digest,
-        decided_via="channel",
         reason=m["reason"] if isinstance(m.get("reason"), str) else None,
         message=m["message"] if isinstance(m.get("message"), str) else None,
         edited_args=m.get("edited_args") if m["answer"] == "approve" else None,

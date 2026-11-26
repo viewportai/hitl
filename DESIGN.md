@@ -1306,11 +1306,11 @@ settle is reachable by `execution_key` from any process.
 | Operation | Runs twice | Idempotency key |
 |---|---|---|
 | `authorize` (evaluate, create approval, deliver) | Same approval returned (`create_or_get`), deliveries recorded and not repeated, decision receipt may repeat (it records an evaluation, not an effect) | `<key or adapter:scope:call_id>:<action_digest>` |
-| `authorize(consume=True)` / `redeem` | Same granted `Authorization`, no second reservation, no single-use failure | `execution_key` (adapters derive `<adapter>:<scope>:<call_id>:<action_digest>`) |
+| `authorize(consume=True)` / `redeem` | With a host `execution_key` (a durable identity such as `<workflow_id>:<step_id>`, never client data): the same granted `Authorization`, no second reservation. With a key the gate derives (`<adapter>:<scope>:<call_id>:<action_digest>`): refused `hitl.execution_in_progress` (retryable) while the first consume's lease (`execution_lease`, default 5m) is live, then taken over by exactly one caller (CAS on owner). Settled keys: `hitl.already_used`. Keys are checked against the tenant | `execution_key` |
 | `settle` | No-op after the first; commit or release and the `executed` receipt happen once | `execution_key` |
 | `respond` | `duplicate`, never a second transition | `review.id` (Slack action id, `webhook-id`, link token id) |
 | `cancel` | Returns the terminal approval; no second transition | approval id + CAS `version` |
-| `sweep` | Expiry and unsettled-release transitions are CAS; a concurrent or repeated sweep changes nothing twice | approval id / execution key + `version` |
+| `sweep` | Expiry and takeover transitions are CAS; an overdue unsettled execution is settled once with its usage committed (fail closed) and `executed` ok false `hitl.unsettled`; a repeated sweep changes nothing | approval id / execution key + `version` |
 | Channel delivery | Skipped when a delivery for that channel is already recorded on the approval | approval id + channel name |
 | `on_decided` hooks | At-least-once within the process (retried with backoff on the injected clock, `hook_retry`; Python sync callers retry on a background loop after one inline attempt); hooks must be idempotent; the shipped resumers are (they send a wake-up, the decision is read from the store). A process crash between decision and hook loses the retry in v0.1; a durable outbox retried by `sweep()` is v0.2. Hosts that need it today call `sweep()` and resume from `pending`/`get` | approval id |
 | Grant creation (`remember`) | Stored once per review | `review.id` |
@@ -1328,7 +1328,7 @@ per tenant, so tenants never serialize on one append), with `receipts verify --c
 carry `tenant`. Tested with two tenants on one worker: different policies, independent chains that verify alone, no
 cross-tenant reads.
 
-- Decided (D1 build): when `adapter` and a call id are given, the gate derives the execution key
+- Superseded by review fix C1 (b7362c9): derived keys are leased, not re-entrant; only host keys are. Original D1 note: when `adapter` and a call id are given, the gate derives the execution key
   `<adapter>:<scope>:<call_id>:<action_digest>` itself, so a framework re-firing the same call before it settles gets
   the same grant (indistinguishable from a crash retry, by design), and a key whose execution is already settled is
   refused (`hitl.already_used`), so a replay after the effect never runs twice. Effects that can run twice across a
@@ -1378,6 +1378,31 @@ out rejects the review (`hitl.not_a_member`). Self-approval and digest checks st
 | H7 status pull both ways | Adapt | Console asks the gate: `gate.webhooks()` serves a signed `GET <base>/approvals/<id>` status. The gate asks Console: optional `Channel.status(delivery)` used by the wait loop and `sweep()`. `on_decided` deliveries retry with backoff on the injected clock instead of firing once |
 | H8 tenant filters on store reads | Accept (part of CR-HITL-6) | `list(tenant=...)` / `pending(tenant=...)` filter approvals by tenant (one or a list); receipts are read per tenant chain (`read(chain=tenant, from_seq=, limit=)`). With H2 read-only opening, a Console role sees only the tenants it is given. Filters run in the store query (SQL `WHERE tenant = ANY(...)`), never after fetching |
 
+
+## Adversarial review round 1 (Nov 25): fixes
+
+Every finding was reproduced in both languages and fixed with a regression test and, where observable at the gate
+API, a shared vector. TS commits listed; Python mirrors each with zero conformance divergence.
+
+| Finding | Fix |
+|---|---|
+| C1 one approval redeemable N times before settle (derived execution keys re-entrant; AI SDK client replays) | Execution records carry `owner`, `lease_until`, `reentrant`. Host-passed `execution_key` stays re-entrant; derived keys are refused `hitl.execution_in_progress` (retryable) while the lease (`execution_lease`, default 5m) is live, then taken over by exactly one caller (`takeover_execution` CAS). Execution keys are checked against the tenant; `settle(key, tenant=)`. (b7362c9) |
+| H1 tool grants escalated across rules, approvers and quorum | `Grant.requirements` records the rule x approver pairs satisfied; a grant applies only when every pair of the new decision is in it; rule `grants: false`. (853e1e9) |
+| H2 one review satisfied several requirements; web links ignored their approver | Requirements merge per approver (`Requirement.rules`, max quorum); one person (`Review.identity`) counts once per approval toward the first unsatisfied eligible requirement; link reviews count only for `for_approver`; links attach only to the issuing channel's approvers; lint `hitl.shared_secret_quorum` for quorum > 1 on webhook channels. (2dacaa5) |
+| H3 `decided_via` trusted from review input | `ReviewInput` keeps only id, answer, by, reason, message, edited_args, remember, digest; `decided_via` only from `RespondOptions.via` / `trusted`. (987eb97) |
+| H4 identity resolver failure failed open on self-approval; hang | Resolver error, bad result or timeout (`identities_timeout_ms`, 5s on the clock) rejects the review `hitl.identity_unavailable`. (297db33) |
+| M1 limits forgot in-flight effects after the reservation TTL | Reservations of a consumed execution are held until settled (`hold`); `commit` upserts; sweep of an overdue unsettled execution commits usage (fail closed) and records `hitl.unsettled`. (e1901b9) |
+| M2 tenant overlays loosened default deny | Result is the most restrictive of base-only (with its default) and base+overlay; overlay `on_timeout: allow` is a load error. (0cc33af) |
+| M3 no default secret redaction | Default `redact` masks secret-named keys and token-shaped values with `[redacted]` in deliveries and persisted args; digests stay over the frozen args; `redact: false` opts out. Shared vector suite `redact/`. (0e7a817) |
+| M4 client-controlled ids in AI SDK / Pydantic AI | Adapters require `scope` or an `action` hook (`hitl.scope_required`). (60c1767) |
+| M5 Claude hook timeout below approver timeouts | Default hook timeout = max policy timeout + 30s; docs no longer claim unverified SDK timeout behavior. (848b3e2) |
+| Low | `gate.wrap` ignores per-call consume/key options; byte-bounded streamed webhook bodies (413); `args: null` is `{}`; integers beyond +/-(2^53-1) are `hitl.invalid_args`; JCS partition keys; invariant history writes retry then `hitl.history_lost`; docs say host UIs must pass the digest the reviewer saw. (10de5ee, 2dbbdef) |
+
+New codes: `execution_in_progress`, `identity_unavailable`, `scope_required`, `history_lost`,
+`shared_secret_quorum`, `overlay_on_timeout_allow`. New options: `execution_lease`, `identities_timeout_ms`,
+`hook_retry`, `status_interval`, `policy_resolver`. New optional store methods: `takeover_execution`, `hold`,
+`find_by_key_prefix`.
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1401,5 +1426,5 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Console H1-H8 in TS (414 tests, 91.8%); Python ported (141/141 conformance, 0 divergence). Note: TS `ReceiptAction | string` widening for `operator_action`
 - [x] Examples (no keys) both languages: 20 examples (`make examples` green)
 - [ ] README quickstarts, docs/ (index, quickstart, 8 concepts, 5 guides, 4 reference; `make docs` green); still to document: durable execution, tenancy, Console channel
-- [ ] Adversarial review (security focus) clean, re-reviewed: running at a3c29fa
+- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; re-review next
 - [ ] `make check` green

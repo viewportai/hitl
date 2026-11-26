@@ -61,12 +61,12 @@ class WebReceiver:
         name = self._c.name
         return InboundReview(
             approval_id=claims["apr"],
+            approver=claims["approver"],
             review=ReviewInput(
                 id=f"{name}:{claims['jti']}",
                 answer=answer,
                 by=f"{name}:{claims['sub']}",
                 digest=claims["digest"],
-                decided_via="channel",
                 reason=reason if isinstance(reason, str) and reason else None,
                 message=message if answer == "deny" and isinstance(message, str) and message else None,
             ),

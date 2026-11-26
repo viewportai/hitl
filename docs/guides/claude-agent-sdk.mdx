@@ -49,7 +49,10 @@ anything else, so arguments changed between the hook and the handler never run:
 
 - The hooks set `on_failure="block"` / `onFailure: "block"`: by default the SDK lets a tool run when its hook throws.
   The gate's hook fails closed.
-- The hook timeout defaults to one hour (`timeout=` in seconds). A PreToolUse hook that times out blocks the call.
+- The hook timeout (`timeout=` in seconds) defaults to the longest approval timeout your policy can produce plus 30
+  seconds, so a waiting hook outlives every approval it waits for. The SDK's own default is 600 seconds. We have not
+  verified an upper cap or what the SDK does when a hook callback times out, so keep approval timeouts within what
+  your runtime allows, and use `mode: "suspend"` for approvals that take long.
 - `mode="suspend"` returns `defer`: the run ends with `stop_reason: "tool_deferred"` and `resumer(...)` resumes the
   session once the approval is decided. Claude honors `defer` only in non-interactive runs with one tool call in the
   turn; with several calls in flight the hook waits instead, so it never fails open.

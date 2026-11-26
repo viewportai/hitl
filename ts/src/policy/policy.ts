@@ -7,6 +7,7 @@ import { isPlainObject } from "../util.js";
 import { applyInvariants, type Decision, type EvaluateOptions, evaluatePolicy, type Facts } from "./evaluate.js";
 import {
   type ApproverSpec,
+  effectRank,
   type MergedPolicy,
   type MergeOptions,
   mergeDocuments,
@@ -120,6 +121,20 @@ export class Policy {
 
   /** Pure, synchronous evaluation with the facts given (no IO). */
   evaluate(action: Action, facts: Facts = {}, options: EvaluateOptions = {}): Decision {
-    return applyInvariants(this.merged, action, evaluatePolicy(this.merged, action, facts, options), facts, options);
+    const full = applyInvariants(
+      this.merged,
+      action,
+      evaluatePolicy(this.merged, action, facts, options),
+      facts,
+      options,
+    );
+    // M2: a tenant overlay can only tighten. The base policy (its rules and its default) is evaluated on its own and the
+    // more restrictive outcome wins, so an overlay rule never turns the base default deny into an ask.
+    if (action.tenant !== undefined && this.rules.some((r) => r.tenant === action.tenant)) {
+      const merged = { ...this.merged, rules: this.merged.rules.filter((r) => r.tenant === undefined) };
+      const base = applyInvariants(merged, action, evaluatePolicy(merged, action, facts, options), facts, options);
+      if (effectRank(base.effect) > effectRank(full.effect)) return base;
+    }
+    return full;
   }
 }

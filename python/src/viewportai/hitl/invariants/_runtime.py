@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 from viewportai.core import jcs
 
+from .._types import HeldReservation
 from ._evaluate import MISSING_PATH, InvariantFacts, action_event, invariant_amount, resolve_path
 
 if TYPE_CHECKING:
@@ -108,9 +109,11 @@ async def reserve_invariants(
     now: float,
     ttl_ms: float,
     unchecked: frozenset[str] | set[str],
+    held: list[HeldReservation] | None = None,
 ) -> tuple[list[str], bool]:
     """Reserve every applicable limit invariant at the moment the action is about to execute. ``unchecked``
-    (``invariant:<name>``) were approved by a human and are recorded without checking. Returns ``(ids, exceeded)``."""
+    (``invariant:<name>``) were approved by a human and are recorded without checking. Returns ``(ids, exceeded)``;
+    ``held`` (when given) collects what each reservation reserved (M1)."""
     ids: list[str] = []
     for inv in invariants:
         if inv.kind != "limit" or inv.limit is None or not _applies(inv, action):
@@ -130,6 +133,8 @@ async def reserve_invariants(
         if not r.ok or r.id is None:
             return ids, True
         ids.append(r.id)
+        if held is not None:
+            held.append(HeldReservation(id=r.id, key=key, amount=amount, at=now))
     return ids, False
 
 

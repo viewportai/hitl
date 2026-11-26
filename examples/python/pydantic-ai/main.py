@@ -65,9 +65,11 @@ def issue_refund(order_id: str, amount: float) -> str:
     return f"Refunded ${amount:g} on {order_id}"
 
 
+# Tool call ids come from the model's client, so approvals are scoped to the conversation (or user) they belong to.
+tools = hitl.pydantic_ai.toolset(gate, [issue_refund], scope="conversation-42")
 agent = Agent(
     FunctionModel(scripted),
-    toolsets=[hitl.pydantic_ai.toolset(gate, [issue_refund])],
+    toolsets=[tools],
     output_type=[str, DeferredToolRequests],  # a pending approval ends the run instead of failing it
 )
 # endregion
@@ -85,7 +87,7 @@ async def main() -> None:
     # Later, after finance approved (Slack, the CLI, or gate.respond):
     await gate.respond(desk.requests[0].approval_id, hitl.approve(by="desk:dana"))
 
-    decided = await hitl.pydantic_ai.results(gate, first.output)  # decisions read from the gate's store
+    decided = await hitl.pydantic_ai.results(gate, first.output, toolset=tools)  # decisions from the gate's store
     done = await agent.run(message_history=first.all_messages(), deferred_tool_results=decided)
     print(done.output)  # Refund sent.
     # endregion

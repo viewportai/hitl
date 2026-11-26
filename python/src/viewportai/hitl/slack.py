@@ -180,7 +180,6 @@ class SlackReceiver:
                 answer=answer,
                 by=f"slack:{user}",
                 digest=vd["d"],
-                decided_via="channel",
                 message="Denied in Slack" if answer == "deny" else None,
             ),
         )

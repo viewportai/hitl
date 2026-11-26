@@ -1,6 +1,6 @@
 ---
 title: Durable execution
-description: Execution keys, settle from any process, release of unsettled work, and what every operation does when a durable runtime runs it twice.
+description: Execution keys, settle from any process, accounting for unsettled work, and what every operation does when a durable runtime runs it twice.
 ---
 
 Durable runtimes (DBOS, Temporal, LangGraph with a checkpointer) run each step **at least once** and may recover a
@@ -34,9 +34,12 @@ The same key with a different action is refused, so a key always names exactly o
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#mismatch</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#mismatch</include>
 
-Without an explicit key, the gate generates one; adapters derive `<adapter>:<scope>:<call_id>:<action_digest>`, so a
-framework re-firing the same tool call before it settles gets the same grant, and a replay after it settled is
-refused (`hitl.already_used`). `Authorization.execution_key` / `executionKey` is the key in use: effects that can
+Only a key you pass is re-entrant. Without one, the gate generates a key, and adapters derive
+`<adapter>:<scope>:<call_id>:<action_digest>` from ids the client controls, so a derived key is **leased**: while
+its holder runs (`executionLease`, default 5 minutes on the gate's clock) another consume of the same call is refused
+with `hitl.execution_in_progress` (`retryable`), and after the lease the next consume takes it over exactly once. A
+replay after it settled is refused (`hitl.already_used`). Durable hosts pass an explicit execution key; adapters'
+derived keys are crash-safe only after the lease. Execution keys are tenant-scoped. `Authorization.execution_key` / `executionKey` is the key in use: effects that can
 run twice across a crash should key their own idempotency on it.
 
 ## Settle
@@ -51,21 +54,22 @@ shares the store. It returns the execution and `changed`, false when it was alre
 
 ## Unsettled work
 
-An execution nobody settles keeps its reservations until `reservation_ttl` (15 minutes by default). After that,
-`sweep()` releases them and records `executed` with `error_type: "hitl.unsettled"`.
+An execution nobody settles may still have run, so its limit usage never expires while it is unsettled. After
+`reservation_ttl` (15 minutes by default), `sweep()` commits its reservations (fail closed: the usage counts) and
+records `executed` with `ok: false, error_type: "hitl.unsettled"`. A late `settle(ok)` is a no-op after that.
 
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#sweep</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#sweep</include>
 
 The example then checks the accounting: the invoice that ran twice counted once against the daily limit, the orphan
-was released, and there is exactly one `executed` receipt per execution.
+still counts (it may have run), and there is exactly one `executed` receipt per execution.
 
 ## What a repeat does
 
 | Operation | Runs twice | Made safe by |
 |---|---|---|
 | `authorize` (evaluate, create the approval, deliver) | Same approval; deliveries recorded and not repeated | Idempotency key: caller `key` or `adapter:scope:call_id`, plus the action digest |
-| `authorize(consume=True)` / `redeem` | Same granted Authorization; no second reservation | `execution_key` |
+| `authorize(consume=True)` / `redeem` | With your `execution_key`: the same granted Authorization, no second reservation. With a derived key: `hitl.execution_in_progress` until the lease ends, then one takeover | `execution_key` (host) or the lease (derived) |
 | `settle` | No-op after the first | `execution_key` |
 | `respond` | `duplicate`, never a second transition | Review id (Slack action id, `webhook-id`, link token id) |
 | `cancel` | Returns the terminal approval | Approval id and compare-and-set on `version` |

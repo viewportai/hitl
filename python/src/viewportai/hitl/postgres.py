@@ -19,7 +19,7 @@ from viewportai.core import new_id
 from ._conflict import Conflict
 from ._errors import HitlError
 from ._modules import callable_module
-from ._types import Approval, ApprovalStatus, Execution, Grant
+from ._types import Approval, ApprovalStatus, Execution, Grant, HeldReservation
 from .receipts import ChainHead, Receipt
 from .store import (
     ANY_TENANT,
@@ -445,8 +445,24 @@ class PostgresStore:
 
         return await self._tx(run)
 
-    async def commit(self, reservation_id: str, now: float) -> None:
-        await self._exec(f"UPDATE {self.tables['limits']} SET state = 'committed' WHERE id = %s", (reservation_id,))
+    async def commit(self, reservation_id: str, now: float, held: HeldReservation | None = None) -> None:
+        t = self.tables["limits"]
+        if held is None:
+            await self._exec(f"UPDATE {t} SET state = 'committed' WHERE id = %s", (reservation_id,))
+            return
+        # M1: upsert, so a reservation cleaned after its TTL still counts once committed.
+        await self._exec(
+            f"INSERT INTO {t} (id, key, amount, at, state, expires_at) VALUES (%s, %s, %s, %s, 'committed', 0) "
+            "ON CONFLICT (id) DO UPDATE SET state = 'committed'",
+            (reservation_id, held.key, held.amount, held.at),
+        )
+
+    async def hold(self, reservation_id: str) -> None:
+        """M1: a reservation of an unsettled execution never expires (8.64e15 is the largest Date)."""
+        await self._exec(
+            f"UPDATE {self.tables['limits']} SET expires_at = 8.64e15 WHERE id = %s AND state = 'reserved'",
+            (reservation_id,),
+        )
 
     async def release(self, reservation_id: str) -> None:
         await self._exec(f"DELETE FROM {self.tables['limits']} WHERE id = %s AND state = 'reserved'", (reservation_id,))
@@ -506,6 +522,18 @@ class PostgresStore:
 
     async def get_execution(self, key: str) -> Execution | None:
         row = await self._one(f"SELECT doc FROM {self.tables['executions']} WHERE key = %s", (key,))
+        return Execution.model_validate(_doc(row[0])) if row else None
+
+    async def takeover_execution(
+        self, key: str, expected_owner: str | None, owner: str, lease_until: float
+    ) -> Execution | None:
+        """Compare-and-set the holder of an unsettled execution (C1) in one UPDATE."""
+        row = await self._wone(
+            f"UPDATE {self.tables['executions']} SET doc = doc || jsonb_build_object('owner', %s::text, "
+            "'lease_until', %s::double precision) "
+            "WHERE key = %s AND status = 'consumed' AND (doc->>'owner') IS NOT DISTINCT FROM %s RETURNING doc",
+            (owner, lease_until, key, expected_owner),
+        )
         return Execution.model_validate(_doc(row[0])) if row else None
 
     async def settle_execution(

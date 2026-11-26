@@ -118,7 +118,6 @@ export function webhook(options: WebhookOptions = {}): Channel {
           // of the webhook secret can never answer as a `slack:` (or any other channel's) member.
           by: `webhook:${name}:${b.by}`,
           digest: b.digest,
-          decided_via: "channel",
           ...(typeof b.reason === "string" ? { reason: b.reason } : {}),
           ...(typeof b.message === "string" ? { message: b.message } : {}),
           ...(b.edited_args !== undefined && b.answer === "approve" ? { edited_args: b.edited_args } : {}),
@@ -129,6 +128,7 @@ export function webhook(options: WebhookOptions = {}): Channel {
 
   return {
     name,
+    kind: "webhook",
     ...(options.url
       ? {
           deliver: async (request, ctx) => ({ ref: await post("approval.requested", request, ctx.signal) }),

@@ -80,12 +80,12 @@ export function web(options: WebOptions): WebChannel {
         return { reply: { status: 400, body: "answer must be approve or deny" } };
       return {
         approvalId: claims.apr,
+        approver: claims.approver,
         review: {
           id: `${name}:${claims.jti}`,
           answer,
           by: `${name}:${claims.sub}`,
           digest: claims.digest,
-          decided_via: "channel",
           ...(typeof fields.reason === "string" && fields.reason ? { reason: fields.reason } : {}),
           ...(answer === "deny" && typeof fields.message === "string" && fields.message
             ? { message: fields.message }

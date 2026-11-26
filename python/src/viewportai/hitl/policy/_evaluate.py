@@ -8,9 +8,9 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
-from viewportai.core import MatchResult, format_number, query_path, stable_json
+from viewportai.core import MatchResult, ViewportError, format_number, jcs, query_path
 
-from .._types import Action, Effect, Grant, OnTimeout, Requirement
+from .._types import Action, Effect, Grant, OnTimeout, Requirement, requirement_rules
 from ..invariants._evaluate import InvariantFacts, InvariantResult, check_invariants
 from ._normalize import MergedPolicy, Rule, effect_rank
 
@@ -197,7 +197,13 @@ def limit_partition(rule: Rule, action: Action) -> str:
     if len(nodes) != 1:
         return "-"
     v = nodes[0]
-    return v if isinstance(v, str) else stable_json(v)
+    if isinstance(v, str):
+        return v
+    # Non-strings serialize with JCS, so key order never splits one partition into two (same in both languages).
+    try:
+        return jcs(v)
+    except ViewportError:
+        return "-"
 
 
 def rule_scope_matches(rule: Rule, action: Action) -> bool:
@@ -321,13 +327,24 @@ def evaluate_policy(
             if tm is not None:
                 timeouts.append(tm)
             on_timeouts.append((spec.on_timeout if spec else None) or "deny")
+        requirements = merge_requirements(requirements)
         edits = bool(asks) and all(r.edits for r in asks)
         edits_redacted = edits and all(r.edits_redacted for r in asks)
         timeout_ms = min(timeouts) if timeouts else None
         on_timeout = "allow" if on_timeouts and all(o == "allow" for o in on_timeouts) else "deny"
 
-        # Grants turn ask into allow, never deny into anything, and never bypass a limit.
-        if not limited and facts.grants:
+        # Grants turn ask into allow, never deny into anything, never bypass a limit, and only cover the
+        # requirements the remembered approval itself satisfied (H1): every {rule, approver} of this decision must be
+        # in the grant.
+        grantable = all(r.grants for r in asks)
+        if not limited and grantable and facts.grants:
+
+            def covers(g: Grant) -> bool:
+                have = {(h.rule, h.approver) for h in g.requirements or ()}
+                return g.requirements is not None and all(
+                    (rule, q.approver) in have for q in requirements for rule in requirement_rules(q)
+                )
+
             grant = next(
                 (
                     g
@@ -338,6 +355,7 @@ def evaluate_policy(
                         g.match == "tool"
                         or (facts.action_digest is not None and g.action_digest == facts.action_digest)
                     )
+                    and covers(g)
                 ),
                 None,
             )
@@ -442,7 +460,9 @@ def apply_invariants(
             effect="ask",
             rules=ids(asks) if from_allow else (*decision.rules, *ids(asks)),
             reason=reason(asks[0]) if from_allow else decision.reason,
-            requirements=requirements if from_allow else (*decision.requirements, *requirements),
+            requirements=tuple(
+                merge_requirements(requirements if from_allow else (*decision.requirements, *requirements))
+            ),
             edits=False if from_allow else decision.edits,
             edits_redacted=False if from_allow else decision.edits_redacted,
             timeout_ms=timeout_ms,
@@ -450,6 +470,28 @@ def apply_invariants(
             trace=trace,
         )
     return replace(decision, trace=trace)
+
+
+def merge_requirements(items: Sequence[Requirement]) -> list[Requirement]:
+    """One requirement per approver (H2): rules that route to the same approver merge (max quorum, every rule
+    listed), in first-appearance order. A single review then counts toward exactly one requirement."""
+    order: list[str] = []
+    merged: dict[str, tuple[Requirement, list[str], int]] = {}
+    for r in items:
+        if r.approver not in merged:
+            order.append(r.approver)
+            merged[r.approver] = (r, list(requirement_rules(r)), r.quorum)
+            continue
+        first, rules, quorum = merged[r.approver]
+        for rid in requirement_rules(r):
+            if rid not in rules:
+                rules.append(rid)
+        merged[r.approver] = (first, rules, max(quorum, r.quorum))
+    out: list[Requirement] = []
+    for name in order:
+        first, rules, quorum = merged[name]
+        out.append(first.model_copy(update={"quorum": quorum, "rules": tuple(rules) if len(rules) > 1 else None}))
+    return out
 
 
 def refusal(policy_digest: str, reason: str, risk: int = 0, rules: Sequence[str] = ()) -> Decision:
@@ -468,6 +510,7 @@ __all__ = [
     "limit_amount",
     "limit_partition",
     "match_target",
+    "merge_requirements",
     "path_target",
     "refusal",
     "rule_scope_matches",

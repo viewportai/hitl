@@ -41,3 +41,19 @@ describe("policy conditions never parse strings as JSON", () => {
     expect(typed.code).toBe("hitl.invalid_args");
   });
 });
+
+describe("JSON text that fails an object condition is unknown, so deny and ask still apply (core 60d7437)", () => {
+  it("a deny rule with a json_schema object condition denies the JSON text", async () => {
+    const p = Policy.fromObject({
+      rules: {
+        ok: { allow: "pay" },
+        "no-objects": { deny: "pay", when: { args: { payload: { json_schema: { type: "object" } } } } },
+        "check-objects": { ask: "ship", when: { args: { payload: { json_schema: { type: "object" } } } } },
+        ships: { allow: "ship" },
+      },
+    });
+    expect(p.evaluate({ tool: "pay", args: { payload: '{"a":1}' } }).effect).toBe("deny");
+    expect(p.evaluate({ tool: "pay", args: { payload: "plain" } }).effect).toBe("allow");
+    expect(p.evaluate({ tool: "ship", args: { payload: "[1,2]" } }).effect).toBe("ask");
+  });
+});

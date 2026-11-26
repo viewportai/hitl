@@ -82,7 +82,7 @@ export function eligible(
   return true;
 }
 
-const reqKey = (r: Requirement): string => `${r.rule}\u0000${r.approver}`;
+const pairsOf = (r: Requirement): string[] => (r.rules ?? [r.rule]).map((rule) => `${rule}\u0000${r.approver}`);
 
 /** Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target digest. */
 export function satisfy(
@@ -95,21 +95,33 @@ export function satisfy(
   const approvals = approval.reviews.filter(
     (r) => r.answer === "approve" && (r.digest === target || r.edit_digest === target),
   );
-  return approval.requirements.map((req) => {
-    const who = new Set(
-      approvals
-        .filter(
-          (r) =>
-            trustedIds.has(r.id) ||
-            r.decided_via === "resume_payload" ||
-            (ctx.hostReviewed?.has(req.approver)
-              ? structurallyEligible(r.by, req.approver, ctx) && (r.eligible_for ?? []).includes(req.approver)
-              : structurallyEligible(r.by, req.approver, ctx)),
-        )
-        .map((r) => r.by),
+  // H2: reviews are assigned in the order they arrived. A person (resolved identity, else `by`) counts once in the
+  // whole approval, toward the first unsatisfied requirement (in decision order) they are eligible for. Trusted
+  // resume payloads are the host's own decision and count for every requirement.
+  const reqs = approval.requirements;
+  const counted = reqs.map(() => new Set<string>());
+  const used = new Set<string>();
+  for (const r of approvals) {
+    const person = r.identity ?? r.by;
+    if (trustedIds.has(r.id) || r.decided_via === "resume_payload") {
+      for (const c of counted) c.add(person);
+      continue;
+    }
+    if (used.has(person)) continue;
+    const i = reqs.findIndex(
+      (req, j) =>
+        (counted[j] as Set<string>).size < req.quorum &&
+        !(counted[j] as Set<string>).has(person) &&
+        (r.for_approver === undefined || r.for_approver === req.approver) &&
+        (ctx.hostReviewed?.has(req.approver)
+          ? structurallyEligible(r.by, req.approver, ctx) && (r.eligible_for ?? []).includes(req.approver)
+          : structurallyEligible(r.by, req.approver, ctx)),
     );
-    return { ...req, satisfied: who.size >= req.quorum };
-  });
+    if (i < 0) continue;
+    (counted[i] as Set<string>).add(person);
+    used.add(person);
+  }
+  return reqs.map((req, i) => ({ ...req, satisfied: (counted[i] as Set<string>).size >= req.quorum }));
 }
 
 function selfApprovalAllowed(names: readonly string[], approvers: ReadonlyMap<string, ApproverSpec>): boolean {
@@ -172,6 +184,7 @@ export function applyReview(approval: Approval, review: Review, ctx: ReviewConte
     ...(ctx.hostReviewed && ctx.hostReviewed.size > 0 && !ctx.trusted ? { eligible_for: eligibleNames } : {}),
     at: review.at ?? at,
     ...(review.edited_args !== undefined && ctx.edit ? { edit_digest: ctx.edit.digest } : {}),
+    ...(ctx.reviewerIdentity && ctx.reviewerIdentity !== review.by ? { identity: ctx.reviewerIdentity } : {}),
   };
   const base: Approval = { ...approval, reviews: [...approval.reviews, recorded], version: approval.version + 1 };
 
@@ -214,8 +227,10 @@ export function applyReview(approval: Approval, review: Review, ctx: ReviewConte
         },
       };
     }
-    const have = new Set(approval.requirements.map(reqKey));
-    const added = edit.requirements.filter((r) => !have.has(reqKey(r))).map((r) => ({ ...r, satisfied: false }));
+    const have = new Set(approval.requirements.flatMap(pairsOf));
+    const added = edit.requirements
+      .filter((r) => pairsOf(r).some((p) => !have.has(p)))
+      .map((r) => ({ ...r, satisfied: false }));
     next = {
       ...base,
       granted_args: edit.args,

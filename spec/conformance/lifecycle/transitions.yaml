@@ -201,3 +201,27 @@ cases:
     context: { default_channel: ops-hook }
     review: { id: r1, answer: approve, by: "dana", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
     expect: { kind: rejected, code: hitl.not_a_member, status: pending }
+  - name: "one review counts toward one requirement only (H2)"
+    op: review
+    approval: { requirements: [{ rule: r1, approver: a1, quorum: 1, satisfied: false }, { rule: r2, approver: a2, quorum: 1, satisfied: false }] }
+    context: { approvers: { a1: { channel: slack }, a2: { channel: slack } } }
+    review: { id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: false, status: pending }
+  - name: "the same person cannot fill a second requirement (H2)"
+    op: review
+    approval:
+      requirements: [{ rule: r1, approver: a1, quorum: 1, satisfied: true }, { rule: r2, approver: a2, quorum: 1, satisfied: false }]
+      reviews: [{ id: r0, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", at: "2026-11-25T10:01:00.000Z" }]
+      version: 2
+    context: { approvers: { a1: { channel: slack }, a2: { channel: slack } } }
+    review: { id: r1, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: false, status: pending }
+  - name: "a second person fills the second requirement (H2)"
+    op: review
+    approval:
+      requirements: [{ rule: r1, approver: a1, quorum: 1, satisfied: true }, { rule: r2, approver: a2, quorum: 1, satisfied: false }]
+      reviews: [{ id: r0, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", at: "2026-11-25T10:01:00.000Z" }]
+      version: 2
+    context: { approvers: { a1: { channel: slack }, a2: { channel: slack } } }
+    review: { id: r1, answer: approve, by: "slack:UBOB", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved }

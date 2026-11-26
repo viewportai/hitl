@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     import builtins
     from collections.abc import AsyncIterator, Mapping, Sequence
 
-    from .._types import Approval, ApprovalStatus, Execution, Grant
+    from .._types import Approval, ApprovalStatus, Execution, Grant, HeldReservation
     from ..receipts import ChainHead, Receipt
 
 
@@ -126,7 +126,12 @@ class LimitStore(Protocol):
         """Atomically: if usage(key) + amount <= max, record a reservation. ``max=math.inf`` records unchecked."""
         ...
 
-    async def commit(self, reservation_id: str, now: float) -> None: ...
+    async def commit(self, reservation_id: str, now: float, held: HeldReservation | None = None) -> None:
+        """Make a reservation count for good. With ``held``, a reservation whose row is gone (cleaned after its TTL)
+        is written back as committed (M1: upsert by reservation id), so an executed effect is never forgotten.
+        ``hold(reservation_id)`` (optional) keeps a reservation from expiring while its execution is unsettled."""
+        ...
+
     async def release(self, reservation_id: str) -> None: ...
     async def usage(self, key: str, window_ms: float, now: float) -> float:
         """Committed usage plus live reservations within the window."""

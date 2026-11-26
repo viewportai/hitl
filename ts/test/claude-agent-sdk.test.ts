@@ -13,7 +13,8 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { approve, deny } from "../src/approvers/index.js";
 import type { ApprovalRequest } from "../src/channel/types.js";
-import { canUseTool, hooks, resumer, tools } from "../src/claude-agent-sdk/index.js";
+import { canUseTool, defaultHookTimeoutS, hooks, resumer, tools } from "../src/claude-agent-sdk/index.js";
+import { Gate } from "../src/gate.js";
 import type { Receipt } from "../src/receipts/chain.js";
 import { inbox, testGate } from "./helpers.js";
 
@@ -116,7 +117,15 @@ describe("claude-agent-sdk hooks", () => {
   it("builds PreToolUse with an anchored matcher from `only`, a timeout and onFailure block", () => {
     const { gate } = setup();
     const h = hooks(gate, { only: "mcp__payments__*" });
-    expect(h.PreToolUse?.[0]).toMatchObject({ matcher: "^(?:mcp__payments__.*)$", timeout: 3600, onFailure: "block" });
+    // The finance approver waits up to 4h: the hook outlives it by 30 s (review M5).
+    expect(h.PreToolUse?.[0]).toMatchObject({
+      matcher: "^(?:mcp__payments__.*)$",
+      timeout: 14_430,
+      onFailure: "block",
+    });
+    expect(hooks(gate, { timeout: 60 }).PreToolUse?.[0]?.timeout).toBe(60);
+    expect(defaultHookTimeoutS(new Gate({ x: "ask" }, { defaultTimeout: "10m" }))).toBe(630);
+    expect(defaultHookTimeoutS(new Gate({ policyResolver: () => ({}) }))).toBe(3630);
     expect(h.PostToolUse?.[0]?.matcher).toBe("^(?:mcp__payments__.*)$");
     expect(new RegExp(h.PreToolUse?.[0]?.matcher as string).test("mcp__payments__issue_refund")).toBe(true);
     expect(new RegExp(h.PreToolUse?.[0]?.matcher as string).test("mcp__payments_x")).toBe(false);
@@ -159,8 +168,11 @@ describe("claude-agent-sdk hooks", () => {
     await until(() => ch.requests.length === 1);
     await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
     expect(await p).toMatchObject({ permissionDecision: "allow", updatedInput: { command: "ls" } });
-    // A re-fired hook before the call settled is a re-entry under the same execution key (D1): the same grant.
-    expect(await pre(h, preInput("Bash", { command: "ls" }, "t1"))).toMatchObject({ permissionDecision: "allow" });
+    // A re-fired hook before the call settled holds a derived key: refused while the lease is live (C1).
+    expect(await pre(h, preInput("Bash", { command: "ls" }, "t1"))).toMatchObject({
+      permissionDecision: "deny",
+      permissionDecisionReason: "This call is already executing elsewhere; retry after it settles",
+    });
     // Once PostToolUse settled it, replaying the same tool use cannot use the approval again.
     await post(h, postInput("Bash", "t1"));
     expect(await pre(h, preInput("Bash", { command: "ls" }, "t1"))).toMatchObject({

@@ -68,10 +68,26 @@ class Authorization:
         self._settle = settle
         self._settled = False
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Pickle without the settle callback (it closes over the gate): a pickled Authorization is a record."""
+        state = {k: getattr(self, k) for k in self.__slots__}
+        state["_settle"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for k, v in state.items():
+            object.__setattr__(self, k, v)
+
     @property
     def args(self) -> Any:  # noqa: ANN401 - args are any JSON
         """The args to execute with: the approver's edited args when there were edits. A fresh copy each time."""
         return json.loads(self._args) if self._args is not None else None
+
+    @property
+    def retryable(self) -> bool:
+        """True for refusals worth retrying later (``hitl.execution_in_progress``: the same call is executing
+        elsewhere)."""
+        return self.code == "hitl.execution_in_progress"
 
     @property
     def granted(self) -> bool:

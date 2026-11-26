@@ -98,6 +98,7 @@ export {
   verifyReceipts,
 } from "./receipts/chain.js";
 export { FileReceipts, fileReceipts } from "./receipts/file.js";
+export { REDACTED, redactSecrets, SECRET_KEYS } from "./redact.js";
 export { MemoryStore, memory } from "./store/memory.js";
 export type {
   ApprovalQuery,

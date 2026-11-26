@@ -60,11 +60,29 @@ export interface ReserveInput {
 }
 export type ReserveResult = { ok: true; id: string } | { ok: false; usage: number };
 
+/** What an execution remembers of each reservation, so settle can commit it even if the row was cleaned (M1). */
+export interface HeldReservation {
+  id: string;
+  key: string;
+  amount: number;
+  /** Epoch ms the usage counts at. */
+  at: number;
+}
+
 /** Sliding-window usage for `limit` rules, with two-phase reservations so concurrent calls cannot overspend. */
 export interface LimitStore {
   /** Atomically: if usage(key) + amount <= max, record a reservation. */
   reserve(input: ReserveInput): Promise<ReserveResult>;
-  commit(id: string, now: number): Promise<void>;
+  /**
+   * Make a reservation count for good. With `held`, a reservation whose row is gone (cleaned after its TTL) is
+   * written back as committed (M1: upsert by reservation id), so an executed effect is never forgotten.
+   */
+  commit(id: string, now: number, held?: HeldReservation): Promise<void>;
+  /**
+   * Keep a reservation from expiring while its execution is unsettled (M1). Optional: without it the reservation
+   * keeps its TTL, and settle and sweep still commit it from the execution record.
+   */
+  hold?(id: string): Promise<void>;
   release(id: string): Promise<void>;
   /** Committed usage plus live reservations within the window. */
   usage(key: string, windowMs: number, now: number): Promise<number>;
@@ -153,7 +171,15 @@ export interface Execution {
   action_digest: string;
   /** Limit reservations to commit (ok) or release (failed) at settle. */
   reservations: string[];
+  /** The same reservations with what they reserved, to commit even after their row was cleaned (M1). */
+  held?: HeldReservation[];
   status: "consumed" | "settled";
+  /** The consume holding it (C1): a random id, replaced by a takeover after `lease_until`. */
+  owner?: string;
+  /** Epoch ms on the gate's clock until which `owner` holds a non-re-entrant key. */
+  lease_until?: number;
+  /** True for a host-passed execution key: a consume with the same key and action re-grants while unsettled. */
+  reentrant?: boolean;
   ok?: boolean;
   error_type?: string;
   consumed_at: string;
@@ -172,6 +198,17 @@ export interface ExecutionStore {
   /** Insert unless the key exists. Returns the stored record and whether this call created it. */
   putExecution(execution: Execution): Promise<{ execution: Execution; created: boolean }>;
   getExecution(key: string): Promise<Execution | null>;
+  /**
+   * Compare-and-set the holder of an unsettled execution (C1): only when it is `consumed` and its `owner` equals
+   * `expectedOwner` (null: has none), set `owner` and `lease_until`. Returns the updated record, or null when another
+   * caller won or it was settled. Optional for third-party stores: without it, a derived key is never taken over.
+   */
+  takeoverExecution?(
+    key: string,
+    expectedOwner: string | null,
+    owner: string,
+    leaseUntil: number,
+  ): Promise<Execution | null>;
   /** `consumed` to `settled`, once. `changed` is false when it was already settled; null when the key is unknown. */
   settleExecution(
     key: string,

@@ -37,10 +37,9 @@ cases:
       effect: ask
       rules: [large-refunds, prod-changes, refunds-in-prod-edit]
       requirements:
-        - { rule: large-refunds, approver: finance, quorum: 1, satisfied: false }
-        - { rule: prod-changes, approver: security, quorum: 2, satisfied: false }
-        - { rule: refunds-in-prod-edit, approver: finance, quorum: 1, satisfied: false }
-        - { rule: refunds-in-prod-edit, approver: security, quorum: 2, satisfied: false }
+        # One requirement per approver (H2): rules that route to the same approver merge, max quorum.
+        - { rule: large-refunds, approver: finance, quorum: 1, satisfied: false, rules: [large-refunds, refunds-in-prod-edit] }
+        - { rule: prod-changes, approver: security, quorum: 2, satisfied: false, rules: [prod-changes, refunds-in-prod-edit] }
       edits: false
       timeout_ms: 1800000
       on_timeout: deny

@@ -154,7 +154,7 @@ export function compileSelector(spec: Selector): CompiledSelector {
  * is valid invariant/v1; the policy loader rejects it for HITL.
  */
 export function parseInvariants(raw: unknown, options: ParseInvariantsOptions = {}): CompiledInvariant[] {
-  return parseCore(raw, { ...options, parseJsonStrings: false }).map((p: ParsedInvariant) => {
+  return parseCore(raw, options).map((p: ParsedInvariant) => {
     const per = p.doc.limit?.per;
     return {
       name: p.name,

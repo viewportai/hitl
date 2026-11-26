@@ -198,7 +198,6 @@ export function slack(options: SlackOptions = {}): Channel {
           answer,
           by: `slack:${user}`,
           digest: v.d,
-          decided_via: "channel",
           ...(answer === "deny" ? { message: "Denied in Slack" } : {}),
         },
       };

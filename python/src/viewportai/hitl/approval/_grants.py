@@ -7,7 +7,7 @@ from typing import Final
 from viewportai.core import iso_timestamp, parse_duration
 
 from .._digest import match_digest
-from .._types import Action, Approval, Grant, GrantScope, GrantSpec
+from .._types import Action, Approval, Grant, GrantRequirement, GrantScope, GrantSpec, requirement_rules
 
 DEFAULT_GRANT_TTL: Final = "8h"
 """Default lifetime of a remembered approval."""
@@ -49,6 +49,11 @@ def grant_from(approval: Approval, spec: GrantSpec, grant_id: str, now: float) -
         if match == "exact"
         else None,
         approval_id=approval.id,
+        requirements=tuple(
+            GrantRequirement(rule=rule, approver=r.approver)
+            for r in approval.requirements
+            for rule in requirement_rules(r)
+        ),
         created_at=iso_timestamp(now),
         expires_at=iso_timestamp(now + parse_duration(spec.ttl or DEFAULT_GRANT_TTL)),
     )

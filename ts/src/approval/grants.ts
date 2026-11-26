@@ -1,6 +1,6 @@
 import { isoTimestamp, parseDuration } from "@viewportai/core";
 import { matchDigest } from "../digest.js";
-import type { Action, Approval, Grant, GrantSpec } from "../types.js";
+import { type Action, type Approval, type Grant, type GrantSpec, requirementRules } from "../types.js";
 
 /** Default lifetime of a remembered approval. */
 export const DEFAULT_GRANT_TTL = "8h";
@@ -36,6 +36,9 @@ export function grantFrom(approval: Approval, spec: GrantSpec, id: string, now: 
     match,
     action_digest: match === "exact" ? matchDigest(approval.action, approval.args_digest, approval.bound_paths) : null,
     approval_id: approval.id,
+    requirements: approval.requirements.flatMap((r) =>
+      requirementRules(r).map((rule) => ({ rule, approver: r.approver })),
+    ),
     created_at: isoTimestamp(now),
     expires_at: isoTimestamp(now + parseDuration(spec.ttl ?? DEFAULT_GRANT_TTL)),
     revoked_at: null,

@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from viewportai.core import jcs, jcs_digest, query_path
+
+from ._errors import HitlError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,9 +30,29 @@ class FrozenArgs:
         return json.loads(self.text)
 
 
+MAX_SAFE_INTEGER: Final = 2**53 - 1
+"""Integers past this are not exact in IEEE 754 doubles (JavaScript numbers, RFC 8785): ``2**53 + 1`` would freeze
+to the same text as ``2**53``, so an approval for one would run the other."""
+
+
+def _check_integers(v: object, path: str) -> None:
+    if isinstance(v, bool):
+        return
+    if isinstance(v, int):
+        if abs(v) > MAX_SAFE_INTEGER:
+            raise HitlError("hitl.invalid_args", f"{path or 'args'}: integer {v} is beyond +/-(2**53 - 1)")
+    elif isinstance(v, dict):
+        for k, x in cast("dict[str, object]", v).items():
+            _check_integers(x, f"{path}.{k}" if path else str(k))
+    elif isinstance(v, list | tuple):
+        for i, x in enumerate(cast("list[object]", v)):
+            _check_integers(x, f"{path}[{i}]")
+
+
 def freeze_args(args: object) -> FrozenArgs:
     """Freeze args: canonical JSON (RFC 8785) and its digest. Raises ``ViewportError`` (``core.jcs_invalid``) for
-    values JSON cannot represent."""
+    values JSON cannot represent, and ``HitlError("hitl.invalid_args")`` for integers beyond +/-(2**53 - 1)."""
+    _check_integers(args, "")
     text = jcs({} if args is None else args)
     return FrozenArgs(text=text, digest=jcs_digest(json.loads(text)))
 

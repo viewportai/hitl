@@ -19,7 +19,7 @@ from viewportai.core import new_id
 from ._conflict import Conflict
 from ._errors import HitlError
 from ._modules import callable_module
-from ._types import Approval, ApprovalStatus, Execution, Grant
+from ._types import Approval, ApprovalStatus, Execution, Grant, HeldReservation
 from .receipts import ChainHead, Receipt
 from .store import (
     ANY_TENANT,
@@ -454,9 +454,27 @@ class SqliteStore:
 
         return await self._tx(run)
 
-    async def commit(self, reservation_id: str, now: float) -> None:
+    async def commit(self, reservation_id: str, now: float, held: HeldReservation | None = None) -> None:
+        if held is None:
+            await self._write(
+                lambda db: db.execute("UPDATE hitl_limits SET state = 'committed' WHERE id = ?", (reservation_id,))
+            )
+            return
+        # M1: upsert, so a reservation cleaned after its TTL still counts once committed.
         await self._write(
-            lambda db: db.execute("UPDATE hitl_limits SET state = 'committed' WHERE id = ?", (reservation_id,))
+            lambda db: db.execute(
+                "INSERT INTO hitl_limits (id, key, amount, at, state, expires_at) VALUES (?, ?, ?, ?, 'committed', 0) "
+                "ON CONFLICT (id) DO UPDATE SET state = 'committed'",
+                (reservation_id, held.key, held.amount, held.at),
+            )
+        )
+
+    async def hold(self, reservation_id: str) -> None:
+        """M1: a reservation of an unsettled execution never expires (8.64e15 is the largest Date)."""
+        await self._write(
+            lambda db: db.execute(
+                "UPDATE hitl_limits SET expires_at = 8.64e15 WHERE id = ? AND state = 'reserved'", (reservation_id,)
+            )
         )
 
     async def release(self, reservation_id: str) -> None:
@@ -510,6 +528,27 @@ class SqliteStore:
     async def get_execution(self, key: str) -> Execution | None:
         row = await self._one("SELECT doc FROM hitl_executions WHERE key = ?", (key,))
         return Execution.model_validate_json(row[0]) if row else None
+
+    async def takeover_execution(
+        self, key: str, expected_owner: str | None, owner: str, lease_until: float
+    ) -> Execution | None:
+        """Compare-and-set the holder of an unsettled execution (C1) inside one write transaction."""
+
+        def run(db: sqlite3.Connection) -> Execution | None:
+            row = db.execute("SELECT doc FROM hitl_executions WHERE key = ? AND status = 'consumed'", (key,)).fetchone()
+            if not row:
+                return None
+            e = Execution.model_validate_json(row[0])
+            if e.owner != expected_owner:
+                return None
+            nxt = e.model_copy(update={"owner": owner, "lease_until": lease_until})
+            db.execute(
+                "UPDATE hitl_executions SET doc = ? WHERE key = ? AND status = 'consumed'",
+                (json.dumps(nxt.to_json(), separators=(",", ":")), key),
+            )
+            return nxt
+
+        return await self._tx(run)
 
     async def settle_execution(
         self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None

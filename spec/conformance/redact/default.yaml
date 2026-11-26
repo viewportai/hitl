@@ -1,0 +1,18 @@
+name: default secret redaction (review M3)
+# Keys compared case-insensitively and exactly: api_key, apikey, secret, password, passwd, token, access_token,
+# refresh_token, authorization, cookie, private_key, client_secret. Values: strings starting (case-insensitively) with
+# "Bearer " plus a non-space, "sk-", "sk_live_", "ghp_", "xoxa-", "xoxb-", "xoxp-". The mask is "[redacted]".
+keys: [api_key, apikey, secret, password, passwd, token, access_token, refresh_token, authorization, cookie, private_key, client_secret]
+cases:
+  - name: secret keys at any depth, any case
+    args: { to: a@b.c, Password: hunter2, nested: { API_KEY: k1, list: [{ token: t }] }, Authorization: x }
+    expect: { to: a@b.c, Password: "[redacted]", nested: { API_KEY: "[redacted]", list: [{ token: "[redacted]" }] }, Authorization: "[redacted]" }
+  - name: credential-looking values under any key
+    args: { header: "Bearer abc.def", key: sk-123, live: sk_live_9, gh: ghp_x, slack: [xoxb-1, xoxa-2, xoxp-3, xoxz-4], note: "bearer" }
+    expect: { header: "[redacted]", key: "[redacted]", live: "[redacted]", gh: "[redacted]", slack: ["[redacted]", "[redacted]", "[redacted]", xoxz-4], note: "bearer" }
+  - name: keys are exact, null stays null, other values untouched
+    args: { tokens: 3, my_password_hint: h, secret: null, amount: 42.5, ok: true }
+    expect: { tokens: 3, my_password_hint: h, secret: null, amount: 42.5, ok: true }
+  - name: a bare string arg is checked as a value
+    args: "Bearer zzz"
+    expect: "[redacted]"

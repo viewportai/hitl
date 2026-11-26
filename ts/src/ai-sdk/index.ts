@@ -34,6 +34,11 @@ export interface AiSdkToolCall {
 }
 
 export interface ApprovalOptions {
+  /**
+   * Who the calls belong to: a conversation or user id (M4). Tool call ids come from the client, so they key
+   * approvals only inside this scope. Required unless `action` sets an actor or tenant (`hitl.scope_required`).
+   */
+  scope?: string;
   /** Per-call action fields: actor, tenant, resource, extra context. */
   action?: (call: AiSdkToolCall) => ActionFields | undefined;
   /** HMAC secret for the SDK's signed approval requests (`experimental_toolApprovalSecret`). */
@@ -58,6 +63,8 @@ export interface ApprovalSettings<T extends Record<string, ToolInput>> {
 
 const GATED = Symbol.for("viewportai.hitl.ai-sdk.gated");
 const GATED_NAME = Symbol.for("viewportai.hitl.ai-sdk.name");
+/** The options `approval()` was built with, so `responses(gate, messages, settings)` uses the same scope. */
+const OPTIONS = Symbol.for("viewportai.hitl.ai-sdk.options");
 
 const isCoreTool = (t: unknown): t is Tool =>
   (typeof t === "object" || typeof t === "function") &&
@@ -104,6 +111,12 @@ export function approval<const T extends Record<string, ToolInput>>(
   tools: T,
   options: ApprovalOptions = {},
 ): ApprovalSettings<T> {
+  if (options.scope === undefined && options.action === undefined)
+    throw new HitlError(
+      "hitl.scope_required",
+      "approval(gate, tools, { scope }) needs a scope (a conversation or user id) or an action hook that sets the actor or tenant: tool call ids come from the client",
+    );
+  const scope = options.scope ?? "-";
   const names = new Map<string, string>();
   // biome-ignore lint/suspicious/noExplicitAny: AI SDK tools are Tool<any, any, any>
   const out: Record<string, SdkTool<any, any, any>> = {};
@@ -153,7 +166,7 @@ export function approval<const T extends Record<string, ToolInput>>(
           // Redeem only: tampered args find no approval and are refused without asking anyone again.
           auth = await gate.redeem(buildAction({ name, key, args, toolCallId: opts.toolCallId }, options), {
             adapter: ADAPTER,
-            scope: "-",
+            scope,
             ...(opts.abortSignal ? { signal: opts.abortSignal } : {}),
           });
         } catch (e) {
@@ -184,7 +197,7 @@ export function approval<const T extends Record<string, ToolInput>>(
       const auth = await gate.authorize(buildAction(call, options), {
         wait: false,
         adapter: ADAPTER,
-        scope: "-",
+        scope,
         // Hook mode: a denial is this call's outcome (emitted here); a grant is emitted by the execution wrapper.
         consume: false,
       });
@@ -197,11 +210,13 @@ export function approval<const T extends Record<string, ToolInput>>(
     }
   };
 
-  return {
+  const settings: ApprovalSettings<T> = {
     tools: out as ApprovalSettings<T>["tools"],
     toolApproval,
     ...(options.secret !== undefined ? { experimental_toolApprovalSecret: options.secret } : {}),
   };
+  Object.defineProperty(settings, OPTIONS, { value: options, enumerable: false });
+  return settings;
 }
 
 // ---------------------------------------------------------------- responses
@@ -239,9 +254,13 @@ export async function responses(
   gate: Gate,
   messages: readonly ModelMessage[],
   tools?: Record<string, ToolInput> | ApprovalSettings<Record<string, ToolInput>>,
-  options: Pick<ApprovalOptions, "action"> = {},
+  options: Pick<ApprovalOptions, "action" | "scope"> = {},
 ): Promise<ModelMessage[]> {
   const set = (tools && "toolApproval" in tools ? tools.tools : tools) as Record<string, unknown> | undefined;
+  const from =
+    (tools && "toolApproval" in tools ? (tools as { [OPTIONS]?: ApprovalOptions })[OPTIONS] : undefined) ?? {};
+  const scopeOf = options.scope ?? from.scope ?? "-";
+  if (options.action === undefined && from.action !== undefined) options = { ...options, action: from.action };
   const nameOf = (key: string): string => {
     const t = set?.[key];
     if (t === undefined) return key;
@@ -279,7 +298,7 @@ export async function responses(
           { name: nameOf(call.toolName), key: call.toolName, args: call.input, toolCallId: call.toolCallId },
           options,
         ),
-        { wait: false, adapter: ADAPTER, scope: "-", consume: false },
+        { wait: false, adapter: ADAPTER, scope: scopeOf, consume: false },
       );
       response =
         auth.status === "pending"

@@ -38,6 +38,7 @@ from viewportai.hitl.crypto import (
 from viewportai.hitl.invariants import HistoryOptions, parse_invariants, record_approval
 from viewportai.hitl.policy import Facts, Policy, normalize_document
 from viewportai.hitl.receipts import ChainHead, digest_receipt, seal, verify_receipts
+from viewportai.hitl.redact import SECRET_KEYS, redact_secrets
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -71,8 +72,12 @@ def _write_results() -> Iterator[None]:
         Path(out).write_text(json.dumps(RESULTS, indent=2, ensure_ascii=False) + "\n", "utf-8")
 
 
-def _policy_of(spec: object) -> Policy:
+def _policy_of(spec: object, overlays: object = None) -> Policy:
+    """``overlays: { <tenant>: document | [documents] }`` load as tenant overlays (``policies/tenants/<tenant>/``)."""
     docs = [normalize_document(d) for d in (spec if isinstance(spec, list) else [spec])]  # pyright: ignore[reportUnknownVariableType]
+    for tenant, o in cast("dict[str, object]", overlays or {}).items():
+        for d in cast("list[object]", o) if isinstance(o, list) else [o]:
+            docs.append(normalize_document(d, tenant=tenant))
     return Policy.from_documents(docs)
 
 
@@ -89,7 +94,7 @@ def _cases(suite: str, key: str = "cases", root: Path | None = None) -> list[Any
 
 @pytest.mark.parametrize(("file", "doc", "case"), _cases("policy-eval"))
 def test_policy_eval(file: str, doc: Doc, case: Doc) -> None:
-    policy = _policy_of(doc["policy"])
+    policy = _policy_of(doc["policy"], doc.get("overlays"))
     options: Doc = case.get("options") or {}
     decision = policy.evaluate(
         case["action"], Facts.of(case.get("facts")), default_timeout_ms=options.get("default_timeout_ms", 3_600_000)
@@ -111,7 +116,7 @@ def test_policy_eval(file: str, doc: Doc, case: Doc) -> None:
 @pytest.mark.parametrize(("file", "doc", "case"), _cases("policy-invalid"))
 def test_policy_invalid(file: str, doc: Doc, case: Doc) -> None:
     with pytest.raises(PolicyError) as err:
-        _policy_of(case["policy"])
+        _policy_of(case["policy"], case.get("overlays"))
     issues = [{"path": i.path, "code": i.code} for i in err.value.issues]
     _record(file, case["name"], {"issues": issues})
     for want in case.get("issues") or []:
@@ -126,10 +131,15 @@ def test_policy_invalid(file: str, doc: Doc, case: Doc) -> None:
 @pytest.mark.parametrize(("file", "doc", "case"), _cases("digest"))
 def test_digest(file: str, doc: Doc, case: Doc) -> None:
     out: Doc = {}
-    if "args" in case:
-        f = freeze_args(case["args"])
-        out["args_jcs"] = f.text
-        out["args_digest"] = f.digest
+    args = json.loads(case["args_json"]) if isinstance(case.get("args_json"), str) else case.get("args")
+    if "args" in case or "args_json" in case:
+        try:
+            f = freeze_args(args)
+            out["args_jcs"] = f.text
+            out["args_digest"] = f.digest
+        except hitl.HitlError as e:
+            out["error"] = e.code
+        assert out.get("error") == case.get("expect_error")
     if "action" in case:
         action = Action.model_validate(case["action"])
         bound: list[str] = case.get("bound_paths") or []
@@ -327,6 +337,21 @@ def test_signatures(file: str, doc: Doc) -> None:
             assert _code(r.ok, r.code) == v["expect"], v["name"]
 
 
+# ---------------------------------------------------------------- redact
+
+
+@pytest.mark.parametrize(("file", "doc"), [pytest.param(f, d, id=f) for f, d in _vectors("redact")])
+def test_redact_key_list(file: str, doc: Doc) -> None:
+    assert list(doc["keys"]) == list(SECRET_KEYS)
+
+
+@pytest.mark.parametrize(("file", "doc", "case"), _cases("redact"))
+def test_redact(file: str, doc: Doc, case: Doc) -> None:
+    redacted = redact_secrets(case["args"])
+    _record(file, case["name"], {"redacted": redacted})
+    assert redacted == case["expect"]
+
+
 # ---------------------------------------------------------------- invariants
 
 INV_T0 = 1795597200000.0  # 2026-11-25T09:00:00.000Z
@@ -450,7 +475,13 @@ class _DurableAdapter:
 
     async def _authorize(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
         key = step.get("key")
-        a = await g.authorize(step["action"], wait=False, execution_key=key if isinstance(key, str) else None)
+        adapter = step.get("adapter")
+        a = await g.authorize(
+            step["action"],
+            wait=False,
+            execution_key=key if isinstance(key, str) else None,
+            adapter=adapter if isinstance(adapter, str) else None,
+        )
         out: Doc = {"status": a.status, "consumed": a.consumed}
         if a.code:
             out["code"] = a.code

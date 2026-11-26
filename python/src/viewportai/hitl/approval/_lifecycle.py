@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from viewportai.core import iso_timestamp
 
 from .._time import parse_iso
-from .._types import Approval, Effect, Requirement, Review
+from .._types import Approval, Effect, Requirement, Review, requirement_rules
 from ..policy import ApproverSpec
 
 if TYPE_CHECKING:
@@ -135,21 +135,35 @@ def satisfy(approval: Approval, ctx: ReviewContext, trusted_ids: Set[str] = froz
     target = approval.target_digest
     # A review counts for the action it saw, or for the edited action it produced.
     approvals = [r for r in approval.reviews if r.answer == "approve" and target in (r.digest, r.edit_digest)]
-    out: list[Requirement] = []
-    for req in approval.requirements:
-        who = {
-            r.by
-            for r in approvals
-            if r.id in trusted_ids
-            or r.decided_via == "resume_payload"
-            or (
+    # H2: reviews are assigned in the order they arrived. A person (resolved identity, else ``by``) counts once in the
+    # whole approval, toward the first unsatisfied requirement (in decision order) they are eligible for. Trusted
+    # resume payloads are the host's own decision and count for every requirement.
+    reqs = approval.requirements
+    counted: list[set[str]] = [set() for _ in reqs]
+    used: set[str] = set()
+    for r in approvals:
+        person = r.identity if r.identity is not None else r.by
+        if r.id in trusted_ids or r.decided_via == "resume_payload":
+            for c in counted:
+                c.add(person)
+            continue
+        if person in used:
+            continue
+        for i, req in enumerate(reqs):
+            if len(counted[i]) >= req.quorum or person in counted[i]:
+                continue
+            if r.for_approver is not None and r.for_approver != req.approver:
+                continue
+            ok = (
                 _declared(r.by, req.approver, ctx) and req.approver in (r.eligible_for or ())
                 if req.approver in ctx.host_reviewed
                 else _declared(r.by, req.approver, ctx)
             )
-        }
-        out.append(req.model_copy(update={"satisfied": len(who) >= req.quorum}))
-    return tuple(out)
+            if ok:
+                counted[i].add(person)
+                used.add(person)
+                break
+    return tuple(req.model_copy(update={"satisfied": len(counted[i]) >= req.quorum}) for i, req in enumerate(reqs))
 
 
 def _self_approval_allowed(names: Sequence[str], approvers: Mapping[str, ApproverSpec]) -> bool:
@@ -215,6 +229,11 @@ def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> Revi
             "at": review.at if review.at is not None else at,
             **({"edit_digest": ctx.edit.digest} if review.edited_args is not None and ctx.edit is not None else {}),
             **({"eligible_for": tuple(eligible_names)} if ctx.host_reviewed and not ctx.trusted else {}),
+            **(
+                {"identity": ctx.reviewer_identity}
+                if ctx.reviewer_identity and ctx.reviewer_identity != review.by
+                else {}
+            ),
         }
     )
     base = approval.model_copy(update={"reviews": (*approval.reviews, recorded), "version": approval.version + 1})
@@ -256,11 +275,11 @@ def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> Revi
                 ),
                 decided=True,
             )
-        have = {(r.rule, r.approver) for r in approval.requirements}
+        have = {(rule, r.approver) for r in approval.requirements for rule in requirement_rules(r)}
         added = tuple(
-            Requirement(rule=r.rule, approver=r.approver, quorum=r.quorum, satisfied=False)
+            r.model_copy(update={"satisfied": False})
             for r in edit.requirements
-            if (r.rule, r.approver) not in have
+            if any((rule, r.approver) not in have for rule in requirement_rules(r))
         )
         nxt = base.model_copy(
             update={

@@ -24,7 +24,9 @@ The JSON Schema ships in the package (`@viewportai/hitl/schemas/policy/v1.json`)
 
 Several files (`policies/*.yaml`) merge: rules and approvers are unioned and a duplicate id is a load error; the
 effective `default` is the most restrictive. Files under `policies/tenants/<tenant>/` add rules only for actions with
-that `tenant`, so a tenant can tighten the base policy but never loosen it.
+that `tenant`, so a tenant can tighten the base policy but never loosen it: the base policy (its rules and its
+default) is evaluated on its own and the more restrictive outcome wins, overlay rules may only `ask` or `deny`, and
+`on_timeout: allow` is a load error in an overlay.
 
 ## Rule
 

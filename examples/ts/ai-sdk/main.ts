@@ -72,7 +72,8 @@ const issue_refund = tool({
   },
 });
 
-const gated = approval(gate, { issue_refund }); // { tools, toolApproval }
+// Tool call ids come from the client, so approvals are scoped to the conversation (or user) they belong to.
+const gated = approval(gate, { issue_refund }, { scope: "conversation-42" }); // { tools, toolApproval }
 // #endregion
 
 // #region first-call

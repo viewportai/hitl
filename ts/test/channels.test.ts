@@ -215,11 +215,11 @@ describe("webhook", () => {
 });
 
 describe("web links", () => {
-  it("adds signed links to requests; a link answers once and only as bound", async () => {
+  it("never puts signed links in another channel's delivery; a link answers once and only as bound", async () => {
     const { gate, handler, slackApi } = setup();
     const a = await pending(gate, "pay");
     const card = JSON.stringify(slackApi.calls[0]?.body);
-    expect(card).toContain("https://approve.example/a?token=");
+    expect(card).not.toContain("token=");
     const email = await pending(gate, "email", "c2");
     const request = gate.request(email, "links");
     const ch = gate.channels.get("web") as ReturnType<typeof web>;

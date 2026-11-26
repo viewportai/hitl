@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import re
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -56,6 +57,7 @@ __all__ = [
     "ClaudeToolCall",
     "GatedCanUseTool",
     "can_use_tool",
+    "default_hook_timeout_s",
     "hooks",
     "keep_alive",
     "resumer",
@@ -63,8 +65,27 @@ __all__ = [
 ]
 
 ADAPTER: Final = "claude-agent-sdk"
-DEFAULT_TIMEOUT_S: Final = 3600
-"""PreToolUse hook timeout. A callback that times out blocks the call; the SDK and CLI default is 600 seconds."""
+HOOK_TIMEOUT_MARGIN_S: Final = 30
+"""How long a waiting hook outlives the longest approval it can wait for."""
+
+
+def default_hook_timeout_s(gate: Gate) -> int:
+    """The longest approval wait the policy allows (rule, approver or the gate's default timeout), plus a margin
+    (review M5). A gate with a policy resolver uses its default timeout."""
+    try:
+        policy = gate.policy
+    except HitlError:
+        return math.ceil(gate.approval_timeout_ms / 1000) + HOOK_TIMEOUT_MARGIN_S
+    longest = max(
+        [
+            gate.approval_timeout_ms,
+            *(r.timeout_ms or 0 for r in policy.rules),
+            *(a.timeout_ms or 0 for a in policy.approvers.values()),
+        ]
+    )
+    return math.ceil(longest / 1000) + HOOK_TIMEOUT_MARGIN_S
+
+
 _WRAPPED: Final = "__viewport_hitl_claude__"
 
 
@@ -265,7 +286,7 @@ def hooks(
     *,
     only: str | Sequence[str] | None = None,
     mode: Literal["wait", "suspend"] = "wait",
-    timeout: float = DEFAULT_TIMEOUT_S,
+    timeout: float | None = None,
     action: ActionFn | None = None,
 ) -> dict[HookEvent, list[HookMatcher]]:
     """``ClaudeAgentOptions.hooks``: a ``PreToolUse`` gate plus ``PostToolUse`` / ``PostToolUseFailure`` hooks that
@@ -278,8 +299,13 @@ def hooks(
     ``mode="wait"`` (default) awaits the decision in the hook. ``mode="suspend"`` returns ``defer``: the run ends with
     ``stop_reason="tool_deferred"`` and resumes once decided (see ``resumer``). Claude honors ``defer`` only in
     non-interactive runs with a single tool call in the turn, so with several calls in flight the hook waits instead.
-    ``timeout`` (seconds) bounds the hook: a timed-out PreToolUse callback blocks the call.
+    ``timeout`` (seconds) is passed to the SDK's matchers. Default: the longest approval timeout the gate's policy can
+    produce, plus 30 s, so a waiting hook outlives every approval it waits for (review M5). The SDK's own default is
+    600 s; we have not verified an upper cap or what the SDK does with a callback that times out, so keep approval
+    timeouts within what your runtime allows and prefer ``mode="suspend"`` for long approvals.
     """
+    if timeout is None:
+        timeout = default_hook_timeout_s(gate)
     if mode not in ("wait", "suspend"):
         raise HitlError("hitl.adapter_options", f"mode must be 'wait' or 'suspend', got {mode!r}")
     state = _state_of(gate)

@@ -1,10 +1,10 @@
 """``viewportai.hitl.pydantic_ai``: Pydantic AI integration (DESIGN 7.7), ``viewport-hitl[pydantic-ai]``.
 
-    agent = Agent(model, toolsets=[hitl.pydantic_ai.toolset(gate, [issue_refund])],
-                  output_type=[str, DeferredToolRequests])
+    tools = hitl.pydantic_ai.toolset(gate, [issue_refund], scope=conversation_id)
+    agent = Agent(model, toolsets=[tools], output_type=[str, DeferredToolRequests])
     result = await agent.run("Refund A-1002 for $900")                 # output: DeferredToolRequests while pending
     # later, after the approval was decided anywhere:
-    results = await hitl.pydantic_ai.results(gate, result.output)      # decisions read from the gate's store
+    results = await hitl.pydantic_ai.results(gate, result.output, toolset=tools)  # decisions from the gate's store
     await agent.run(message_history=result.all_messages(), deferred_tool_results=results)
 
 Pending approvals use Pydantic AI's deferred tools: the gated call raises ``ApprovalRequired`` and the run ends with
@@ -85,7 +85,18 @@ ScopeFn: TypeAlias = Callable[[PydanticAIToolCall], "str | None"]
 @dataclass(frozen=True, slots=True)
 class _Options:
     action: ActionFn | None
-    scope: ScopeFn | None
+    scope: str | ScopeFn | None
+
+    @staticmethod
+    def checked(action: ActionFn | None, scope: str | ScopeFn | None) -> _Options:
+        """Tool call ids come from the model's client, so approval keys need a scope the host owns (review M4)."""
+        if scope is None and action is None:
+            raise HitlError(
+                "hitl.scope_required",
+                "toolset(gate, tools, scope=...) needs a scope (a conversation or user id) or an action hook that sets "
+                "the actor or tenant: tool call ids come from the client",
+            )
+        return _Options(action=action, scope=scope)
 
     def action_of(self, call: PydanticAIToolCall) -> dict[str, Any]:
         extra: ActionFields = (self.action(call) if self.action is not None else None) or {}
@@ -104,7 +115,7 @@ class _Options:
         return out
 
     def scope_of(self, call: PydanticAIToolCall) -> str:
-        s = self.scope(call) if self.scope is not None else None
+        s = self.scope if isinstance(self.scope, str) else self.scope(call) if self.scope is not None else None
         return s if s else "-"
 
 
@@ -219,19 +230,21 @@ def toolset(
     tools: AbstractToolset[Any] | Sequence[ToolInput],
     *,
     action: ActionFn | None = None,
-    scope: ScopeFn | None = None,
+    scope: str | ScopeFn | None = None,
 ) -> GatedToolset:
     """A gated toolset for ``Agent(toolsets=[...])``. Pass a toolset (an MCP server, a ``FunctionToolset``) or a list
     of tools and functions; ``@gate`` functions and gated core tools are unwrapped, so a call is never gated twice.
     Give the agent ``output_type=[..., DeferredToolRequests]`` so a pending approval ends the run instead of failing it.
 
-    ``action`` derives per-call action fields (actor, tenant, resource, context), e.g. from ``call.ctx.deps``.
-    ``scope`` sets the approval key scope (a conversation id); the default ``-`` relies on unique tool call ids."""
+    ``scope`` (a conversation or user id, or a function of the call) keys approvals: tool call ids come from the
+    model's client, so ``scope`` or an ``action`` hook that sets the actor or tenant is required
+    (``hitl.scope_required``). ``action`` derives per-call action fields (actor, tenant, resource, context), e.g. from
+    ``call.ctx.deps``."""
     if isinstance(tools, AbstractToolset):
         inner: AbstractToolset[Any] = tools
     else:
         inner = FunctionToolset([_as_tool(t) for t in tools])
-    return GatedToolset(wrapped=inner, gate=gate, options=_Options(action=action, scope=scope))
+    return GatedToolset(wrapped=inner, gate=gate, options=_Options.checked(action, scope))
 
 
 # ---------------------------------------------------------------- resuming
@@ -242,14 +255,16 @@ async def results(
     requests: DeferredToolRequests,
     *,
     wait: bool = False,
+    toolset: GatedToolset | None = None,
     action: ActionFn | None = None,
-    scope: ScopeFn | None = None,
+    scope: str | ScopeFn | None = None,
 ) -> DeferredToolResults:
     """``DeferredToolResults`` for the approvals in ``requests``, decided from the gate's store: ``ToolApproved()`` for
     granted calls (the toolset applies any edits from the store when it redeems), ``ToolDenied(message)`` for refused
     ones. Calls still pending are left out (``requests.remaining(results)`` lists them); ``wait=True`` waits for each
-    decision instead. Never creates an approval. Pass the same ``action`` and ``scope`` as to ``toolset()``."""
-    opts = _Options(action=action, scope=scope)
+    decision instead. Never creates an approval. Pass the ``toolset`` the agent ran with (its scope and action hook
+    are reused), or the same ``action`` and ``scope`` as to ``toolset()``."""
+    opts = toolset.options if toolset is not None and toolset.options is not None else _Options.checked(action, scope)
     approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
     for part in requests.approvals:
         tid = part.tool_call_id

@@ -84,7 +84,6 @@ class WebhookReceiver:
                 # a holder of the webhook secret can never answer as a ``slack:`` (or any other channel's) member.
                 by=f"webhook:{self._c.name}:{d['by']}",
                 digest=d["digest"],
-                decided_via="channel",
                 reason=d["reason"] if isinstance(d.get("reason"), str) else None,
                 message=d["message"] if isinstance(d.get("message"), str) else None,
                 edited_args=d.get("edited_args") if d["answer"] == "approve" else None,
@@ -115,6 +114,9 @@ class WebhookChannel:
         self._now = now or (lambda: time.time() * 1000)
         self.tolerance_s = tolerance_s
         self._receiver = WebhookReceiver(self)
+
+    kind = "webhook"
+    """What kind of channel this is (lint's ``hitl.shared_secret_quorum`` check)."""
 
     @property
     def name(self) -> str:

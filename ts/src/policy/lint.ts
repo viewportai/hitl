@@ -16,6 +16,8 @@ export interface LintFinding {
 export interface LintOptions {
   /** Channel names that will be configured (enables the reachable-approver check). */
   channels?: readonly string[];
+  /** Channel kinds by name (`webhook`, `slack`, ...). A channel named `webhook` is a webhook when absent. */
+  channelKinds?: Readonly<Record<string, string>>;
   /** Approver names registered in code. */
   codeApprovers?: readonly string[];
   /** Tool names and input schemas the agent has (enables coverage and dead-path checks). */
@@ -52,6 +54,18 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
       path: "default",
       message: "default: allow lets every unmentioned tool run; prefer deny",
     });
+  }
+  for (const a of policy.approvers.values()) {
+    const kind = options.channelKinds?.[a.channel] ?? (a.channel === "webhook" ? "webhook" : undefined);
+    if (kind === "webhook" && (a.quorum ?? 1) > 1 && !(a.members && a.members.length > 0)) {
+      out.push({
+        level: "warning",
+        code: "hitl.shared_secret_quorum",
+        path: `approvers.${a.name}.quorum`,
+        message: `quorum ${a.quorum} on webhook channel "${a.channel}": one shared secret is one identity, so a holder of it can supply every approval; use members, or a channel that authenticates people`,
+        ...(a.source ?? {}),
+      });
+    }
   }
   const denies = policy.rules.filter((r) => r.effect === "deny" && unconditional(r));
   for (const r of policy.rules) {

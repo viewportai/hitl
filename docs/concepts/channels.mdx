@@ -69,6 +69,15 @@ receives your requests cannot sign answers. In the marketing example, a reply si
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#outbound-cannot-answer</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#outbound-cannot-answer</include>
 
+One webhook secret is one identity: anyone holding it can send every answer. A `quorum` above 1 on an approver whose
+channel is a webhook therefore proves nothing, and `viewport-hitl check` and the gate warn
+(`hitl.shared_secret_quorum`). Use `members`, or a channel that authenticates people.
+
+Within one approval, a person counts once: toward the first unsatisfied requirement they may answer for. Rules that
+route to the same approver share one requirement (the highest quorum), so two approvers always need two people.
+Signed web links count only for the approver they were signed for, and they are never copied into other channels'
+deliveries (they are bearer credentials).
+
 ## What the gate checks on every inbound request
 
 - The signature over the **raw body**, before anything parses it: Slack's `v0` signature, or Standard Webhooks

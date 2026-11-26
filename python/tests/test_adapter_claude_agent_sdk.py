@@ -146,7 +146,11 @@ def test_hooks_shape_fails_closed_and_compiles_only_to_an_anchored_regex(world: 
     h = cas.hooks(world.gate, only=["mcp__payments__*", "Ba?h", "x[ab]y", "a\\*b", "k[!\\]]z", "q[]]"])
     pre = h["PreToolUse"][0]
     assert pre.on_failure == "block"
-    assert pre.timeout == cas.DEFAULT_TIMEOUT_S
+    # The finance approver waits up to 4h: the hook outlives it by 30 s (review M5).
+    assert pre.timeout == 14_430
+    assert cas.hooks(world.gate, timeout=60)["PreToolUse"][0].timeout == 60
+    assert cas.default_hook_timeout_s(hitl.Gate({"x": "ask"}, default_timeout="10m")) == 630
+    assert cas.default_hook_timeout_s(hitl.Gate(policy_resolver=lambda t: {})) == 3630
     assert pre.matcher == "^(?:mcp__payments__.*|Ba.h|x.y|a\\*b|k.z|q.)$"
     assert h["PostToolUse"][0].matcher == pre.matcher
     assert cas.hooks(world.gate)["PreToolUse"][0].matcher is None

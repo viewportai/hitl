@@ -7,3 +7,16 @@ cases:
   - name: action digest binds context the policy reads
     action: { tool: issue_refund, args: { amount: 900 }, call_id: toolu_1, actor: { id: "user:42" }, context: { env: production, trace_id: abc } }
     bound_paths: [context.env]
+  - name: the largest safe integer is exact
+    args: { n: 9007199254740991, m: -9007199254740991 }
+    expect_args_jcs: '{"m":-9007199254740991,"n":9007199254740991}'
+  # YAML loaders refuse unsafe integers, so these args are JSON text (`args_json`), parsed by the runner.
+  - name: 2^53 is refused, not rounded
+    args_json: '{"n":9007199254740992}'
+    expect_error: hitl.invalid_args
+  - name: a negative unsafe integer deep in args is refused
+    args_json: '{"items":[{"qty":1},{"qty":-9007199254740993}]}'
+    expect_error: hitl.invalid_args
+  - name: null args are no args
+    args: null
+    expect_args_jcs: "{}"

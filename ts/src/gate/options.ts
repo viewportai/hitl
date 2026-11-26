@@ -69,7 +69,14 @@ export interface GateOptions {
   receiptsRequired?: boolean;
   /** Default `wait`. Adapters pick per call. */
   mode?: GateMode;
+  /**
+   * Maps a principal to a person for self-approval and distinct-reviewer checks. A function that throws, returns
+   * no string, or exceeds `identitiesTimeoutMs` rejects the review (`hitl.identity_unavailable`); without a resolver,
+   * raw ids are compared (best effort).
+   */
   identities?: IdentityResolver;
+  /** Per identities call. Default 5000 ms, on the gate's clock. */
+  identitiesTimeoutMs?: number;
   /**
    * Host decision on who may answer (D3): called for approvers whose YAML `members` is `{ permission }` (the host
    * decides) or a list (list membership AND the host's yes). Errors and timeouts reject (`hitl.not_a_member`).
@@ -80,8 +87,12 @@ export interface GateOptions {
   scorers?: Readonly<Record<string, Scorer>>;
   /** Per scorer. Default 1000 ms. */
   scorerTimeoutMs?: number;
-  /** Runs before args are persisted or sent to a channel. Digests always cover the unredacted args. */
-  redact?: (args: unknown, action: Readonly<Action>) => unknown;
+  /**
+   * Runs before args are persisted or sent to a channel. Digests always cover the unredacted args. Default: mask
+   * secrets (`redactSecrets`: keys like `password`, `token`, `authorization`, and values like `Bearer ...`, `sk-...`).
+   * `false` stores and shows args as given.
+   */
+  redact?: ((args: unknown, action: Readonly<Action>) => unknown) | false;
   /** What to tell the model on refusal. */
   denyMessage?: (authorization: Authorization) => string;
   /**
@@ -103,6 +114,12 @@ export interface GateOptions {
   tenant?: string;
   /** Approval timeout when neither rule nor approver sets one. Default `1h`. */
   defaultTimeout?: string;
+  /**
+   * How long a consume under a key the gate derived (adapter, scope, call id) holds it (C1). While the lease is live a
+   * second consume of the same call is refused (`hitl.execution_in_progress`, retryable); after it, the next consume
+   * takes over once. Host-passed `executionKey`s are re-entrant instead. Default `5m`.
+   */
+  executionLease?: string;
   /** How long a limit reservation lives if the process dies before commit. Default `15m`. */
   reservationTtl?: string;
   /** Invariant enforcement: history bounds and whether the gate's own outcomes satisfy approval selectors. */
@@ -158,6 +175,8 @@ export interface RespondOptions {
   /** Count this review for every requirement (trusted resume payloads, `trust_resume`). Recorded on receipts. */
   trusted?: boolean;
   via?: Review["decided_via"];
+  /** The review counts only toward this approver's requirement (signed web links carry it). */
+  forApprover?: string;
 }
 
 export interface PolicyInfo {
@@ -211,6 +230,7 @@ const OPTION_KEYS = new Set([
   "receiptsRequired",
   "mode",
   "identities",
+  "identitiesTimeoutMs",
   "reviewer",
   "reviewerTimeoutMs",
   "scorers",
@@ -228,6 +248,7 @@ const OPTION_KEYS = new Set([
   "tenant",
   "defaultTimeout",
   "reservationTtl",
+  "executionLease",
   "pollMs",
   "statusInterval",
   "default",

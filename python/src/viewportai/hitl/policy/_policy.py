@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -18,6 +19,7 @@ from ._normalize import (
     PolicyDocument,
     PolicyTest,
     Rule,
+    effect_rank,
     merge_documents,
     normalize_document,
 )
@@ -223,7 +225,16 @@ class Policy:
         a = as_action(action)
         f = Facts.of(facts)
         decision = evaluate_policy(self._merged, a, f, default_timeout_ms=default_timeout_ms)
-        return apply_invariants(self._merged, a, decision, f, default_timeout_ms=default_timeout_ms)
+        full = apply_invariants(self._merged, a, decision, f, default_timeout_ms=default_timeout_ms)
+        # M2: a tenant overlay can only tighten. The base policy (its rules and its default) is evaluated on its own
+        # and the more restrictive outcome wins, so an overlay rule never turns the base default deny into an ask.
+        if a.tenant is not None and any(r.tenant == a.tenant for r in self._merged.rules):
+            merged = replace(self._merged, rules=tuple(r for r in self._merged.rules if r.tenant is None))
+            base_decision = evaluate_policy(merged, a, f, default_timeout_ms=default_timeout_ms)
+            base = apply_invariants(merged, a, base_decision, f, default_timeout_ms=default_timeout_ms)
+            if effect_rank(base.effect) > effect_rank(full.effect):
+                return base
+        return full
 
     def __repr__(self) -> str:
         return f"Policy(rules={len(self.rules)}, default={self.default!r}, digest={self.digest[:19]}...)"

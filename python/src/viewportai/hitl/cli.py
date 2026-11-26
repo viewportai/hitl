@@ -117,16 +117,13 @@ class CliChannel:
             answer = self._question(f"{choices}: ").strip().lower()
             if answer in ("a", "approve"):
                 reason = self._question("Reason (optional): ").strip()
-                return ReviewInput(
-                    answer="approve", by=self._identity, digest=request.digest, decided_via="cli", reason=reason or None
-                )
+                return ReviewInput(answer="approve", by=self._identity, digest=request.digest, reason=reason or None)
             if answer in ("d", "deny"):
                 message = self._question("Reason, shown to the agent (optional): ").strip()
                 return ReviewInput(
                     answer="deny",
                     by=self._identity,
                     digest=request.digest,
-                    decided_via="cli",
                     message=message or None,
                     reason=message or None,
                 )
@@ -140,7 +137,6 @@ class CliChannel:
                     answer="approve",
                     by=self._identity,
                     digest=request.digest,
-                    decided_via="cli",
                     edited_args=edited,
                     reason="edited in the terminal",
                 )

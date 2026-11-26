@@ -13,6 +13,7 @@ import type {
   Conflict,
   Execution,
   GrantQuery,
+  HeldReservation,
   HistoryAppendOptions,
   HistoryEntry,
   HitlStore,
@@ -367,9 +368,24 @@ export class PostgresStore implements HitlStore {
     });
   }
 
-  async commit(id: string): Promise<void> {
+  async commit(id: string, _now?: number, held?: HeldReservation): Promise<void> {
     this.writable();
-    await this.q(`UPDATE ${this.t.limits} SET state = 'committed' WHERE id = $1`, [id]);
+    if (!held) {
+      await this.q(`UPDATE ${this.t.limits} SET state = 'committed' WHERE id = $1`, [id]);
+      return;
+    }
+    // M1: upsert, so a reservation cleaned after its TTL still counts once committed.
+    await this.q(
+      `INSERT INTO ${this.t.limits} (id, key, amount, at, state, expires_at) VALUES ($1, $2, $3, $4, 'committed', 0)
+       ON CONFLICT (id) DO UPDATE SET state = 'committed'`,
+      [id, held.key, held.amount, held.at],
+    );
+  }
+
+  /** M1: a reservation of an unsettled execution never expires (8.64e15 is the largest Date). */
+  async hold(id: string): Promise<void> {
+    this.writable();
+    await this.q(`UPDATE ${this.t.limits} SET expires_at = 8.64e15 WHERE id = $1 AND state = 'reserved'`, [id]);
   }
 
   async release(id: string): Promise<void> {
@@ -429,6 +445,21 @@ export class PostgresStore implements HitlStore {
 
   async getExecution(key: string): Promise<Execution | null> {
     const r = await this.q(`SELECT doc FROM ${this.t.executions} WHERE key = $1`, [key]);
+    return r.rows[0] ? doc<Execution>(r.rows[0]) : null;
+  }
+
+  async takeoverExecution(
+    key: string,
+    expectedOwner: string | null,
+    owner: string,
+    leaseUntil: number,
+  ): Promise<Execution | null> {
+    this.writable();
+    const r = await this.q(
+      `UPDATE ${this.t.executions} SET doc = doc || jsonb_build_object('owner', $3::text, 'lease_until', $4::double precision)
+       WHERE key = $1 AND status = 'consumed' AND (doc->>'owner') IS NOT DISTINCT FROM $2 RETURNING doc`,
+      [key, expectedOwner, owner, leaseUntil],
+    );
     return r.rows[0] ? doc<Execution>(r.rows[0]) : null;
   }
 

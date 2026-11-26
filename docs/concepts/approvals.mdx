@@ -29,6 +29,11 @@ every answer as a **Review**.
 - A review is `rejected` when its author is not a listed member (`hitl.not_a_member`), approves their own action
   (`hitl.self_approval`, through the `identities` resolver you give the gate), or echoes a digest other than the one
   under review.
+- Channels always send the digest the reviewer saw. A review passed to `gate.respond` without `digest` binds to the
+  action under review right now, so a host UI must pass the digest it showed: otherwise an answer given on a page
+  opened before an edit would count for the edited action.
+- If an `identities` resolver fails (throws, returns nothing, or times out), the review is rejected
+  (`hitl.identity_unavailable`); without a resolver, raw ids are compared.
 
 `respond` returns a value, never an exception for these outcomes: `accepted`, `duplicate`, `conflict`, `rejected`
 or `not_found`.
@@ -104,6 +109,11 @@ the policy evaluates it, and the tool runs with exactly the edited arguments, ne
 
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit</include>
+
+Secrets are masked by default before anything is stored or delivered: values under keys such as `password`,
+`token`, `api_key`, `authorization`, `cookie` or `client_secret` (any case), and strings that look like credentials
+(`Bearer ...`, `sk-...`, `sk_live_...`, `ghp_...`, `xoxb-...`) become `"[redacted]"`. Digests still cover the real
+args. Pass your own `redact` function to replace the default, or `redact=False` / `redact: false` to opt out.
 
 When the request shown to approvers was redacted (the gate's `redact` hook changed the args), the request carries
 `redacted: true` and edits are refused (`hitl.edits_redacted`, recorded on the receipt chain, the approval stays

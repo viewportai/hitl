@@ -1,0 +1,22 @@
+name: tenant overlays only tighten (review M2)
+policy:
+  default: deny
+  approvers: { ops: { channel: inbox } }
+  rules:
+    refunds: { ask: issue_refund, approver: ops }
+    reads: { allow: lookup }
+overlays:
+  acme:
+    rules:
+      acme-drops: { ask: drop_database }
+      acme-lookups: { ask: lookup }
+cases:
+  - name: an overlay ask never loosens the base default deny
+    action: { tool: drop_database, tenant: acme }
+    expect: { effect: deny, rules: [] }
+  - name: an overlay ask tightens a base allow
+    action: { tool: lookup, tenant: acme }
+    expect: { effect: ask, rules: [acme-lookups] }
+  - name: other tenants are unaffected
+    action: { tool: lookup, tenant: beta }
+    expect: { effect: allow, rules: [reads] }

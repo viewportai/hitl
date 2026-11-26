@@ -48,10 +48,10 @@ async def test_adapters_derive_a_deterministic_execution_key() -> None:
     action = {"tool": "send", "call_id": "toolu_1", "args": {"to": "a"}}
     a = await gate.authorize(action, adapter="langgraph", scope="t-9")
     assert a.execution_key is not None and a.execution_key.startswith("langgraph:t-9:toolu_1:sha256:")
+    # A derived key is leased (C1): a second consume while the first is live is refused, retryable.
     again = await gate.redeem(action, adapter="langgraph", scope="t-9")
-    assert again.granted and again.execution_key == a.execution_key
-    await again.succeeded()
-    await a.succeeded()  # the same key: idempotent across Authorizations
+    assert (again.granted, again.code, again.retryable) == (False, "hitl.execution_in_progress", True)
+    await a.succeeded()
     assert (await gate.redeem(action, adapter="langgraph", scope="t-9")).code == "hitl.already_used"
     plain = await gate.authorize({"tool": "send"})
     assert plain.execution_key is not None and plain.execution_key.startswith("exe_")

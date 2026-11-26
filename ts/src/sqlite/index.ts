@@ -14,6 +14,7 @@ import type {
   Conflict,
   Execution,
   GrantQuery,
+  HeldReservation,
   HistoryAppendOptions,
   HistoryEntry,
   HitlStore,
@@ -391,9 +392,26 @@ export class SqliteStore implements HitlStore {
     });
   }
 
-  async commit(id: string): Promise<void> {
+  async commit(id: string, _now?: number, held?: HeldReservation): Promise<void> {
     this.writable();
-    this.st(await this.conn(), "UPDATE hitl_limits SET state = 'committed' WHERE id = ?").run(id);
+    const db = await this.conn();
+    if (!held) {
+      this.st(db, "UPDATE hitl_limits SET state = 'committed' WHERE id = ?").run(id);
+      return;
+    }
+    // M1: upsert, so a reservation cleaned after its TTL still counts once committed.
+    this.st(
+      db,
+      "INSERT INTO hitl_limits (id, key, amount, at, state, expires_at) VALUES (?, ?, ?, ?, 'committed', 0) ON CONFLICT (id) DO UPDATE SET state = 'committed'",
+    ).run(id, held.key, held.amount, held.at);
+  }
+
+  /** M1: a reservation of an unsettled execution never expires (8.64e15 is the largest Date). */
+  async hold(id: string): Promise<void> {
+    this.writable();
+    this.st(await this.conn(), "UPDATE hitl_limits SET expires_at = 8.64e15 WHERE id = ? AND state = 'reserved'").run(
+      id,
+    );
   }
 
   async release(id: string): Promise<void> {
@@ -463,6 +481,26 @@ export class SqliteStore implements HitlStore {
   async getExecution(key: string): Promise<Execution | null> {
     const row = this.st(await this.conn(), "SELECT doc FROM hitl_executions WHERE key = ?").get(key);
     return row ? parse<Execution>(row) : null;
+  }
+
+  async takeoverExecution(
+    key: string,
+    expectedOwner: string | null,
+    owner: string,
+    leaseUntil: number,
+  ): Promise<Execution | null> {
+    return this.tx((db) => {
+      const row = this.st(db, "SELECT doc FROM hitl_executions WHERE key = ? AND status = 'consumed'").get(key);
+      if (!row) return null;
+      const e = parse<Execution>(row);
+      if ((e.owner ?? null) !== expectedOwner) return null;
+      const next: Execution = { ...e, owner, lease_until: leaseUntil };
+      this.st(db, "UPDATE hitl_executions SET doc = ? WHERE key = ? AND status = 'consumed'").run(
+        JSON.stringify(next),
+        key,
+      );
+      return next;
+    });
   }
 
   async settleExecution(

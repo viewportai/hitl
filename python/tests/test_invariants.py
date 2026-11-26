@@ -192,7 +192,8 @@ async def test_history_failures_are_reported_never_raised() -> None:
     )
     auth = await gate.authorize({"tool": "x", **thread("c")})
     await auth.succeeded()
-    assert auth.granted and "hitl.history_failed" in errors
+    await gate.idle()  # retries in the background, then reports it lost (review Low)
+    assert auth.granted and "hitl.history_lost" in errors
 
 
 async def test_never_selectors_tenants_and_event_selectors() -> None:
@@ -229,7 +230,8 @@ async def test_ask_invariant_on_an_ask_rule_adds_a_requirement() -> None:
     )
     d = policy.evaluate({"tool": "pay"})
     assert d.effect == "ask" and d.rules == ("big", "invariant:watch") and d.timeout_ms == 600_000
-    assert [r.rule for r in d.requirements] == ["big", "invariant:watch"]
+    # Both route to the default approver, so they merge into one requirement (review H2).
+    assert [(r.rule, r.rules) for r in d.requirements] == [("big", ("big", "invariant:watch"))]
     denied = hitl.Policy.from_object(
         {"rules": {"x": {"deny": "pay"}}, "invariants": [{"name": "n", "never": {"tool": "pay"}}]}
     )

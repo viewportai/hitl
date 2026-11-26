@@ -30,11 +30,17 @@ export interface Action {
 }
 
 export interface Requirement {
+  /** The first rule that routed here; `rules` lists them all. */
   rule: string;
   approver: string;
   quorum: number;
   satisfied?: boolean;
+  /** Every rule routed to this approver (H2: one requirement per approver, max quorum). Absent: just `rule`. */
+  rules?: string[];
 }
+
+/** Every rule a requirement stands for. */
+export const requirementRules = (r: Requirement): string[] => r.rules ?? [r.rule];
 
 export interface GrantSpec {
   scope: "session" | "thread" | "actor";
@@ -60,6 +66,10 @@ export interface Review {
   eligible_for?: string[];
   /** Set by the gate on an approve with edits: the digest of the edited action this review produced. */
   edit_digest?: string;
+  /** Set by the gate: the person behind `by` from the identities resolver, when it differs from `by` (H2). */
+  identity?: string;
+  /** Set by the gate for reviews that may count only for one approver (a signed web link's `approver` claim). */
+  for_approver?: string;
 }
 
 export interface Delivery {
@@ -129,6 +139,11 @@ export interface Grant {
   match: "exact" | "tool";
   action_digest: string | null;
   approval_id: string;
+  /**
+   * The requirements the creating approval satisfied (H1). A grant turns an ask into allow only when every
+   * requirement of the new decision is in this set (same rule id and approver); a grant without it never applies.
+   */
+  requirements?: { rule: string; approver: string }[];
   created_at: string;
   expires_at: string;
   revoked_at: string | null;

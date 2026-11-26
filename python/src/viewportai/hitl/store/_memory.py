@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from viewportai.core import new_id
 
-from .._types import Approval, ApprovalStatus, Execution, Grant
+from .._types import Approval, ApprovalStatus, Execution, Grant, HeldReservation
 from ..receipts import ChainHead, Receipt
 from ._types import (
     ANY_TENANT,
@@ -230,11 +230,22 @@ class MemoryStore:
             self._usage.append(_Usage(rid, key, amount, now, "reserved", now + ttl_ms))
             return ReserveResult(ok=True, id=rid)
 
-    async def commit(self, reservation_id: str, now: float) -> None:
+    async def commit(self, reservation_id: str, now: float, held: HeldReservation | None = None) -> None:
         with self._lock:
+            found = False
             for u in self._usage:
                 if u.id == reservation_id:
                     u.state = "committed"
+                    found = True
+            if not found and held is not None:
+                self._usage.append(_Usage(reservation_id, held.key, held.amount, held.at, "committed", 0))
+
+    async def hold(self, reservation_id: str) -> None:
+        """M1: a reservation of an unsettled execution never expires."""
+        with self._lock:
+            for u in self._usage:
+                if u.id == reservation_id and u.state == "reserved":
+                    u.expires_at = math.inf
 
     async def release(self, reservation_id: str) -> None:
         with self._lock:
@@ -278,6 +289,22 @@ class MemoryStore:
         with self._lock:
             cur = self._executions.get(key)
         return Execution.model_validate_json(cur) if cur is not None else None
+
+    async def takeover_execution(
+        self, key: str, expected_owner: str | None, owner: str, lease_until: float
+    ) -> Execution | None:
+        """Compare-and-set the holder of an unsettled execution (C1): only when it is ``consumed`` and its ``owner``
+        equals ``expected_owner``, set ``owner`` and ``lease_until``. ``None`` when another caller won or it settled."""
+        with self._lock:
+            cur = self._executions.get(key)
+            if cur is None:
+                return None
+            e = Execution.model_validate_json(cur)
+            if e.status != "consumed" or e.owner != expected_owner:
+                return None
+            nxt = e.model_copy(update={"owner": owner, "lease_until": lease_until})
+            self._executions[key] = nxt.model_dump_json()
+            return nxt
 
     async def settle_execution(
         self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None

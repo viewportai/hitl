@@ -92,6 +92,36 @@ export function storeContract(
       expect(await store.findByKey("missing")).toBeNull();
     });
 
+    it("takes over an unsettled execution by compare-and-set on its owner (C1)", async () => {
+      if (!store.takeoverExecution) return;
+      const key = `take:${Date.now()}:${Math.random()}`;
+      await store.putExecution({
+        key,
+        approval_id: null,
+        action_digest: "sha256:x",
+        reservations: [],
+        status: "consumed",
+        consumed_at: isoTimestamp(T0),
+        owner: "own_a",
+        lease_until: 10,
+        reentrant: false,
+        decision: { effect: "allow", rules: [], risk: 0, policy_digest: "sha256:p" },
+        action: { tool: "t", args_digest: "sha256:a" },
+        history: null,
+      });
+      const wins = await Promise.all(
+        Array.from({ length: Math.min(writers, 10) }, (_, i) =>
+          store.takeoverExecution?.(key, "own_a", `own_${i}`, 99),
+        ),
+      );
+      expect(wins.filter((w) => w)).toHaveLength(1);
+      expect(await store.takeoverExecution(key, "own_a", "own_z", 1)).toBeNull();
+      const now = await store.getExecution(key);
+      expect(now?.lease_until).toBe(99);
+      await store.settleExecution(key, { ok: true, settled_at: isoTimestamp(T0) });
+      expect(await store.takeoverExecution(key, now?.owner ?? null, "own_y", 1)).toBeNull();
+    });
+
     it("finds approvals by idempotency key prefix (exact prefix, newest first, limited)", async () => {
       if (!store.findByKeyPrefix) return;
       const base = `px:${Date.now()}:${Math.random()}:call_1:`;
@@ -160,6 +190,22 @@ export function storeContract(
       expect(due.some((d) => d.id === made[1]?.id)).toBe(true);
       expect(due.some((d) => d.id === first.id)).toBe(false);
       expect(await store.dueForExpiry(isoTimestamp(T0), 1000)).toEqual([]);
+    });
+
+    it("held reservations outlive their TTL; commit with held upserts a cleaned row (M1)", async () => {
+      const key = `held:${Date.now()}:${Math.random()}`;
+      const now = T0;
+      const a = await store.reserve({ key, amount: 1, max: 5, windowMs: 86_400_000, ttlMs: 1000, now });
+      const b = await store.reserve({ key, amount: 1, max: 5, windowMs: 86_400_000, ttlMs: 1000, now });
+      if (!a.ok || !b.ok) throw new Error("reserve failed");
+      await store.hold?.(a.id);
+      const later = now + 60_000;
+      // b expired (and a reserve cleans expired rows); a is held.
+      await store.reserve({ key, amount: 0, max: 5, windowMs: 86_400_000, ttlMs: 1000, now: later });
+      expect(await store.usage(key, 86_400_000, later)).toBe(store.hold ? 1 : 0);
+      await store.commit(b.id, later, { id: b.id, key, amount: 1, at: now });
+      await store.commit(b.id, later, { id: b.id, key, amount: 1, at: now });
+      expect(await store.usage(key, 86_400_000, later)).toBe(store.hold ? 2 : 1);
     });
 
     it("reserves limits atomically under contention", async () => {

@@ -187,10 +187,7 @@ def parse_invariants(
         pos = locate(path) if locate is not None else None
         return SourcePosition(pos[0], pos[1]) if pos is not None else None
 
-    return [
-        compile_invariant(p)
-        for p in core_parse_invariants(raw, file=file, at=at, locate=core_locate, parse_json_strings=False)
-    ]
+    return [compile_invariant(p) for p in core_parse_invariants(raw, file=file, at=at, locate=core_locate)]
 
 
 __all__ = [

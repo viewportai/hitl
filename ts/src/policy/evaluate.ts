@@ -1,6 +1,6 @@
-import { type MatchResult, queryPath } from "@viewportai/core";
+import { jcs, type MatchResult, queryPath } from "@viewportai/core";
 import { checkInvariants, type InvariantFacts } from "../invariants/evaluate.js";
-import type { Action, Effect, Grant, Requirement } from "../types.js";
+import { type Action, type Effect, type Grant, type Requirement, requirementRules } from "../types.js";
 import { effectRank, type MergedPolicy, type Rule } from "./normalize.js";
 
 /** What the gate loads from the store before evaluating. Pure evaluation takes it as an argument. */
@@ -161,7 +161,12 @@ export function limitPartition(rule: Rule, action: Action): string {
   const nodes = queryPath(pathTarget(action), rule.limit.by);
   if (nodes.length !== 1) return "-";
   const v = nodes[0];
-  return typeof v === "string" ? v : JSON.stringify(v);
+  // Non-strings serialize with JCS, so key order never splits one partition into two (same in both languages).
+  try {
+    return typeof v === "string" ? v : jcs(v);
+  } catch {
+    return "-";
+  }
 }
 
 /** Does the rule's tool pattern and `when` match, ignoring `unless` and `limit`? Used for limit accounting. */
@@ -285,18 +290,27 @@ export function evaluatePolicy(
       if (tm !== undefined) timeouts.push(tm);
       onTimeouts.push(spec?.onTimeout ?? "deny");
     }
+    requirements = mergeRequirements(requirements);
     edits = asks.length > 0 && asks.every((r) => r.edits);
     editsRedacted = edits && asks.every((r) => r.editsRedacted === true);
     timeoutMs = timeouts.length > 0 ? Math.min(...timeouts) : null;
     onTimeout = onTimeouts.length > 0 && onTimeouts.every((o) => o === "allow") ? "allow" : "deny";
 
-    // Grants turn ask into allow, never deny into anything, and never bypass a limit.
-    if (limited.length === 0 && facts.grants) {
+    // Grants turn ask into allow, never deny into anything, never bypass a limit, and only cover the requirements
+    // the remembered approval itself satisfied (H1): every {rule, approver} of this decision must be in the grant.
+    const grantable = asks.every((r) => r.grants !== false);
+    if (limited.length === 0 && grantable && facts.grants) {
       const grant = facts.grants.find(
         (g) =>
           g.revoked_at === null &&
           g.tool === action.tool &&
-          (g.match === "tool" || (facts.actionDigest !== undefined && g.action_digest === facts.actionDigest)),
+          (g.match === "tool" || (facts.actionDigest !== undefined && g.action_digest === facts.actionDigest)) &&
+          Array.isArray(g.requirements) &&
+          requirements.every((q) =>
+            requirementRules(q).every((rule) =>
+              (g.requirements ?? []).some((h) => h.rule === rule && h.approver === q.approver),
+            ),
+          ),
       );
       if (grant) {
         return new Decision(
@@ -333,6 +347,24 @@ export function evaluatePolicy(
     },
     trace,
   );
+}
+
+/**
+ * One requirement per approver (H2): rules that route to the same approver merge (max quorum, every rule listed), in
+ * first-appearance order. A single review then counts toward exactly one requirement.
+ */
+export function mergeRequirements(list: readonly Requirement[]): Requirement[] {
+  const out: Requirement[] = [];
+  for (const r of list) {
+    const same = out.find((o) => o.approver === r.approver);
+    if (!same) {
+      out.push({ ...r, rules: [...requirementRules(r)] });
+      continue;
+    }
+    same.quorum = Math.max(same.quorum, r.quorum);
+    for (const id of requirementRules(r)) if (!(same.rules as string[]).includes(id)) (same.rules as string[]).push(id);
+  }
+  return out.map((r) => ((r.rules as string[]).length === 1 ? (({ rules: _r, ...rest }) => rest)(r) : r));
 }
 
 /** A deny decision for refusals that happen outside the rules (store down, invalid args, no approver). */
@@ -421,7 +453,7 @@ export function applyInvariants(
         effect: "ask",
         rules: fromAllow ? ids(asks) : [...base.rules, ...ids(asks)],
         reason: fromAllow ? reason(first) : base.reason,
-        requirements: fromAllow ? requirements : [...base.requirements, ...requirements],
+        requirements: mergeRequirements(fromAllow ? requirements : [...base.requirements, ...requirements]),
         edits: fromAllow ? false : base.edits,
         edits_redacted: fromAllow ? false : base.edits_redacted,
         timeout_ms: fromAllow

@@ -290,7 +290,7 @@ export async function answer(
       kind === "approve"
         ? approve({ by, ...(options.reason ? { reason: options.reason } : {}) })
         : deny({ by, ...(options.message ? { message: options.message, reason: options.message } : {}) });
-    const r = await gate.respond(id, { ...review, decided_via: "cli" });
+    const r = await gate.respond(id, review, { via: "cli" });
     if (r.status === "not_found") {
       io.err(`no approval ${id}`);
       return 1;

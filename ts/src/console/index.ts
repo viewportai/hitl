@@ -146,7 +146,6 @@ function toReview(d: unknown, id: string): ReviewInput | string {
     answer: d.answer,
     by,
     digest: d.digest,
-    decided_via: "channel",
     ...(typeof d.reason === "string" ? { reason: d.reason } : {}),
     ...(typeof d.message === "string" ? { message: d.message } : {}),
     ...(d.edited_args !== undefined && d.answer === "approve" ? { edited_args: d.edited_args } : {}),

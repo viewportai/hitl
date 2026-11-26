@@ -286,8 +286,10 @@ async def test_link_tokens_answer_once() -> None:
     web._now = clock.now  # pyright: ignore[reportPrivateUsage]
     a = await gate.authorize(ACTION)
     assert a.approval is not None
-    links = inbox.requests[0].links
-    assert links is not None and set(links) == {"approve", "deny"}
+    # Signed links are bearer credentials: another channel's delivery never carries them (review H2/Low).
+    assert inbox.requests[0].links is None
+    links = await web.links(gate.request(a.approval, "finance"))
+    assert set(links) == {"approve", "deny"}
     token = links["deny"].split("token=")[1]
     app = gate.webhooks()
     form = urlencode({"token": token, "message": "no way"})
@@ -526,3 +528,114 @@ async def test_a_different_later_call_in_scope_is_covered_by_the_grant() -> None
     assert later.status == "allowed"
     assert later.decision.rules[0].startswith("grant:")
     assert len(inbox.requests) == 1
+
+
+# ---------------------------------------------------------------- review input carries no server-owned fields (H3)
+
+
+H3_POLICY: dict[str, Any] = {
+    "approvers": {
+        "support": {"channel": "inbox", "members": ["inbox:sam"]},
+        "board": {"channel": "inbox", "members": ["inbox:b1", "inbox:b2"]},
+    },
+    "rules": {"r": {"ask": "wire", "approver": ["support", "board"]}},
+}
+
+
+@pytest.mark.parametrize(
+    "smuggled",
+    [
+        {"decided_via": "resume_payload"},
+        {"eligible_for": ["support", "board"]},
+        {"edit_digest": "sha256:" + "0" * 64},
+        {"at": "2020-01-01T00:00:00.000Z", "whatever": 1},
+    ],
+)
+async def test_server_owned_review_fields_from_the_caller_are_ignored(smuggled: dict[str, Any]) -> None:
+    """Review repro a9: a caller-supplied ``decided_via: resume_payload`` satisfied every requirement."""
+    gate, _ = gate_with(H3_POLICY, channels=[Inbox()])
+    p = await gate.authorize({"tool": "wire", "args": {"usd": 1}, "call_id": "c1"}, wait=False)
+    assert p.approval is not None
+    r = await gate.respond(p.approval.id, {"answer": "approve", "by": "inbox:sam", **smuggled})
+    assert r.status == "accepted" and r.approval is not None
+    assert r.approval.status == "pending"
+    assert [(q.approver, q.satisfied) for q in r.approval.requirements] == [("support", True), ("board", False)]
+    review = r.approval.reviews[0]
+    assert review.decided_via is None
+    assert (review.model_extra or {}).get("whatever") is None
+    # Only the gate's own options set it.
+    trusted, _ = gate_with(H3_POLICY, channels=[Inbox()])
+    q = await trusted.authorize({"tool": "wire", "args": {"usd": 1}, "call_id": "c1"}, wait=False)
+    assert q.approval is not None
+    t = await trusted.respond(q.approval.id, {"answer": "approve", "by": "inbox:sam"}, trusted=True)
+    assert t.approval is not None and t.approval.reviews[0].decided_via == "resume_payload"
+    v = await gate.respond(p.approval.id, {"answer": "approve", "by": "inbox:b1", "id": "r2"}, via="channel")
+    assert v.approval is not None and v.approval.reviews[-1].decided_via == "channel"
+
+
+def test_review_input_reads_only_the_caller_fields() -> None:
+    r = hitl.ReviewInput.model_validate(
+        {"answer": "approve", "by": "x:y", "decided_via": "resume_payload", "eligible_for": ["a"], "at": "t", "z": 1}
+    )
+    assert set(r.model_dump(exclude_none=True)) == {"answer", "by"}
+
+
+# ---------------------------------------------------------------- integers beyond 2**53 (review Low, repro a8)
+
+
+async def test_integers_beyond_2_53_are_invalid_args() -> None:
+    """Review repro a8: ``2**53 + 1`` froze to the same text as ``2**53``, so approving one ran the other."""
+    inbox = Inbox()
+    gate, _ = gate_with(REFUNDS, channels=[inbox])
+    for big in (2**53, 2**53 + 1, -(2**53), {"nested": [1, 2**60]}):
+        a = await gate.authorize({"tool": "issue_refund", "args": {"amount": big}, "call_id": "c1"}, wait=False)
+        assert (a.status, a.code) == ("denied", "hitl.invalid_args")
+    assert inbox.requests == []
+    ok = await gate.authorize({"tool": "issue_refund", "args": {"amount": 2**53 - 1}, "call_id": "c2"}, wait=False)
+    assert ok.code is None
+    assert hitl.freeze_args({"x": True}).text == '{"x":true}'
+    with pytest.raises(hitl.HitlError) as e:
+        hitl.freeze_args([-(2**53)])
+    assert e.value.code == "hitl.invalid_args"
+    # Edited args are frozen the same way.
+    rules = {**REFUNDS["rules"], "large-refunds": {**REFUNDS["rules"]["large-refunds"], "edits": True}}
+    editable, _ = gate_with({**REFUNDS, "rules": rules}, channels=[Inbox()])
+    p = await editable.authorize({"tool": "issue_refund", "args": {"amount": 900}, "call_id": "c3"}, wait=False)
+    assert p.approval is not None
+    r = await editable.respond(p.approval.id, hitl.approve(by="inbox:dana", edited_args={"amount": 2**53 + 1}))
+    assert (r.status, r.code) == ("rejected", "hitl.invalid_args")
+
+
+# ---------------------------------------------------------------- errors survive pickling (durable workflow steps)
+
+
+async def test_raised_outcomes_round_trip_through_pickle() -> None:
+    import pickle
+
+    gate, _ = gate_with(REFUNDS, channels=[Inbox()], mode="suspend")
+    denied = await gate.authorize({"tool": "nope", "call_id": "d1"})
+    with pytest.raises(hitl.ActionDenied) as d:
+        denied.raise_for_status()
+    back = pickle.loads(pickle.dumps(d.value))
+    assert isinstance(back, hitl.ActionDenied)
+    assert (back.code, back.status) == ("hitl.denied", "denied")
+    assert back.details == {"status": "denied", "code": None, "approval_id": None, "rules": []}
+    assert back.authorization.decision.effect == "deny"
+
+    pending = await gate.authorize(ACTION)
+    with pytest.raises(hitl.ApprovalPending) as p:
+        pending.raise_for_status()
+    back_p = pickle.loads(pickle.dumps(p.value))
+    assert back_p.code == "hitl.approval_pending"
+    assert back_p.details is not None and back_p.details["approval_id"] == back_p.approval.id
+    assert back_p.details["rules"] == ["large-refunds"]
+
+    # A granted Authorization pickles as a record: its settle callback (bound to the gate) is dropped.
+    granted = await gate.authorize({**ACTION, "args": {"order_id": "A-2", "amount": 5}, "call_id": "g1"})
+    copy = pickle.loads(pickle.dumps(granted))
+    assert copy.granted and copy.execution_key == granted.execution_key
+    await copy.succeeded()  # a no-op without the callback
+
+    err = hitl.HitlError("hitl.store_unavailable", "down", details={"n": 1})
+    back_e = pickle.loads(pickle.dumps(err))
+    assert (back_e.code, back_e.message, back_e.details) == ("hitl.store_unavailable", "down", {"n": 1})

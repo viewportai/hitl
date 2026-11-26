@@ -35,3 +35,11 @@ cases:
       - { invariants: [{ name: n, never: { tool: a } }] }
       - { invariants: [{ name: n, never: { tool: b } }] }
     issues: [{ path: invariants, code: duplicate_invariant }]
+  - name: an overlay rule cannot time out to allow (M2)
+    policy: { rules: {} }
+    overlays: { acme: { rules: { r: { ask: x, on_timeout: allow } } } }
+    issues: [{ path: rules.r.on_timeout, code: overlay_on_timeout_allow }]
+  - name: an overlay approver cannot time out to allow (M2)
+    policy: { rules: {} }
+    overlays: { acme: { approvers: { a: { channel: inbox, on_timeout: allow } }, rules: { r: { ask: x, approver: a } } } }
+    issues: [{ path: approvers.a.on_timeout, code: overlay_on_timeout_allow }]

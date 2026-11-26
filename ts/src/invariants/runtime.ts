@@ -4,7 +4,7 @@
  */
 
 import { type IdGenerator, jcs } from "@viewportai/core";
-import type { HistoryStore, LimitStore } from "../store/types.js";
+import type { HeldReservation, HistoryStore, LimitStore } from "../store/types.js";
 import type { Action, AuthorizationStatus } from "../types.js";
 import { actionEvent, type InvariantFacts, invariantAmount, resolvePath } from "./evaluate.js";
 import type { CompiledInvariant, EventDoc, InvariantScope } from "./schema.js";
@@ -89,13 +89,14 @@ export async function reserveInvariants(
   now: number,
   ttlMs: number,
   unchecked: ReadonlySet<string>,
-): Promise<{ ids: string[]; exceeded: boolean }> {
+): Promise<{ ids: string[]; exceeded: boolean; held: HeldReservation[] }> {
   const ids: string[] = [];
+  const held: HeldReservation[] = [];
   for (const inv of invariants) {
     if (inv.kind !== "limit" || !inv.limit || !applies(inv, action)) continue;
     const key = invariantLimitKey(inv, action);
     const amount = invariantAmount(inv, action);
-    if (key === null || amount === undefined) return { ids, exceeded: true };
+    if (key === null || amount === undefined) return { ids, exceeded: true, held };
     const r = await store.reserve({
       key,
       amount,
@@ -104,10 +105,11 @@ export async function reserveInvariants(
       ttlMs,
       now,
     });
-    if (!r.ok) return { ids, exceeded: true };
+    if (!r.ok) return { ids, exceeded: true, held };
     ids.push(r.id);
+    held.push({ id: r.id, key, amount, at: now });
   }
-  return { ids, exceeded: false };
+  return { ids, exceeded: false, held };
 }
 
 /** The args keys history must keep: what correlation paths and look-back selectors read (null: all args). */

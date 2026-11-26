@@ -249,6 +249,10 @@
             "allow"
           ]
         },
+        "grants": {
+          "type": "boolean",
+          "description": "false: approvals for this rule are never remembered, and grants never satisfy it"
+        },
         "edits": {
           "description": "Approvers may edit the args. false (default), true (refused when the request's args were redacted), or redacted (allowed even over redacted args)",
           "anyOf": [

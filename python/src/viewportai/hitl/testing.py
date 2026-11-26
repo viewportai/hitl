@@ -28,7 +28,7 @@ from ._conflict import Conflict
 from ._errors import HitlError
 from ._gate import Gate
 from ._scope import CURRENT_FAKE, FakeRecord
-from ._types import Action, Approval, Execution, Grant, ReviewInput
+from ._types import Action, Approval, Execution, Grant, HeldReservation, ReviewInput
 from .approvers import ApproverContext, Deferred
 from .channel import InboundRequest
 from .crypto import sign_slack, standard_webhook_headers, status_request_payload
@@ -421,6 +421,37 @@ async def _finds_by_key_prefix(store: HitlStore, writers: int) -> None:
     assert len(cast("list[Approval]", await find(base, 2))) == 2, "prefix lookup honors the limit"
 
 
+async def _takeover(store: HitlStore, writers: int) -> None:
+    take = getattr(store, "takeover_execution", None)
+    if take is None:
+        return  # optional: without it a derived key is never taken over (fail closed)
+    key = f"take:{time.time_ns()}"
+    await store.put_execution(
+        Execution.model_validate(
+            {
+                "key": key,
+                "approval_id": None,
+                "action_digest": "sha256:x",
+                "reservations": [],
+                "status": "consumed",
+                "consumed_at": iso_timestamp(T0),
+                "owner": "own_a",
+                "lease_until": 10,
+                "reentrant": False,
+                "decision": {"effect": "allow", "rules": [], "risk": 0, "policy_digest": "sha256:p"},
+                "action": {"tool": "t", "args_digest": "sha256:a"},
+            }
+        )
+    )
+    wins = await asyncio.gather(*(take(key, "own_a", f"own_{i}", 99) for i in range(min(writers, 10))))
+    assert len([w for w in wins if w is not None]) == 1, "exactly one takeover wins the compare-and-set"
+    assert await take(key, "own_a", "own_z", 1) is None
+    now = await store.get_execution(key)
+    assert now is not None and now.lease_until == 99
+    await store.settle_execution(key, ok=True, settled_at=iso_timestamp(T0))
+    assert await take(key, now.owner, "own_y", 1) is None, "a settled execution is never taken over"
+
+
 async def _one_create_under_race(store: HitlStore, writers: int) -> None:
     key = f"race:{time.time_ns()}"
     results = await asyncio.gather(*(store.create_or_get(sample_approval(idempotency_key=key)) for _ in range(writers)))
@@ -471,6 +502,25 @@ async def _lists_and_expiry(store: HitlStore, writers: int) -> None:
     due = await store.due_for_expiry(iso_timestamp(T0 + 3_600_000), 1000)
     assert any(d.id == made[1].id for d in due) and all(d.id != made[0].id for d in due)
     assert await store.due_for_expiry(iso_timestamp(T0), 1000) == []
+
+
+async def _held(store: HitlStore, writers: int) -> None:
+    key = f"held:{time.time_ns()}"
+    day = 86_400_000
+    a = await store.reserve(key=key, amount=1, max=5, window_ms=day, ttl_ms=1000, now=T0)
+    b = await store.reserve(key=key, amount=1, max=5, window_ms=day, ttl_ms=1000, now=T0)
+    assert a.ok and b.ok and a.id is not None and b.id is not None
+    hold = getattr(store, "hold", None)
+    if hold is not None:
+        await hold(a.id)
+    later = T0 + 60_000
+    # b expired (and a reserve cleans expired rows); a is held.
+    await store.reserve(key=key, amount=0, max=5, window_ms=day, ttl_ms=1000, now=later)
+    assert await store.usage(key, day, later) == (1 if hold else 0), "a held reservation outlives its TTL"
+    held = HeldReservation(id=b.id, key=key, amount=1, at=T0)
+    await store.commit(b.id, later, held)
+    await store.commit(b.id, later, held)
+    assert await store.usage(key, day, later) == (2 if hold else 1), "commit with held upserts a cleaned row, once"
 
 
 async def _limits(store: HitlStore, writers: int) -> None:
@@ -662,10 +712,12 @@ async def _watch(store: HitlStore, writers: int) -> None:
 _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("creates idempotently by key and reads back unknown fields", _creates_idempotently),
     ("creates exactly one approval under concurrent create_or_get", _one_create_under_race),
+    ("takes over an unsettled execution by compare-and-set on its owner (C1)", _takeover),
     ("finds one call's approvals by key prefix, newest first, when it supports it", _finds_by_key_prefix),
     ("compare-and-set: stale versions conflict with the current record", _cas),
     ("exactly one of many concurrent writers wins a CAS race", _one_cas_winner),
     ("lists newest first with filters and pages, and finds overdue approvals", _lists_and_expiry),
+    ("held reservations outlive their TTL; commit with held upserts a cleaned row (M1)", _held),
     ("reserves limits atomically under contention", _limits),
     ("stores, finds and revokes grants by scope, tool and tenant", _grants),
     ("appends receipts with compare-and-set on the chain head", _receipts),
@@ -789,8 +841,10 @@ async def _sweep_releases(w: _World) -> None:
     await w.gate().authorize(_send("c5"), execution_key=_k("c5"), wait=False)
     assert await w.usage() == 1
     w.clock.advance(16 * 60_000)
+    # Past the reservation TTL the effect may still be running: its usage is not forgotten (M1).
+    assert await w.usage() == 1, "an unsettled execution keeps counting"
     assert await w.gate().sweep() >= 1
-    assert await w.usage() == 0, "nothing leaks"
+    assert await w.usage() == 1, "sweep commits an unsettled execution (fail closed)"
     [receipt] = await w.executed()
     assert (receipt["ok"], receipt.get("error_type"), receipt.get("execution_key")) == (
         False,
@@ -819,7 +873,10 @@ _DURABLE_CHECKS: Sequence[tuple[str, Callable[[_World], Awaitable[None]]]] = (
     ("crash after settle: a retried step is refused, nothing is counted twice", _crash_after_settle),
     ("an approved action recovers across processes and its approval is used once", _approval_once),
     ("the same key with a different action is refused", _key_mismatch),
-    ("unsettled executions are released by sweep and recorded unsettled; nothing leaks", _sweep_releases),
+    (
+        "unsettled executions keep counting, and sweep commits them and records them unsettled (fail closed)",
+        _sweep_releases,
+    ),
     ("concurrent consumes under one key reserve once", _concurrent_one_key),
 )
 DURABLE_CONTRACT_CHECKS: tuple[str, ...] = tuple(n for n, _ in _DURABLE_CHECKS)

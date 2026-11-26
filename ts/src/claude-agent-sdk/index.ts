@@ -59,7 +59,12 @@ export interface HooksOptions {
    * `defer` only in non-interactive runs with a single tool call in the turn.
    */
   mode?: "wait" | "suspend";
-  /** Hook timeout in seconds. A PreToolUse callback that times out blocks the call. Default 3600 (1h). */
+  /**
+   * Hook timeout in seconds, passed to the SDK's matcher. Default: the longest approval timeout the gate's policy can
+   * produce, plus 30 s, so a waiting hook outlives every approval it waits for (M5). The SDK's own default is 600 s;
+   * we have not verified an upper cap or what the SDK does with a callback that times out, so keep approval timeouts
+   * within what your runtime allows and prefer `mode: "suspend"` for long approvals.
+   */
   timeout?: number;
   /** Per-call action fields: actor, tenant, resource, extra context. */
   action?: (call: ClaudeToolCall) => ActionFields | undefined;
@@ -181,11 +186,27 @@ const failText = (e: unknown): string =>
  * `Options.hooks` for `query()`: a `PreToolUse` gate plus `PostToolUse` / `PostToolUseFailure` hooks that settle
  * what the gate consumed. Matchers use `onFailure: "block"`, so a failing callback blocks the call (fail closed).
  */
+/** The longest approval wait the policy allows (rule, approver or the gate's default timeout), plus a margin. */
+export function defaultHookTimeoutS(gate: Gate): number {
+  let policy: Gate["policy"];
+  try {
+    policy = gate.policy;
+  } catch {
+    return Math.ceil(gate.approvalTimeoutMs / 1000) + 30;
+  }
+  const all = [
+    gate.approvalTimeoutMs,
+    ...policy.rules.map((r) => r.timeoutMs ?? 0),
+    ...[...policy.approvers.values()].map((a) => a.timeoutMs ?? 0),
+  ];
+  return Math.ceil(Math.max(...all) / 1000) + 30;
+}
+
 export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
   const state = stateOf(gate);
   const filter = onlyFilter(options.only);
   state.covers.push(filter.test);
-  const timeout = options.timeout ?? 3600;
+  const timeout = options.timeout ?? defaultHookTimeoutS(gate);
   const base = { ...(filter.matcher !== undefined ? { matcher: filter.matcher } : {}), timeout };
 
   const pre: HookCallback = async (input, toolUseID, { signal }) => {

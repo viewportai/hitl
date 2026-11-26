@@ -41,6 +41,8 @@ export interface Delivered {
 /** Where approvals are shown and answered: CLI, Slack, webhook, web links, your own. */
 export interface Channel {
   readonly name: string;
+  /** What kind of channel this is (`webhook`, `slack`, `console`, `web`, `cli`): used by checks such as lint. */
+  readonly kind?: string;
   /** Show the request. Returns a reference (message ts, delivery id) used for later updates. */
   deliver?(request: ApprovalRequest, ctx: DeliveryContext): Promise<{ ref?: string } | undefined>;
   /** Reflect the final status in place (edit the Slack card). */
@@ -114,7 +116,14 @@ export interface Rejected {
 }
 
 /** What a verified callback means: a review for an approval, or a direct reply (Slack url_verification). */
-export type Inbound = { approvalId: string; review: ReviewInput } | { reply: InboundResponse };
+export type Inbound =
+  | {
+      approvalId: string;
+      review: ReviewInput;
+      /** The one approver this review may count for (a signed web link's `approver` claim). */
+      approver?: string;
+    }
+  | { reply: InboundResponse };
 
 /** Inbound callbacks: verify the signature over the raw body first, then parse into a review. */
 export interface Receiver {

@@ -1,8 +1,8 @@
 """Durable runtimes (DBOS, Temporal, LangGraph) run a step at least once and may recover it in another process. Here
 three "processes" (three gates on one SQLite file) send one invoice: the first consumes and crashes before the effect,
 the second recovers with the same execution key and crashes before settling, the third settles. The daily limit counts
-the invoice once and exactly one `executed` receipt is written. A consume nobody settles is released by sweep() after
-the reservation TTL."""
+the invoice once and exactly one `executed` receipt is written. A consume nobody settles keeps counting (it may have
+run): sweep() records it unsettled after the reservation TTL."""
 
 from __future__ import annotations
 
@@ -71,17 +71,14 @@ async def main() -> None:
         execution_key="workflow-43:step-1",
     )
     clock.advance(16 * 60_000)  # past the 15 minute reservation TTL
-    released = await process_start().sweep()  # releases it and records executed with hitl.unsettled
+    swept = await process_start().sweep()  # counts it (it may have run) and records executed with hitl.unsettled
     # endregion
     assert orphan.granted
-    assert released >= 1
+    assert swept >= 1
 
-    # Exactly-once accounting: INV-7 counted once and the orphan was released, so one more invoice fits today.
+    # Fail closed: INV-7 counted once and the orphan, which may have been sent, counts too, so the day is full.
     gate = process_start()
-    fits = await gate.authorize({"tool": "send_invoice", "args": {"invoice_id": "INV-10"}, "call_id": "call_3"})
-    await fits.succeeded()
-    over = await gate.authorize({"tool": "send_invoice", "args": {"invoice_id": "INV-11"}, "call_id": "call_4"})
-    assert fits.status == "allowed"
+    over = await gate.authorize({"tool": "send_invoice", "args": {"invoice_id": "INV-10"}, "call_id": "call_3"})
     assert (over.status, over.message) == ("denied", "At most two invoices a day")
 
     # One executed receipt per execution, the orphan marked unsettled, and the chain verifies.
@@ -92,7 +89,6 @@ async def main() -> None:
     assert executed == [
         ("workflow-42:step-3", True, None),
         ("workflow-43:step-1", False, "hitl.unsettled"),
-        (fits.execution_key, True, None),
     ], executed
     assert (await hitl.verify_receipts(receipts)).ok
 

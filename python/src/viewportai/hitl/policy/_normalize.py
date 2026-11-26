@@ -53,8 +53,9 @@ _RULE_KEYS: Final = (
     "timeout",
     "on_timeout",
     "edits",
+    "grants",
 )
-_ASK_ONLY: Final = ("approver", "quorum", "timeout", "on_timeout", "edits")
+_ASK_ONLY: Final = ("approver", "quorum", "timeout", "on_timeout", "edits", "grants")
 _APPROVER_KEYS: Final = ("channel", "to", "members", "quorum", "timeout", "on_timeout", "self_approval", "escalate")
 _LIMIT_KEYS: Final = ("max", "per", "sum", "by", "unit")
 _TEST_KEYS: Final = ("name", "action", "facts", "expect")
@@ -151,6 +152,8 @@ class Rule:
     doc: Mapping[str, object]
     edits_redacted: bool = False
     """``edits: redacted``: edits stay allowed even when the request's args were redacted (Console H6)."""
+    grants: bool = True
+    """``grants: false``: approvals for this rule are never remembered and grants never satisfy it (H1)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,6 +447,14 @@ def _normalize_rule(issues: _Issues, rid: str, raw: object, file: str | None, te
     quorum = None if "quorum" not in r else _positive_int(issues, r["quorum"], [*path, "quorum"])
     timeout_ms = None if "timeout" not in r else _duration(issues, r["timeout"], [*path, "timeout"])
     ot = None if "on_timeout" not in r else _on_timeout(issues, r["on_timeout"], [*path, "on_timeout"])
+    if tenant is not None and ot == "allow":
+        issues.add(
+            [*path, "on_timeout"],
+            "overlay_on_timeout_allow",
+            "tenant overlays can tighten the base policy but never loosen it: on_timeout: allow is not allowed here",
+        )
+    if "grants" in r and not isinstance(r["grants"], bool):
+        issues.add([*path, "grants"], "type", "expected true or false")
     if "edits" in r and not isinstance(r["edits"], bool) and r["edits"] != "redacted":
         issues.add([*path, "edits"], "type", "expected true, false or redacted")
     if tools is None:
@@ -472,6 +483,7 @@ def _normalize_rule(issues: _Issues, rid: str, raw: object, file: str | None, te
         on_timeout=ot,
         edits=r.get("edits") is True or r.get("edits") == "redacted",
         edits_redacted=r.get("edits") == "redacted",
+        grants=r.get("grants") is not False,
         tenant=tenant,
         source=issues.source(path),
         doc=doc,
@@ -607,6 +619,13 @@ def normalize_document(
         else:
             for name, a in cast("Mapping[str, object]", d["approvers"]).items():
                 spec = _normalize_approver(issues, name, a)
+                if spec and tenant is not None and spec.on_timeout == "allow":
+                    issues.add(
+                        ["approvers", name, "on_timeout"],
+                        "overlay_on_timeout_allow",
+                        "tenant overlays can tighten the base policy but never loosen it: on_timeout: allow is not "
+                        "allowed here",
+                    )
                 if spec:
                     approvers.append(spec)
     risk: list[str] = []

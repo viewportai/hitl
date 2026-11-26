@@ -127,13 +127,15 @@ export function durableContract(
       await expect(w.gate().settle("durable:unknown", { ok: true })).rejects.toThrow(/No execution/);
     });
 
-    it("unsettled executions are released by sweep and recorded unsettled; nothing leaks", async () => {
+    it("unsettled executions keep counting, and sweep commits them and records them unsettled (fail closed)", async () => {
       const w = await world();
       await w.gate().authorize(send("c5"), { executionKey: k("c5"), wait: false });
       expect(await w.usage()).toBe(1);
       w.clock.advance(16 * 60_000);
+      // Past the reservation TTL the effect may still be running: its usage is not forgotten (M1).
+      expect(await w.usage()).toBe(1);
       expect(await w.gate().sweep()).toBeGreaterThanOrEqual(1);
-      expect(await w.usage()).toBe(0);
+      expect(await w.usage()).toBe(1);
       const [receipt] = await w.executed();
       expect(receipt).toMatchObject({ ok: false, error_type: "hitl.unsettled", execution_key: k("c5") });
       expect(await w.gate().sweep()).toBe(0);

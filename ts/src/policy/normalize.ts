@@ -44,8 +44,9 @@ const RULE_KEYS = [
   "timeout",
   "on_timeout",
   "edits",
+  "grants",
 ] as const;
-const ASK_ONLY = ["approver", "quorum", "timeout", "on_timeout", "edits"] as const;
+const ASK_ONLY = ["approver", "quorum", "timeout", "on_timeout", "edits", "grants"] as const;
 const APPROVER_KEYS = [
   "channel",
   "to",
@@ -106,6 +107,8 @@ export interface Rule {
   edits: boolean;
   /** `edits: redacted`: edits are allowed even when the request's args were redacted (Console H6). */
   editsRedacted?: boolean;
+  /** `grants: false`: approvals for this rule are never remembered and grants never satisfy it (H1). */
+  grants?: boolean;
   /** Set on rules from a tenant overlay (`policies/tenants/<tenant>/`): they apply only to that tenant. */
   tenant?: string;
   source?: Source;
@@ -390,6 +393,14 @@ function normalizeRule(
   const quorum = raw.quorum === undefined ? undefined : positiveInt(issues, raw.quorum, [...path, "quorum"]);
   const timeoutMs = raw.timeout === undefined ? undefined : duration(issues, raw.timeout, [...path, "timeout"]);
   const ot = raw.on_timeout === undefined ? undefined : onTimeout(issues, raw.on_timeout, [...path, "on_timeout"]);
+  if (tenant !== undefined && ot === "allow")
+    issues.add(
+      [...path, "on_timeout"],
+      "overlay_on_timeout_allow",
+      "tenant overlays can tighten the base policy but never loosen it: on_timeout: allow is not allowed here",
+    );
+  if (raw.grants !== undefined && typeof raw.grants !== "boolean")
+    issues.add([...path, "grants"], "type", "expected true or false");
   if (raw.edits !== undefined && typeof raw.edits !== "boolean" && raw.edits !== "redacted")
     issues.add([...path, "edits"], "type", "expected true, false or redacted");
   if (!tools) return undefined;
@@ -411,6 +422,7 @@ function normalizeRule(
     ...(ot !== undefined ? { onTimeout: ot } : {}),
     edits: raw.edits === true || raw.edits === "redacted",
     ...(raw.edits === "redacted" ? { editsRedacted: true } : {}),
+    ...(raw.grants === false ? { grants: false } : {}),
     ...(tenant !== undefined ? { tenant } : {}),
     ...(source ? { source } : {}),
     doc: tenant !== undefined ? { ...doc, tenant } : doc,
@@ -530,6 +542,12 @@ export function normalizeDocument(raw: unknown, options: NormalizeOptions = {}):
     else
       for (const [name, a] of Object.entries(raw.approvers)) {
         const spec = normalizeApprover(issues, name, a);
+        if (spec && options.tenant !== undefined && spec.onTimeout === "allow")
+          issues.add(
+            ["approvers", name, "on_timeout"],
+            "overlay_on_timeout_allow",
+            "tenant overlays can tighten the base policy but never loosen it: on_timeout: allow is not allowed here",
+          );
         if (spec) approvers.push(spec);
       }
   }

@@ -1,9 +1,40 @@
 import { jcs, jcsDigest, queryPath } from "@viewportai/core";
+import { HitlError } from "./errors.js";
 import type { Action } from "./types.js";
 
-/** Freeze args: canonical JSON (RFC 8785) and back. Later mutation of the caller's object changes nothing. */
+/**
+ * Every integer-valued number must be exactly representable in both languages: |n| <= 2^53 - 1
+ * (Number.MAX_SAFE_INTEGER). Larger ones (and bigint) are refused rather than rounded into another value.
+ */
+function checkIntegers(v: unknown, path: string): void {
+  if (typeof v === "bigint")
+    throw new HitlError("hitl.invalid_args", `${path || "args"}: bigint is not JSON; pass a string or a safe integer`);
+  if (typeof v === "number") {
+    if (Number.isInteger(v) && !Number.isSafeInteger(v))
+      throw new HitlError(
+        "hitl.invalid_args",
+        `${path || "args"}: integer beyond +/-(2^53 - 1) cannot be represented exactly`,
+      );
+    return;
+  }
+  if (Array.isArray(v)) {
+    for (const [i, x] of v.entries()) checkIntegers(x, `${path}[${i}]`);
+  } else if (v && typeof v === "object")
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) checkIntegers(x, `${path}.${k}`);
+}
+
+/**
+ * Freeze args: canonical JSON (RFC 8785) and back. Later mutation of the caller's object changes nothing. Args that
+ * cannot be canonical JSON (unsafe integers, bigint, NaN, cycles) throw `HitlError("hitl.invalid_args")`.
+ */
 export function freezeArgs(args: unknown): { args: unknown; text: string; digest: string } {
-  const text = jcs(args === undefined ? {} : args);
+  checkIntegers(args, "");
+  let text: string;
+  try {
+    text = jcs(args === undefined || args === null ? {} : args);
+  } catch (e) {
+    throw new HitlError("hitl.invalid_args", `args are not canonical JSON: ${(e as Error).message}`, { cause: e });
+  }
   return { args: deepFreeze(JSON.parse(text)), text, digest: jcsDigest(JSON.parse(text)) };
 }
 

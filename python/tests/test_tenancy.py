@@ -401,3 +401,26 @@ async def test_receipts_verify_one_tenant_chain(tmp_path: Path) -> None:
     assert await cli.receipts_verify(str(db), chain="beta", io=io) == 0
     assert out[0].startswith("ok (chain beta): 1 receipts")
     assert await asyncio.to_thread(cli.run, ["receipts", "verify", str(file), "--chain", "beta"], io) == 0
+
+
+# ---------------------------------------------------------------- overlays only tighten (review M2)
+
+
+def test_tenant_overlays_only_tighten(tmp_path: Path) -> None:
+    (tmp_path / "base.yaml").write_text(
+        "default: deny\napprovers: { ops: { channel: inbox } }\n"
+        "rules:\n  refunds: { ask: issue_refund, approver: ops }\n  reads: { allow: lookup }\n"
+    )
+    (tmp_path / "tenants" / "acme").mkdir(parents=True)
+    (tmp_path / "tenants" / "acme" / "acme.yaml").write_text(
+        "rules:\n  acme-drops: { ask: drop_database }\n  acme-lookups: { ask: lookup }\n"
+    )
+    p = hitl.Policy.load(tmp_path)
+    drop = p.evaluate({"tool": "drop_database", "tenant": "acme"})
+    assert (drop.effect, drop.rules) == ("deny", ())
+    assert p.evaluate({"tool": "lookup", "tenant": "acme"}).effect == "ask"
+    assert p.evaluate({"tool": "lookup", "tenant": "beta"}).effect == "allow"
+    (tmp_path / "tenants" / "acme" / "acme.yaml").write_text("rules:\n  r: { ask: x, on_timeout: allow }\n")
+    with pytest.raises(hitl.PolicyError) as e:
+        hitl.Policy.load(tmp_path)
+    assert "overlay_on_timeout_allow" in [i.code for i in e.value.issues]

@@ -103,6 +103,8 @@ class InboundReview:
 
     approval_id: str
     review: ReviewInput
+    approver: str | None = None
+    """The one approver this review may count for (a signed web link's ``approver`` claim)."""
 
 
 @dataclass(frozen=True, slots=True)
