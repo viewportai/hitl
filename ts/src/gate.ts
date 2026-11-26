@@ -26,7 +26,7 @@ import {
   wrapTool,
 } from "@viewportai/core";
 import { grantFrom, scopeKeys } from "./approval/grants.js";
-import { applyReview, cancel as cancelTransition, expireIfDue } from "./approval/lifecycle.js";
+import { applyReview, assignReviews, cancel as cancelTransition, expireIfDue } from "./approval/lifecycle.js";
 import { approvalRequest } from "./approval/request.js";
 import { type Approver, type ApproverContext, type Deferred, human, isDeferred } from "./approvers/index.js";
 import { Authorization } from "./authorization.js";
@@ -152,7 +152,7 @@ export class Gate {
   private readonly policyInput: PolicyInput | undefined;
   private readonly options: GateOptions;
   private readonly store: HitlStore;
-  private readonly clock: Clock;
+  private readonly baseClock: Clock;
   private readonly ids: IdGenerator;
   private readonly channelMap: Map<string, Channel>;
   private readonly approverMap: Map<string, Approver>;
@@ -185,8 +185,8 @@ export class Gate {
     this.options = options;
     this.policyInput = options.policy;
     this.store = options.store ?? new MemoryStore();
-    this.clock = options.clock ?? systemClock;
-    this.ids = options.ids ?? new UlidIds({ clock: this.clock });
+    this.baseClock = options.clock ?? systemClock;
+    this.ids = options.ids ?? new UlidIds({ clock: this.baseClock });
     this.channelMap = new Map((options.channels ?? []).map((c) => [c.name, c]));
     this.approverMap = new Map(
       Array.isArray(options.approvers)
@@ -202,15 +202,14 @@ export class Gate {
     if (options.policyResolver && options.policy !== undefined)
       throw new HitlError("hitl.gate_options", "pass policy or policyResolver, not both");
     this.policyValue = options.policyResolver ? null : this.loadPolicy();
-    if (this.policyValue) this.warnSharedSecrets(this.policyValue);
     this.grants = {
-      revoke: (id) => this.store.revokeGrant(id, isoTimestamp(this.clock.now())),
+      revoke: (id) => this.store.revokeGrant(id, isoTimestamp(this.baseClock.now())),
       list: (action) =>
         this.store.findGrants({
           tenant: action.tenant ?? this.options.tenant ?? null,
           scopeKeys: scopeKeys(action),
           tool: action.tool,
-          nowIso: isoTimestamp(this.clock.now()),
+          nowIso: isoTimestamp(this.baseClock.now()),
         }),
     };
     void initOtel();
@@ -228,8 +227,8 @@ export class Gate {
     return new ReceiptLog(
       store,
       () => this.ids.next("rcp"),
-      () => isoTimestamp(this.clock.now()),
-      { sleep: (ms) => sleepOn(this.clock, ms) },
+      () => isoTimestamp(this.baseClock.now()),
+      { sleep: (ms) => sleepOn(this.baseClock, ms) },
     );
   }
 
@@ -245,6 +244,7 @@ export class Gate {
       ...(this.options.scorers !== undefined ? { knownScorers: this.scorerMap.keys() } : {}),
     };
     const policy = input instanceof Policy ? input : Policy.from(input, opts);
+    this.checkSharedSecrets(policy);
     if (!this.options.reviewer) {
       const missing = [...policy.approvers.values()].filter((a) => a.permission !== undefined);
       if (missing.length > 0) {
@@ -261,11 +261,26 @@ export class Gate {
     return policy;
   }
 
-  /** H2: a quorum over a shared-secret webhook channel is one identity many times; say so once at load. */
-  private warnSharedSecrets(policy: Policy): void {
+  /** N6: a quorum over a shared-secret webhook channel can never be met by distinct people: a load error. */
+  private checkSharedSecrets(policy: Policy): void {
     const kinds = Object.fromEntries([...this.channelMap.values()].map((c) => [c.name, c.kind ?? ""]));
-    for (const f of lintPolicy(policy, { channelKinds: kinds }))
-      if (f.code === "hitl.shared_secret_quorum") this.log("warn", f.message, { code: f.code, path: f.path });
+    const errors = lintPolicy(policy, { channelKinds: kinds }).filter((f) => f.code === "shared_secret_quorum");
+    if (errors.length > 0)
+      throw new PolicyError(
+        errors.map((f) => ({
+          path: f.path,
+          code: f.code,
+          message: f.message,
+          ...(f.file !== undefined ? { file: f.file } : {}),
+          ...(f.line !== undefined ? { line: f.line } : {}),
+          ...(f.column !== undefined ? { column: f.column } : {}),
+        })),
+      );
+  }
+
+  /** The gate's clock (the fake clock inside `fakeApprovals`). Adapters time their own waits on it. */
+  get clock(): Clock {
+    return this.env().clock;
   }
 
   /** The approval timeout used when neither the rule nor the approver sets one (`defaultTimeout`), in ms. */
@@ -388,7 +403,7 @@ export class Gate {
     const fake = (this.options as { [FAKE_SCOPE]?: FakeScope })[FAKE_SCOPE] ?? currentFake();
     const policy = this.policyValue ?? NO_POLICY;
     if (fake) return { store: fake.store, clock: fake.clock, receipts: null, fake, policy };
-    return { store: this.store, clock: this.clock, receipts: this.receiptLog, fake: undefined, policy };
+    return { store: this.store, clock: this.baseClock, receipts: this.receiptLog, fake: undefined, policy };
   }
 
   private log(level: keyof Logger, message: string, fields?: Record<string, unknown>): void {
@@ -1604,7 +1619,7 @@ export class Gate {
     };
     let put: { execution: Execution; created: boolean };
     try {
-      put = await env.store.putExecution(execution);
+      put = await env.store.putExecution(execution, { leaseMs: this.executionLeaseMs });
     } catch (e) {
       await this.releaseAll(env, reservations.ids);
       throw new StoreFailure(e);
@@ -1660,19 +1675,14 @@ export class Gate {
     // C1: a key the gate derived is held by one caller at a time. While its lease is live a second consume is refused
     // (retryable); after the lease, the next consume takes it over by compare-and-set (exactly one wins).
     if (execution.reentrant !== true) {
-      const now = env.clock.now();
-      if (typeof execution.lease_until === "number" && now < execution.lease_until) {
-        return this.refuse(
-          action,
-          decision,
-          "hitl.execution_in_progress",
-          "This call is already executing elsewhere; retry after it settles",
-        );
-      }
+      // The store decides whether the lease ran out (on its own clock where it has one, N3).
       const take = env.store.takeoverExecution;
       const taken = take
         ? await this.io(() =>
-            take.call(env.store, execution.key, execution.owner ?? null, newId("own"), now + this.executionLeaseMs),
+            take.call(env.store, execution.key, execution.owner ?? null, newId("own"), this.executionLeaseMs, {
+              now: env.clock.now(),
+              expired: true,
+            }),
           )
         : null;
       if (!taken)
@@ -1854,6 +1864,48 @@ export class Gate {
     }
   }
 
+  /**
+   * Extend a derived key's lease while its owner still holds it (N2): compare-and-set on the owner. Returns false when
+   * the lease was lost (taken over, settled or unknown).
+   */
+  async renew(key: string, options: { owner: string }): Promise<boolean> {
+    return this.renewFor(this.env(), key, options.owner);
+  }
+
+  private async renewFor(env: Env, key: string, owner: string): Promise<boolean> {
+    const take = env.store.takeoverExecution;
+    if (!take) return false;
+    try {
+      const renewed = await take.call(env.store, key, owner, owner, this.executionLeaseMs, {
+        now: env.clock.now(),
+        expired: false,
+      });
+      return renewed !== null;
+    } catch (e) {
+      this.log("warn", "could not renew an execution lease", { error: errorType(e) });
+      return false;
+    }
+  }
+
+  /** Renew every `executionLease / 3` on the clock until stopped or the lease is lost. Returns the stop function. */
+  private keepAlive(env: Env, key: string, owner: string): () => void {
+    const stop = new AbortController();
+    const every = Math.max(1, Math.floor(this.executionLeaseMs / 3));
+    this.track(
+      (async () => {
+        for (;;) {
+          try {
+            await sleepOn(env.clock, every, stop.signal);
+          } catch {
+            return;
+          }
+          if (stop.signal.aborted || !(await this.renewFor(env, key, owner))) return;
+        }
+      })(),
+    );
+    return () => stop.abort();
+  }
+
   private granted(
     env: Env,
     execution: Execution,
@@ -1872,9 +1924,16 @@ export class Gate {
       message: "",
       consumed: true,
       executionKey: execution.key,
+      ...(execution.reentrant !== true && execution.owner !== undefined
+        ? {
+            renew: () => this.renewFor(env, execution.key, execution.owner as string),
+            keepAlive: () => this.keepAlive(env, execution.key, execution.owner as string),
+          }
+        : {}),
       settle: async (ok, error) => {
         await this.settle(execution.key, {
           tenant: execution.action.tenant ?? null,
+          ...(execution.reentrant !== true && execution.owner !== undefined ? { owner: execution.owner } : {}),
           ok,
           ...(!ok && error !== undefined ? { errorType: errorType(error) } : {}),
         });
@@ -1889,29 +1948,56 @@ export class Gate {
    */
   async settle(
     key: string,
-    outcome: { ok: boolean; errorType?: string; tenant?: string | null },
-  ): Promise<{ execution: Execution; changed: boolean }> {
+    outcome: { ok: boolean; errorType?: string; tenant?: string | null; owner?: string },
+  ): Promise<{ execution: Execution; changed: boolean; reason?: string }> {
+    return this.settleAs(key, outcome, false);
+  }
+
+  /**
+   * Settle under the owner rule (N2): an execution under a key the gate derived is settled only by its current owner
+   * (the Authorization passes it). A non-owner gets `changed: false, reason: "hitl.execution_lost"`, reported to
+   * onError, so a stale holder never releases or fails the winner's execution. `system` (sweep) bypasses it.
+   */
+  private async settleAs(
+    key: string,
+    outcome: { ok: boolean; errorType?: string; tenant?: string | null; owner?: string },
+    system: boolean,
+  ): Promise<{ execution: Execution; changed: boolean; reason?: string }> {
     const env = this.env();
     let out: { execution: Execution; changed: boolean } | null;
+    let found: Execution | null;
     // Execution keys are tenant-scoped: another tenant's key is unknown here, never settled.
     try {
-      const found = await env.store.getExecution(key);
+      found = await env.store.getExecution(key);
       if (found && (found.action.tenant ?? null) !== (outcome.tenant ?? null))
         throw new HitlError("hitl.unknown_execution", `No execution ${key}`);
     } catch (e) {
       if (e instanceof HitlError) throw e;
       throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", { cause: e });
     }
+    const leased = found !== null && found.reentrant !== true && !system;
+    const lost = (execution: Execution) => {
+      this.reportError(
+        new HitlError("hitl.execution_lost", `This process no longer holds execution ${key}; its settle is refused`, {
+          details: { execution_key: key },
+        }),
+      );
+      return { execution, changed: false, reason: "hitl.execution_lost" };
+    };
+    if (leased && found?.status === "consumed" && (outcome.owner === undefined || outcome.owner !== found.owner))
+      return lost(found);
     try {
       out = await env.store.settleExecution(key, {
         ok: outcome.ok,
         settled_at: isoTimestamp(env.clock.now()),
         ...(outcome.errorType !== undefined ? { error_type: outcome.errorType } : {}),
+        ...(leased && outcome.owner !== undefined ? { owner: outcome.owner } : {}),
       });
     } catch (e) {
       throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", { cause: e });
     }
     if (!out) throw new HitlError("hitl.unknown_execution", `No execution ${key}`);
+    if (!out.changed && leased && out.execution.status === "consumed") return lost(out.execution);
     if (!out.changed) return out;
     const exec = out.execution;
     // M1: an effect that ran (ok), or may have run (sweep of an unsettled execution), counts.
@@ -2070,11 +2156,21 @@ export class Gate {
         continue;
       }
       try {
-        const grant = grantFrom(a, r.remember, this.ids.next("grt"), env.clock.now());
+        // N1: a grant covers only what this reviewer's own review satisfied (never what others approved).
+        const { assigned } = assignReviews(a, {
+          approvers: env.policy.approvers,
+          defaultChannel: this.defaultChannelName(),
+          codeApprovers: new Set(this.approverMap.keys()),
+          hostReviewed: this.hostReviewed(env),
+        });
+        const slot = assigned.get(r.id);
+        const own = slot === undefined ? [] : slot === -1 ? a.requirements : [a.requirements[slot] as Requirement];
+        const grant = grantFrom(a, r.remember, this.ids.next("grt"), env.clock.now(), own);
         if (grant) await env.store.putGrant(grant);
         else
-          this.log("warn", `cannot remember for scope ${r.remember.scope}: the action has no key for it`, {
+          this.log("warn", "nothing to remember: no key for the scope, or no quorum-1 requirement this review met", {
             approval_id: a.id,
+            scope: r.remember.scope,
           });
       } catch (e) {
         this.log("warn", "could not store a grant", { error: errorType(e) });
@@ -2388,9 +2484,17 @@ export class Gate {
       }
     }
     // D1: executions never settled within the reservation TTL are released and recorded as unsettled.
-    const stale = await env.store.dueExecutions(isoTimestamp(env.clock.now() - this.reservationTtlMs), limit);
+    // N9: overdue means unsettled past the reservation TTL AND with an expired lease, so an effect whose holder keeps
+    // renewing is never recorded unsettled while it runs.
+    const stale = await env.store.dueExecutions(isoTimestamp(env.clock.now() - this.reservationTtlMs), limit, {
+      now: env.clock.now(),
+    });
     for (const e of stale) {
-      const r = await this.settle(e.key, { ok: false, errorType: "hitl.unsettled", tenant: e.action.tenant ?? null });
+      const r = await this.settleAs(
+        e.key,
+        { ok: false, errorType: "hitl.unsettled", tenant: e.action.tenant ?? null },
+        true,
+      );
       if (r.changed) n++;
     }
     return n;
@@ -2448,12 +2552,15 @@ export class Gate {
       });
       auth.raiseForStatus();
       let result: unknown;
+      const stop = auth.keepAlive();
       try {
         result = await next(auth.args, call.context);
       } catch (e) {
+        stop();
         await auth.failed(e);
         throw e;
       }
+      stop();
       await auth.succeeded();
       return result;
     });

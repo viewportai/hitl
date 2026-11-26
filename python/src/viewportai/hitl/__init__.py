@@ -59,7 +59,7 @@ from .approvers import Approver, ApproverContext, Deferred, approve, auto, chain
 from .channel import Channel, InboundRequest, InboundResponse, RespondResult
 from .policy import Decision, Facts, Policy, PolicyInput, lint_policy, run_policy_tests
 from .receipts import FileReceipts, ReceiptLog, file_receipts, verify_receipts
-from .redact import REDACTED, SECRET_KEYS, redact_secrets
+from .redact import REDACTED, SECRET_KEY_SUFFIXES, SECRET_KEYS, redact_secrets
 from .store import ExecutionStore, HistoryEntry, HistoryStore, HitlStore, MemoryStore, memory
 
 if TYPE_CHECKING:
@@ -109,6 +109,7 @@ def __dir__() -> list[str]:
 __all__ = [
     "REDACTED",
     "SECRET_KEYS",
+    "SECRET_KEY_SUFFIXES",
     "TERMINAL",
     "Action",
     "ActionDenied",

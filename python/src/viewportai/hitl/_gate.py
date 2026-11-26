@@ -90,6 +90,7 @@ from .approval import (
     ReviewContext,
     apply_review,
     approval_request,
+    assign_reviews,
     expire_if_due,
     grant_from,
     scope_keys,
@@ -163,8 +164,8 @@ MAX_CAS_RETRIES: Final = 16
 
 _log = logging.getLogger("viewportai.hitl")
 
-_BACKGROUND: contextvars.ContextVar[Callable[[Coroutine[Any, Any, None]], None] | None] = contextvars.ContextVar(
-    "viewport_hitl_background", default=None
+_BACKGROUND: contextvars.ContextVar[Callable[[Coroutine[Any, Any, None]], Callable[[], object]] | None] = (
+    contextvars.ContextVar("viewport_hitl_background", default=None)
 )
 """Set inside ``gate.sync`` calls: background work goes to the SyncGate's long-lived loop, not the call's own loop
 (which closes when the call returns)."""
@@ -424,8 +425,6 @@ class Gate:
         self._last_resolved: dict[str | None, Policy] = {}
         """The last policy resolved per tenant, for the synchronous ``request()`` only."""
         self._policy: Policy | None = None if policy_resolver is not None else self._load_policy()
-        if self._policy is not None:
-            self._warn_shared_secrets(self._policy)
         self.grants = Grants(self)
         """Remembered approvals: ``await gate.grants.revoke(grant_id)``, ``await gate.grants.list(action)``."""
         self.sync = SyncGate(self)
@@ -469,6 +468,7 @@ class Gate:
                 known_scorers=self._scorers.keys() if self._scorers_strict else None,
             )
         )
+        self._check_shared_secrets(policy)
         if self._reviewer is None:
             missing = [a for a in policy.approvers.values() if a.permission is not None]
             if missing:
@@ -488,6 +488,11 @@ class Gate:
         return policy
 
     # ---------------------------------------------------------------- reading and registration
+
+    @property
+    def clock(self) -> Clock:
+        """The gate's clock (the fake clock inside ``fake_approvals``). Adapters time their own waits on it."""
+        return self._env().clock
 
     @property
     def approval_timeout_ms(self) -> int:
@@ -1380,12 +1385,17 @@ class Gate:
         ch = self._default_channel_obj()
         return ch.name if ch is not None else None
 
-    def _warn_shared_secrets(self, policy: Policy) -> None:
-        """H2: a quorum over a shared-secret webhook channel is one identity many times; say so once at load."""
+    def _check_shared_secrets(self, policy: Policy) -> None:
+        """N6: a quorum over a shared-secret webhook channel can never be met by distinct people: a load error."""
         kinds = {c.name: str(getattr(c, "kind", "") or "") for c in self._channels.values()}
-        for f in lint_policy(policy, channel_kinds=kinds):
-            if f.code == "hitl.shared_secret_quorum":
-                self._logger.warning("%s (%s)", f.message, f.path)
+        errors = [f for f in lint_policy(policy, channel_kinds=kinds) if f.code == "shared_secret_quorum"]
+        if errors:
+            raise PolicyError(
+                [
+                    SpecIssue(path=f.path, code=f.code, message=f.message, file=f.file, line=f.line, column=f.column)
+                    for f in errors
+                ]
+            )
 
     async def _record_deliveries(self, env: _Env, approval: Approval, approver: str, deferred: Deferred) -> Approval:
         a = approval
@@ -1737,7 +1747,7 @@ class Gate:
             history=ExecutionHistory(scopes=tuple(history[0]), event=history[1]) if history is not None else None,
         )
         try:
-            put = await env.store.put_execution(execution)
+            put = await env.store.put_execution(execution, lease_ms=self._execution_lease_ms)
         except Exception as e:
             await self._release_all(env, reservations.ids)
             raise _StoreFailure(e) from e
@@ -1779,15 +1789,22 @@ class Gate:
         # C1: a key the gate derived is held by one caller at a time. While its lease is live a second consume is
         # refused (retryable); after the lease, the next consume takes it over by compare-and-set (exactly one wins).
         if execution.reentrant is not True:
-            now = env.clock.now()
+            # The store decides whether the lease ran out (on its own clock where it has one, N3).
             in_progress = "This call is already executing elsewhere; retry after it settles"
-            if execution.lease_until is not None and now < execution.lease_until:
-                return self._refuse(action, decision, "hitl.execution_in_progress", in_progress)
             take = getattr(env.store, "takeover_execution", None)
             taken = (
                 cast(
                     "Execution | None",
-                    await self._io(take(execution.key, execution.owner, new_id("own"), now + self._execution_lease_ms)),
+                    await self._io(
+                        take(
+                            execution.key,
+                            execution.owner,
+                            new_id("own"),
+                            self._execution_lease_ms,
+                            now=env.clock.now(),
+                            expired=True,
+                        )
+                    ),
                 )
                 if take is not None
                 else None
@@ -1937,12 +1954,24 @@ class Gate:
     ) -> Authorization:
         key = execution.key
         tenant = execution.action.tenant
+        owner = execution.owner if execution.reentrant is not True else None
 
         async def settle(ok: bool, error: BaseException | None) -> None:
             await self.settle(
-                key, ok=ok, error_type=_error_type(error) if not ok and error is not None else None, tenant=tenant
+                key,
+                ok=ok,
+                error_type=_error_type(error) if not ok and error is not None else None,
+                tenant=tenant,
+                owner=owner,
             )
 
+        leased: dict[str, Any] = {}
+        if owner is not None:
+            env = self._env()
+            leased = {
+                "renew": lambda: self._renew_for(env, key, owner),
+                "keep_alive": lambda: self._keep_alive(env, key, owner),
+            }
         return Authorization(
             status="approved" if approval is not None else "allowed",
             action=action,
@@ -1952,15 +1981,69 @@ class Gate:
             consumed=True,
             settle=settle,
             execution_key=key,
+            **leased,
         )
 
+    async def renew(self, execution_key: str, *, owner: str) -> bool:
+        """Extend a derived key's lease while its owner still holds it (N2): compare-and-set on the owner. False when
+        the lease was lost (taken over, settled or unknown)."""
+        return await self._renew_for(self._env(), execution_key, owner)
+
+    async def _renew_for(self, env: _Env, key: str, owner: str) -> bool:
+        take = getattr(env.store, "takeover_execution", None)
+        if take is None:
+            return False
+        try:
+            renewed = await take(key, owner, owner, self._execution_lease_ms, now=env.clock.now(), expired=False)
+            return renewed is not None
+        except Exception as e:
+            self._logger.warning("could not renew an execution lease (%s)", _error_type(e))
+            return False
+
+    def _keep_alive(self, env: _Env, key: str, owner: str) -> Callable[[], None]:
+        """Renew every ``execution_lease / 3`` on the clock until stopped or the lease is lost. Returns the stop."""
+        every = max(1.0, math.floor(self._execution_lease_ms / 3))
+
+        async def loop() -> None:
+            while True:
+                await sleep_on(env.clock, every)
+                if not await self._renew_for(env, key, owner):
+                    return
+
+        cancel = self._track(loop())
+
+        def stop() -> None:
+            cancel()
+
+        return stop
+
     async def settle(
-        self, execution_key: str, *, ok: bool, error_type: str | None = None, tenant: str | None = None
+        self,
+        execution_key: str,
+        *,
+        ok: bool,
+        error_type: str | None = None,
+        tenant: str | None = None,
+        owner: str | None = None,
     ) -> ExecutionSettled:
         """Settle an execution (D1): commit (ok) or release (failed) its reservations, append invariant history and
         write the ``executed`` receipt, exactly once across processes sharing the store. Idempotent: ``changed`` is
         False when it was already settled. Execution keys are tenant-scoped: pass the action's ``tenant``. Unknown key
-        (or another tenant's): ``HitlError("hitl.unknown_execution")``."""
+        (or another tenant's): ``HitlError("hitl.unknown_execution")``. A key the gate derived (leased) is settled
+        only by its current ``owner`` (the Authorization passes it); a non-owner gets ``changed=False`` with
+        ``reason="hitl.execution_lost"``, reported to on_error, so a stale holder never settles the winner's (N2)."""
+        return await self._settle_as(execution_key, ok=ok, error_type=error_type, tenant=tenant, owner=owner)
+
+    async def _settle_as(
+        self,
+        execution_key: str,
+        *,
+        ok: bool,
+        error_type: str | None,
+        tenant: str | None,
+        owner: str | None,
+        system: bool = False,
+    ) -> ExecutionSettled:
         env = self._env()
         try:
             found = await env.store.get_execution(execution_key)
@@ -1968,14 +2051,33 @@ class Gate:
             raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e
         if found is not None and found.action.tenant != tenant:
             raise HitlError("hitl.unknown_execution", f"No execution {execution_key}")
+        leased = found is not None and found.reentrant is not True and not system
+
+        def lost(execution: Execution) -> ExecutionSettled:
+            err = HitlError(
+                "hitl.execution_lost",
+                f"This process no longer holds execution {execution_key}; its settle is refused",
+                details={"execution_key": execution_key},
+            )
+            self._report(err)
+            return ExecutionSettled(execution, False, "hitl.execution_lost")
+
+        if leased and found is not None and found.status == "consumed" and (owner is None or owner != found.owner):
+            return lost(found)
         try:
             out = await env.store.settle_execution(
-                execution_key, ok=ok, settled_at=iso_timestamp(env.clock.now()), error_type=error_type
+                execution_key,
+                ok=ok,
+                settled_at=iso_timestamp(env.clock.now()),
+                error_type=error_type,
+                **({"owner": owner} if leased and owner is not None else {}),
             )
         except Exception as e:
             raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e
         if out is None:
             raise HitlError("hitl.unknown_execution", f"No execution {execution_key}")
+        if not out.changed and leased and out.execution.status == "consumed":
+            return lost(out.execution)
         if not out.changed:
             return out
         ex = out.execution
@@ -2127,20 +2229,21 @@ class Gate:
                 err.__cause__ = e
                 self._report(err)
 
-    def _track(self, coro: Coroutine[Any, Any, None]) -> None:
+    def _track(self, coro: Coroutine[Any, Any, None]) -> Callable[[], object]:
+        """Run ``coro`` in the background (``idle()`` awaits it). Returns a function that cancels it."""
         handoff = _BACKGROUND.get()
         if handoff is not None:
-            handoff(coro)
-            return
+            return handoff(coro)
         task = asyncio.ensure_future(coro)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+        return task.cancel
 
     async def idle(self) -> None:
         """Return when background work (``on_decided`` retries) has finished. Await it before shutting down; with
         a FakeClock, advance the clock first, since retries sleep on it. ``gate.sync`` forms do this for you."""
         loop = asyncio.get_running_loop()
-        while mine := [t for t in self._background if t.get_loop() is loop]:
+        while mine := [t for t in self._background if t.get_loop() is loop and not t.done()]:
             await asyncio.gather(*mine, return_exceptions=True)
 
     async def _retry_hook(self, env: _Env, hook: Callable[[Approval], object], a: Approval, first: Exception) -> None:
@@ -2187,12 +2290,27 @@ class Gate:
                 )
                 continue
             try:
-                grant = grant_from(a, r.remember, self._ids.next("grt"), env.clock.now())
+                # N1: a grant covers only what this reviewer's own review satisfied (never what others approved).
+                assigned, _ = assign_reviews(
+                    a,
+                    ReviewContext(
+                        now=env.clock.now(),
+                        use_by_ms=0,
+                        approvers=env.policy.approvers,
+                        default_channel=self._default_channel_name(),
+                        code_approvers=frozenset(self._approvers),
+                        host_reviewed=self._host_reviewed(env),
+                    ),
+                )
+                slot = assigned.get(r.id)
+                own = () if slot is None else a.requirements if slot == -1 else (a.requirements[slot],)
+                grant = grant_from(a, r.remember, self._ids.next("grt"), env.clock.now(), own)
                 if grant is not None:
                     await env.store.put_grant(grant)
                 else:
                     self._logger.warning(
-                        "cannot remember for scope %s: the action has no key for it (approval %s)",
+                        "nothing to remember: no key for scope %s, or no quorum-1 requirement this review met "
+                        "(approval %s)",
                         r.remember.scope,
                         a.id,
                     )
@@ -2500,9 +2618,16 @@ class Gate:
                 if after.status != "pending":
                     n += 1
         # D1: executions never settled within the reservation TTL are released and recorded as unsettled.
-        stale = await env.store.due_executions(iso_timestamp(env.clock.now() - self._reservation_ttl_ms), limit)
+        # N9: overdue means unsettled past the reservation TTL AND with an expired lease, so an effect whose holder
+        # keeps renewing is never recorded unsettled while it runs.
+        stale = await env.store.due_executions(
+            iso_timestamp(env.clock.now() - self._reservation_ttl_ms), limit, now=env.clock.now()
+        )
         for e in stale:
-            if (await self.settle(e.key, ok=False, error_type="hitl.unsettled", tenant=e.action.tenant)).changed:
+            settled = await self._settle_as(
+                e.key, ok=False, error_type="hitl.unsettled", tenant=e.action.tenant, owner=None, system=True
+            )
+            if settled.changed:
                 n += 1
         return n
 
@@ -2555,11 +2680,14 @@ class Gate:
                 opts["tool_call_id"] = span_id
             auth = await self.authorize(action, input_schema=schema, **opts)
             auth.raise_for_status()
+            stop = auth.keep_alive()
             try:
                 result = await next_(auth.args, call.context)
             except BaseException as e:
+                stop()
                 await auth.failed(e)
                 raise
+            stop()
             await auth.succeeded()
             return result
 
@@ -2805,7 +2933,7 @@ class _BackgroundLoop:
         self._thread: threading.Thread | None = None
         self._futures: set[concurrent.futures.Future[None]] = set()
 
-    def submit(self, coro: Coroutine[Any, Any, None]) -> None:
+    def submit(self, coro: Coroutine[Any, Any, None]) -> Callable[[], object]:
         with self._lock:
             if self._loop is None:
                 loop = asyncio.new_event_loop()
@@ -2816,6 +2944,7 @@ class _BackgroundLoop:
             fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
             self._futures.add(fut)
         fut.add_done_callback(self._futures.discard)
+        return fut.cancel
 
     def idle(self, timeout: float | None) -> bool:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -2927,6 +3056,10 @@ class SyncGate:
         """``gate.settle``: settle an execution by key from any process sharing the store (D1). Idempotent."""
         return run_sync(self._gate.settle(execution_key, ok=ok, error_type=error_type, tenant=tenant))
 
+    def renew(self, execution_key: str, *, owner: str) -> bool:
+        """``gate.renew``: extend a derived key's lease while ``owner`` still holds it (N2)."""
+        return run_sync(self._gate.renew(execution_key, owner=owner))
+
     def succeeded(self, authorization: Authorization) -> None:
         """``await authorization.succeeded()`` for sync code: commit reservations, write the ``executed`` receipt."""
         run_sync(authorization.succeeded())
@@ -2964,8 +3097,8 @@ class SyncGate:
     def sweep(self, limit: int = 500) -> int:
         return _drained(self._gate, self._gate.sweep(limit))
 
-    def _submit(self, coro: Coroutine[Any, Any, None]) -> None:
-        self._background.submit(coro)
+    def _submit(self, coro: Coroutine[Any, Any, None]) -> Callable[[], object]:
+        return self._background.submit(coro)
 
     def idle(self, timeout: float | None = None) -> bool:
         """Wait for hook retries started by sync calls (seconds; None: no bound). True when none is left. With a

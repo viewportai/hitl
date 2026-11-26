@@ -39,6 +39,7 @@ from claude_agent_sdk import (
 )
 from viewportai.core import glob_to_regex, jcs_digest
 
+from ._clock import ClockTimeout, within
 from ._errors import HitlError
 from ._types import Actor
 
@@ -86,6 +87,25 @@ def default_hook_timeout_s(gate: Gate) -> int:
     return math.ceil(longest / 1000) + HOOK_TIMEOUT_MARGIN_S
 
 
+async def _hook_timeout_for(gate: Gate, tenant: str | None) -> int:
+    """Per call (N8): the longest approval wait the tenant's current policy allows, plus the margin, in seconds."""
+    try:
+        policy = await gate.policy_for(tenant)
+    except Exception:
+        return math.ceil(gate.approval_timeout_ms / 1000) + HOOK_TIMEOUT_MARGIN_S
+    longest = max(
+        [
+            gate.approval_timeout_ms,
+            *(r.timeout_ms or 0 for r in policy.rules),
+            *(a.timeout_ms or 0 for a in policy.approvers.values()),
+        ]
+    )
+    return math.ceil(longest / 1000) + HOOK_TIMEOUT_MARGIN_S
+
+
+HOOK_ANSWER_MARGIN_S: Final = 10
+"""A waiting hook answers this many seconds before its timeout (N8)."""
+
 _WRAPPED: Final = "__viewport_hitl_claude__"
 
 
@@ -128,6 +148,8 @@ class _State:
     """Calls the hook (or ``can_use_tool``) let through to a wrapped handler, by tool name and args digest."""
     unsettled: dict[str, Authorization] = field(default_factory=dict[str, "Authorization"])
     """Consumed authorizations waiting for PostToolUse / PostToolUseFailure, by tool use id."""
+    renewing: dict[str, Callable[[], None]] = field(default_factory=dict[str, "Callable[[], None]"])
+    """Lease renewals of consumed calls, stopped when PostToolUse settles them (N2)."""
     inflight: dict[str, int] = field(default_factory=dict[str, int])
     """PreToolUse callbacks in flight, by session: several at once means ``defer`` would be ignored."""
     covers: list[Callable[[str], bool]] = field(default_factory=list[Callable[[str], bool]])
@@ -302,10 +324,14 @@ def hooks(
     ``timeout`` (seconds) is passed to the SDK's matchers. Default: the longest approval timeout the gate's policy can
     produce, plus 30 s, so a waiting hook outlives every approval it waits for (review M5). The SDK's own default is
     600 s; we have not verified an upper cap or what the SDK does with a callback that times out, so keep approval
-    timeouts within what your runtime allows and prefer ``mode="suspend"`` for long approvals.
+    timeouts within what your runtime allows and prefer ``mode="suspend"`` for long approvals. The default is recomputed
+    per call from the tenant's current policy, and a waiting hook answers ``deny`` (``hitl.hook_timeout``) 10 s before
+    its registered timeout, so the decision is always the gate's, never the SDK's timeout (review N8).
     """
+    given_timeout = timeout
     if timeout is None:
         timeout = default_hook_timeout_s(gate)
+    registered = timeout
     if mode not in ("wait", "suspend"):
         raise HitlError("hitl.adapter_options", f"mode must be 'wait' or 'suspend', got {mode!r}")
     state = _state_of(gate)
@@ -342,21 +368,38 @@ def hooks(
                 "consume": not self_consuming,
                 "resume": resume,
             }
+            # N8: answer before the SDK's own timeout: the wait is bounded to the registered timeout (or this call's
+            # policy default, whichever is shorter) minus 10 s, on the gate's clock; on expiry the hook denies.
+            tenant = act.get("tenant")
+            per_call = given_timeout if given_timeout is not None else await _hook_timeout_for(gate, tenant)
+            budget_s = min(registered, per_call) - HOOK_ANSWER_MARGIN_S
             # Defer only when this is the session's single call in flight; otherwise Claude would ignore it.
             suspend = mode == "suspend" and state.inflight.get(session, 0) <= 1
-            auth = await gate.authorize(act, wait=not suspend, **common)
-            if auth.pending:
-                if state.inflight.get(session, 0) > 1:
-                    auth = await gate.authorize(act, wait=True, **common)
-                else:
-                    approval_id = auth.approval.id if auth.approval is not None else ""
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "defer",
-                            "permissionDecisionReason": f"Waiting for approval {approval_id}",
-                        }
+
+            async def decide() -> Authorization | str:
+                """The decision, or the id of the approval to defer on."""
+                auth = await gate.authorize(act, wait=not suspend, **common)
+                if auth.pending:
+                    if state.inflight.get(session, 0) > 1:
+                        return await gate.authorize(act, wait=True, **common)
+                    return auth.approval.id if auth.approval is not None else ""
+                return auth
+
+            try:
+                decided = await within(gate.clock, max(1.0, budget_s) * 1000, decide())
+            except ClockTimeout:
+                return _deny(
+                    "Not approved: hitl.hook_timeout (no decision before the hook timeout; the call was denied)"
+                )
+            if isinstance(decided, str):
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "defer",
+                        "permissionDecisionReason": f"Waiting for approval {decided}",
                     }
+                }
+            auth = decided
             if not auth.granted:
                 return _deny(_refusal(auth))
             args = auth.args
@@ -367,6 +410,7 @@ def hooks(
                 _issue_ticket(state, call.tool_name, args, _Ticket(tuid, call.session_id))
             elif auth.consumed:
                 state.unsettled[tuid] = auth
+                state.renewing[tuid] = auth.keep_alive()
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -393,6 +437,9 @@ def hooks(
         auth = state.unsettled.pop(tuid, None) if isinstance(tuid, str) else None
         if auth is None:
             return {}
+        stop = state.renewing.pop(cast("str", tuid), None)
+        if stop is not None:
+            stop()
         try:
             if event == "PostToolUse":
                 await auth.succeeded()
@@ -467,6 +514,7 @@ class GatedCanUseTool:
                 _issue_ticket(self._state, tool_name, args, _Ticket(tuid, None))
             elif auth.consumed:
                 self._state.unsettled[tuid] = auth
+                self._state.renewing[tuid] = auth.keep_alive()
             permissions = _session_permissions(tool_name, auth.approval, context.suggestions)
             return PermissionResultAllow(updated_input=dict(args), updated_permissions=permissions or None)
         except Exception as e:
@@ -564,11 +612,14 @@ def _wrap_tool(gate: Gate, state: _State, d: SdkMcpTool[Any], name: str, action:
             return _error_result(_fail_text(e))
         if not auth.granted:
             return _error_result(_refusal(auth))
+        stop = auth.keep_alive()
         try:
             result = await inner(auth.args)
         except BaseException as e:
+            stop()
             await auth.failed(e)
             raise
+        stop()
         if result.get("is_error"):
             await auth.failed(RuntimeError("the tool returned an error result"))
         else:

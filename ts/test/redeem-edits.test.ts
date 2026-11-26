@@ -91,17 +91,21 @@ describe("adapter execution wrappers run once with the approver's edited args", 
     const ch = inbox();
     const { gate } = testGate(refundPolicy, { channels: [ch] });
     const ran: unknown[] = [];
-    const [refund] = oaTools(gate, [
-      oaTool({
-        name: "issue_refund",
-        description: "Refund",
-        parameters: z.object({ order_id: z.string(), amount: z.number() }),
-        execute: async (args) => {
-          ran.push(args);
-          return "ok";
-        },
-      }),
-    ]);
+    const [refund] = oaTools(
+      gate,
+      [
+        oaTool({
+          name: "issue_refund",
+          description: "Refund",
+          parameters: z.object({ order_id: z.string(), amount: z.number() }),
+          execute: async (args) => {
+            ran.push(args);
+            return "ok";
+          },
+        }),
+      ],
+      { scope: "conv-1" },
+    );
     const ctx = {} as never;
     expect(await refund?.needsApproval(ctx, { order_id: "A-1", amount: 900 }, "call_9")).toBe(true);
     const edited = { order_id: "A-1", amount: 40 };

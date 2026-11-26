@@ -52,7 +52,9 @@ anything else, so arguments changed between the hook and the handler never run:
 - The hook timeout (`timeout=` in seconds) defaults to the longest approval timeout your policy can produce plus 30
   seconds, so a waiting hook outlives every approval it waits for. The SDK's own default is 600 seconds. We have not
   verified an upper cap or what the SDK does when a hook callback times out, so keep approval timeouts within what
-  your runtime allows, and use `mode: "suspend"` for approvals that take long.
+  your runtime allows, and use `mode: "suspend"` for approvals that take long. The default is recomputed per call
+  from the tenant's current policy, and a waiting hook answers `deny` (`hitl.hook_timeout`) 10 seconds before its
+  registered timeout, so the decision is always the gate's, never the SDK's timeout.
 - `mode="suspend"` returns `defer`: the run ends with `stop_reason: "tool_deferred"` and `resumer(...)` resumes the
   session once the approval is decided. Claude honors `defer` only in non-interactive runs with one tool call in the
   turn; with several calls in flight the hook waits instead, so it never fails open.

@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from .policy import Decision
 
 Settle = Callable[[bool, BaseException | None], Awaitable[None]]
+Renew = Callable[[], Awaitable[bool]]
+KeepAlive = Callable[[], Callable[[], None]]
 
 
 class Authorization:
@@ -22,6 +24,8 @@ class Authorization:
 
     __slots__ = (
         "_args",
+        "_keep_alive",
+        "_renew",
         "_settle",
         "_settled",
         "action",
@@ -47,6 +51,8 @@ class Authorization:
         consumed: bool = False,
         settle: Settle | None = None,
         execution_key: str | None = None,
+        renew: Renew | None = None,
+        keep_alive: KeepAlive | None = None,
     ) -> None:
         self.status: AuthorizationStatus = status
         self.action = action
@@ -66,12 +72,14 @@ class Authorization:
         ``gate.sync.settle(key, ok=True)``. Unsettled executions are released by ``sweep`` with ``hitl.unsettled``."""
         self._args = json.dumps(args, default=repr) if args is not None else None
         self._settle = settle
+        self._renew = renew
+        self._keep_alive = keep_alive
         self._settled = False
 
     def __getstate__(self) -> dict[str, Any]:
         """Pickle without the settle callback (it closes over the gate): a pickled Authorization is a record."""
         state = {k: getattr(self, k) for k in self.__slots__}
-        state["_settle"] = None
+        state["_settle"] = state["_renew"] = state["_keep_alive"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -82,6 +90,16 @@ class Authorization:
     def args(self) -> Any:  # noqa: ANN401 - args are any JSON
         """The args to execute with: the approver's edited args when there were edits. A fresh copy each time."""
         return json.loads(self._args) if self._args is not None else None
+
+    async def renew(self) -> bool:
+        """Extend this grant's execution lease (keys the gate derived are leased, N2). False when the lease was lost to
+        a takeover, or when there is nothing to renew (host keys are not leased)."""
+        return await self._renew() if self._renew is not None else False
+
+    def keep_alive(self) -> Callable[[], None]:
+        """Renew the lease every ``execution_lease / 3`` while the effect runs; call the returned function when it
+        ends. Execution wrappers (``gate.wrap`` and the adapters) do this for you."""
+        return self._keep_alive() if self._keep_alive is not None else _noop
 
     @property
     def retryable(self) -> bool:
@@ -137,6 +155,10 @@ class Authorization:
         extra = f", code={self.code!r}" if self.code else ""
         aid = f", approval={self.approval.id!r}" if self.approval is not None else ""
         return f"Authorization(status={self.status!r}, tool={self.action.tool!r}{aid}{extra})"
+
+
+def _noop() -> None:
+    return None
 
 
 __all__ = ["Authorization"]

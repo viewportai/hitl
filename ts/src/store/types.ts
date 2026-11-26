@@ -196,28 +196,48 @@ export interface Execution {
 /** Executions by key: put-if-absent at consume, compare-and-set at settle. Shared by every process on the store. */
 export interface ExecutionStore {
   /** Insert unless the key exists. Returns the stored record and whether this call created it. */
-  putExecution(execution: Execution): Promise<{ execution: Execution; created: boolean }>;
+  /**
+   * With `leaseMs`, a store with its own clock (Postgres) sets `lease_until` from that clock (N3); others keep the
+   * value the gate computed.
+   */
+  putExecution(
+    execution: Execution,
+    options?: { leaseMs?: number },
+  ): Promise<{ execution: Execution; created: boolean }>;
   getExecution(key: string): Promise<Execution | null>;
   /**
-   * Compare-and-set the holder of an unsettled execution (C1): only when it is `consumed` and its `owner` equals
-   * `expectedOwner` (null: has none), set `owner` and `lease_until`. Returns the updated record, or null when another
-   * caller won or it was settled. Optional for third-party stores: without it, a derived key is never taken over.
+   * Compare-and-set the holder of an unsettled execution (C1, N2, N3): only when it is `consumed`, its `owner` equals
+   * `expectedOwner` (null: has none) and, with `expired`, its lease has run out, set `owner` and
+   * `lease_until = now + leaseMs`. "Now" is the store's clock where it has one (Postgres computes and compares in
+   * SQL, so gates with skewed clocks agree), else `options.now` (the gate's clock; memory and SQLite are one host).
+   * Returns the updated record, or null when the lease is live, another caller won, or it was settled. Renewing is
+   * the same call with `expectedOwner === owner` and `expired: false`. Optional for third-party stores: without it,
+   * a derived key is never taken over or renewed.
    */
   takeoverExecution?(
     key: string,
     expectedOwner: string | null,
     owner: string,
-    leaseUntil: number,
+    leaseMs: number,
+    options: { now: number; expired: boolean },
   ): Promise<Execution | null>;
-  /** `consumed` to `settled`, once. `changed` is false when it was already settled; null when the key is unknown. */
+  /**
+   * `consumed` to `settled`, once. `changed` is false when it was already settled, or when `owner` is given and is not
+   * the execution's current owner (N2: a stale holder never settles the winner's execution); null when unknown.
+   */
   settleExecution(
     key: string,
-    outcome: { ok: boolean; error_type?: string; settled_at: string },
+    outcome: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
   ): Promise<{ execution: Execution; changed: boolean } | null>;
   /** Remove a `consumed` execution (its consume lost a race). Settled executions are kept. */
   deleteExecution(key: string): Promise<void>;
   /** Unsettled executions consumed at or before `beforeIso`. */
-  dueExecutions(beforeIso: string, limit: number): Promise<Execution[]>;
+  /**
+   * Unsettled executions consumed at or before `beforeIso` whose lease has also run out (N9): `lease_until` absent or
+   * at or before `options.now` (Postgres: its own clock). A lease that is being renewed is never swept. Host-key
+   * (`reentrant`) executions are not leased and are due by `consumed_at` alone.
+   */
+  dueExecutions(beforeIso: string, limit: number, options?: { now: number }): Promise<Execution[]>;
 }
 
 /** What `Gate({ store })` takes. `hitl.sqlite()`, `postgres()` and `memory()` implement all of it. */

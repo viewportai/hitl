@@ -3,6 +3,7 @@ not. The gate does the IO and the compare-and-set. Pinned by ``spec/conformance/
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -130,40 +131,88 @@ def _declared(by: str, name: str, ctx: ReviewContext) -> bool:
     )
 
 
-def satisfy(approval: Approval, ctx: ReviewContext, trusted_ids: Set[str] = frozenset()) -> tuple[Requirement, ...]:
-    """Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target."""
+_WEBHOOK_BY = re.compile(r"^webhook:([^:]+):.")
+
+
+def person_of(r: Review) -> str:
+    """The person a review counts as: the resolved identity, else ``by``. Every review through one shared-secret
+    webhook channel (``webhook:<channel>:<by>``) is the same person, ``webhook:<channel>`` (N6): the secret
+    authenticates the channel, never a person."""
+    m = _WEBHOOK_BY.match(r.by)
+    if m is not None:
+        return f"webhook:{m.group(1)}"
+    return r.identity if r.identity is not None else r.by
+
+
+def assign_reviews(
+    approval: Approval, ctx: ReviewContext, trusted_ids: Set[str] = frozenset()
+) -> tuple[dict[str, int], list[bool]]:
+    """Which requirement each approving review counts toward (review id -> requirement index; ``-1`` for trusted
+    resume payloads, which count for every requirement), and which requirements are satisfied."""
     target = approval.target_digest
     # A review counts for the action it saw, or for the edited action it produced.
     approvals = [r for r in approval.reviews if r.answer == "approve" and target in (r.digest, r.edit_digest)]
-    # H2: reviews are assigned in the order they arrived. A person (resolved identity, else ``by``) counts once in the
-    # whole approval, toward the first unsatisfied requirement (in decision order) they are eligible for. Trusted
-    # resume payloads are the host's own decision and count for every requirement.
+    # N5: maximum bipartite matching of people to requirement slots (quorum slots per requirement), so an early
+    # review never blocks a later complete assignment. Deterministic: people in arrival order (their first approving
+    # review), requirements in decision order, augmenting paths tried in that order. Trusted resume payloads are the
+    # host's own decision and fill a slot in every requirement.
     reqs = approval.requirements
-    counted: list[set[str]] = [set() for _ in reqs]
-    used: set[str] = set()
+    assigned: dict[str, int] = {}
+    filled = [0 for _ in reqs]
+    people: list[Review] = []
+    seen: set[str] = set()
     for r in approvals:
-        person = r.identity if r.identity is not None else r.by
+        person = person_of(r)
+        if person in seen:
+            continue
+        seen.add(person)
         if r.id in trusted_ids or r.decided_via == "resume_payload":
-            for c in counted:
-                c.add(person)
+            for k in range(len(reqs)):
+                filled[k] += 1
+            assigned[r.id] = -1
             continue
-        if person in used:
-            continue
-        for i, req in enumerate(reqs):
-            if len(counted[i]) >= req.quorum or person in counted[i]:
+        people.append(r)
+
+    def eligible(r: Review, req: Requirement) -> bool:
+        if r.for_approver is not None and r.for_approver != req.approver:
+            return False
+        if req.approver in ctx.host_reviewed:
+            return _declared(r.by, req.approver, ctx) and req.approver in (r.eligible_for or ())
+        return _declared(r.by, req.approver, ctx)
+
+    edges = [[eligible(r, req) for req in reqs] for r in people]
+    slot_of = [-1 for _ in people]
+    holders: list[list[int]] = [[] for _ in reqs]
+
+    def try_assign(p: int, visited: set[int]) -> bool:
+        for j, req in enumerate(reqs):
+            if not edges[p][j] or j in visited:
                 continue
-            if r.for_approver is not None and r.for_approver != req.approver:
-                continue
-            ok = (
-                _declared(r.by, req.approver, ctx) and req.approver in (r.eligible_for or ())
-                if req.approver in ctx.host_reviewed
-                else _declared(r.by, req.approver, ctx)
-            )
-            if ok:
-                counted[i].add(person)
-                used.add(person)
-                break
-    return tuple(req.model_copy(update={"satisfied": len(counted[i]) >= req.quorum}) for i, req in enumerate(reqs))
+            visited.add(j)
+            if req.quorum - filled[j] - len(holders[j]) > 0:
+                holders[j].append(p)
+                slot_of[p] = j
+                return True
+            for q in list(holders[j]):
+                if try_assign(q, visited):
+                    holders[j] = [x for x in holders[j] if x != q]
+                    holders[j].append(p)
+                    slot_of[p] = j
+                    return True
+        return False
+
+    for p in range(len(people)):
+        try_assign(p, set())
+    for k, r in enumerate(people):
+        if slot_of[k] >= 0:
+            assigned[r.id] = slot_of[k]
+    return assigned, [filled[j] + len(holders[j]) >= req.quorum for j, req in enumerate(reqs)]
+
+
+def satisfy(approval: Approval, ctx: ReviewContext, trusted_ids: Set[str] = frozenset()) -> tuple[Requirement, ...]:
+    """Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target."""
+    _, satisfied = assign_reviews(approval, ctx, trusted_ids)
+    return tuple(req.model_copy(update={"satisfied": satisfied[i]}) for i, req in enumerate(approval.requirements))
 
 
 def _self_approval_allowed(names: Sequence[str], approvers: Mapping[str, ApproverSpec]) -> bool:
@@ -349,9 +398,11 @@ __all__ = [
     "ReviewContext",
     "ReviewOutcome",
     "apply_review",
+    "assign_reviews",
     "cancel",
     "eligible",
     "expire_if_due",
     "identity_channel",
+    "person_of",
     "satisfy",
 ]

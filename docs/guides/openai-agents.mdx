@@ -39,9 +39,10 @@ are ignored. Resuming the same saved state twice does not run the tool twice.
 
 ## Hosted and local MCP
 
-- Hosted MCP tools (TypeScript): `hostedMcpTool({ requireApproval: "always", onApproval: onApproval(gate) })` waits
+- Hosted MCP tools (TypeScript): `hostedMcpTool({ requireApproval: "always", onApproval: onApproval(gate, { scope }) })` waits
   for the decision and consumes it. Or leave `onApproval` unset and let the calls flow through interruptions like
   function tools.
-- Approval keys default to the provider's call id. Pass a `scope` function (a conversation or group id per call) to
-  `tools(...)` and `run(...)` to partition them, and an `action` function to set the actor, tenant or context from
-  the run context.
+- Call ids come from the model's client, so approvals are keyed inside a `scope` you own: a conversation or user id
+  (`scope="conversation-42"` / `{ scope: "conversation-42" }`, or in TypeScript a function of the call). `tools(...)`,
+  `run(...)`, `resume(...)` and `onApproval(...)` require a `scope`, or an `action` function that sets the actor or
+  tenant from the run context; without either they raise `hitl.scope_required`.

@@ -39,7 +39,12 @@ Only a key you pass is re-entrant. Without one, the gate generates a key, and ad
 its holder runs (`executionLease`, default 5 minutes on the gate's clock) another consume of the same call is refused
 with `hitl.execution_in_progress` (`retryable`), and after the lease the next consume takes it over exactly once. A
 replay after it settled is refused (`hitl.already_used`). Durable hosts pass an explicit execution key; adapters'
-derived keys are crash-safe only after the lease. Execution keys are tenant-scoped. `Authorization.execution_key` / `executionKey` is the key in use: effects that can
+derived keys are crash-safe only after the lease. Execution keys are tenant-scoped.
+
+While a granted effect runs, its holder renews the lease every third of `executionLease` (`gate.wrap` and every
+adapter wrapper do this; host code calls `authorization.keepAlive()` or `renew()`), so a long effect is never taken
+over. Settling a derived key is bound to its holder: after a takeover, the old holder's settle is refused with
+`hitl.execution_lost` and the new holder's outcome stands. Keys you pass yourself are settled by key. `Authorization.execution_key` / `executionKey` is the key in use: effects that can
 run twice across a crash should key their own idempotency on it.
 
 ## Settle
@@ -55,7 +60,8 @@ shares the store. It returns the execution and `changed`, false when it was alre
 ## Unsettled work
 
 An execution nobody settles may still have run, so its limit usage never expires while it is unsettled. After
-`reservation_ttl` (15 minutes by default), `sweep()` commits its reservations (fail closed: the usage counts) and
+`reservation_ttl` (15 minutes by default), and once its lease has lapsed too (a holder that keeps renewing is still
+running), `sweep()` commits its reservations (fail closed: the usage counts) and
 records `executed` with `ok: false, error_type: "hitl.unsettled"`. A late `settle(ok)` is a no-op after that.
 
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#sweep</include>

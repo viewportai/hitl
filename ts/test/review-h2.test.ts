@@ -20,6 +20,19 @@ describe("H2: one review satisfies one requirement", () => {
     ]);
   });
 
+  it("explain lists every rule merged into a requirement", () => {
+    const p = Policy.fromObject({
+      approvers: { owner: { channel: "inbox" } },
+      rules: {
+        "outbound-texts": { ask: "send_sms", approver: "owner" },
+        "texts-per-customer": { ask: "send_sms", approver: "owner" },
+      },
+    });
+    expect(p.evaluate({ tool: "send_sms" }).explain()).toContain(
+      "needs: owner x1 (outbound-texts, texts-per-customer)",
+    );
+  });
+
   it("two approvers need two people: one person eligible for both counts once", async () => {
     const { gate } = testGate(
       {
@@ -79,21 +92,20 @@ describe("H2: one review satisfies one requirement", () => {
     ]);
   });
 
-  it("lint warns about a quorum over one shared webhook secret", () => {
+  it("a quorum over one shared webhook secret is a load error (N6, was a warning)", () => {
     const p = Policy.fromObject({
       approvers: { ops: { channel: "hooks", quorum: 2 } },
       rules: { r: { ask: "x", approver: "ops" } },
     });
-    expect(
-      lintPolicy(p, { channelKinds: { hooks: webhook({ name: "hooks", secret: "s" }).kind as string } }).map(
-        (f) => f.code,
-      ),
-    ).toContain("hitl.shared_secret_quorum");
-    const warned: string[] = [];
-    testGate(
-      { approvers: { ops: { channel: "webhook", quorum: 2 } }, rules: { r: { ask: "x", approver: "ops" } } },
-      { channels: [webhook({ secret: "s" })], logger: { warn: (m) => void warned.push(m) } },
+    const kind = webhook({ name: "hooks", secret: "s" }).kind as string;
+    expect(lintPolicy(p, { channelKinds: { hooks: kind } })).toContainEqual(
+      expect.objectContaining({ level: "error", code: "shared_secret_quorum" }),
     );
-    expect(warned.join()).toMatch(/one shared secret is one identity/);
+    expect(() =>
+      testGate(
+        { approvers: { ops: { channel: "webhook", quorum: 2 } }, rules: { r: { ask: "x", approver: "ops" } } },
+        { channels: [webhook({ secret: "s" })] },
+      ),
+    ).toThrow(expect.objectContaining({ issues: [expect.objectContaining({ code: "shared_secret_quorum" })] }));
   });
 });

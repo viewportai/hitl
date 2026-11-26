@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
+
+import pytest
 
 from viewportai import hitl
 from viewportai.hitl.web import web
@@ -13,8 +14,18 @@ from viewportai.hitl.webhook import webhook
 
 from .helpers import Inbox, gate_with
 
-if TYPE_CHECKING:
-    import pytest
+
+def test_explain_lists_every_rule_merged_into_a_requirement() -> None:
+    p = hitl.Policy.from_object(
+        {
+            "approvers": {"owner": {"channel": "inbox"}},
+            "rules": {
+                "outbound-texts": {"ask": "send_sms", "approver": "owner"},
+                "texts-per-customer": {"ask": "send_sms", "approver": "owner"},
+            },
+        }
+    )
+    assert "needs: owner x1 (outbound-texts, texts-per-customer)" in p.evaluate({"tool": "send_sms"}).explain()
 
 
 def test_rules_routing_to_one_approver_merge_into_one_requirement() -> None:
@@ -89,16 +100,15 @@ async def test_a_web_link_review_counts_only_for_its_approver() -> None:
     assert [(r.approver, r.satisfied) for r in after.requirements] == [("support", False), ("finance", True)]
 
 
-async def test_lint_and_the_gate_warn_about_a_quorum_over_one_shared_webhook_secret(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_a_quorum_over_one_shared_webhook_secret_is_a_load_error() -> None:
+    """N6 (was a warning)."""
     p = hitl.Policy.from_object(
         {"approvers": {"ops": {"channel": "hooks", "quorum": 2}}, "rules": {"r": {"ask": "x", "approver": "ops"}}}
     )
     hooks: Any = webhook(name="hooks", secret="s")
-    codes = [f.code for f in hitl.lint_policy(p, channel_kinds={"hooks": hooks.kind})]
-    assert "hitl.shared_secret_quorum" in codes
-    with caplog.at_level(logging.WARNING, logger="viewportai.hitl"):
+    found = [(f.level, f.code) for f in hitl.lint_policy(p, channel_kinds={"hooks": hooks.kind})]
+    assert ("error", "shared_secret_quorum") in found
+    with pytest.raises(hitl.PolicyError) as err:
         hitl.Gate(
             {
                 "approvers": {"ops": {"channel": "webhook", "quorum": 2}},
@@ -106,7 +116,7 @@ async def test_lint_and_the_gate_warn_about_a_quorum_over_one_shared_webhook_sec
             },
             channels=[webhook(secret="s")],
         )
-    assert "one shared secret is one identity" in caplog.text
+    assert [i.code for i in err.value.issues] == ["shared_secret_quorum"]
 
 
 def test_json_text_failing_an_object_condition_is_unknown_so_deny_and_ask_apply() -> None:

@@ -36,7 +36,7 @@ import { parseInvariants } from "../src/invariants/schema.js";
 import { normalizeDocument } from "../src/policy/normalize.js";
 import { Policy } from "../src/policy/policy.js";
 import { digestReceipt, type Receipt, seal, verifyReceipts } from "../src/receipts/chain.js";
-import { redactSecrets, SECRET_KEYS } from "../src/redact.js";
+import { redactSecrets, SECRET_KEY_SUFFIXES, SECRET_KEYS } from "../src/redact.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { Action, Approval, Grant, Review } from "../src/types.js";
 
@@ -355,7 +355,10 @@ describe("signatures vectors", () => {
 
 describe("redact vectors", () => {
   for (const { file, doc } of read("redact")) {
-    it(`${file}: key list`, () => expect(doc.keys).toEqual([...SECRET_KEYS]));
+    it(`${file}: key list`, () => {
+      expect(doc.keys).toEqual([...SECRET_KEYS]);
+      expect(doc.suffixes).toEqual([...SECRET_KEY_SUFFIXES]);
+    });
     for (const c of list(doc.cases)) {
       it(String(c.name), () => {
         const redacted = redactSecrets(c.args);

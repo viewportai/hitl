@@ -1306,7 +1306,7 @@ settle is reachable by `execution_key` from any process.
 | Operation | Runs twice | Idempotency key |
 |---|---|---|
 | `authorize` (evaluate, create approval, deliver) | Same approval returned (`create_or_get`), deliveries recorded and not repeated, decision receipt may repeat (it records an evaluation, not an effect) | `<key or adapter:scope:call_id>:<action_digest>` |
-| `authorize(consume=True)` / `redeem` | With a host `execution_key` (a durable identity such as `<workflow_id>:<step_id>`, never client data): the same granted `Authorization`, no second reservation. With a key the gate derives (`<adapter>:<scope>:<call_id>:<action_digest>`): refused `hitl.execution_in_progress` (retryable) while the first consume's lease (`execution_lease`, default 5m) is live, then taken over by exactly one caller (CAS on owner). Settled keys: `hitl.already_used`. Keys are checked against the tenant | `execution_key` |
+| `authorize(consume=True)` / `redeem` | With a host `execution_key` (a durable identity such as `<workflow_id>:<step_id>`, never client data): the same granted `Authorization`, no second reservation, settle by key. With a key the gate derives: refused `hitl.execution_in_progress` (retryable) while the first consume's lease is live; the holder renews it (`renew` / `keep_alive`, every lease/3 while the tool runs; wrappers do this automatically); after a lapse exactly one caller takes over (CAS on owner); lease time comes from the store's clock (Postgres `clock_timestamp()`); settle is owner-bound, so a stale holder's settle is refused (`hitl.execution_lost`). Settled keys: `hitl.already_used`. Keys are checked against the tenant | `execution_key` |
 | `settle` | No-op after the first; commit or release and the `executed` receipt happen once | `execution_key` |
 | `respond` | `duplicate`, never a second transition | `review.id` (Slack action id, `webhook-id`, link token id) |
 | `cancel` | Returns the terminal approval; no second transition | approval id + CAS `version` |
@@ -1403,6 +1403,21 @@ New codes: `execution_in_progress`, `identity_unavailable`, `scope_required`, `h
 `hook_retry`, `status_interval`, `policy_resolver`. New optional store methods: `takeover_execution`, `hold`,
 `find_by_key_prefix`.
 
+
+## Adversarial review round 2 (Nov 25): fixes
+
+| Finding | Fix |
+|---|---|
+| N1 (high) a remembering reviewer's grant covered requirements others satisfied, incl. quorum > 1 | A grant covers only the requirement the remembering person's own review counted toward, and only quorum-1 requirements (`{rule, approver, quorum: 1}`); raising quorum voids it. (459cce4) |
+| N2 lease lapsed during a long effect; stale owner could settle | `renew` / `keep_alive` (wrappers renew every lease/3); settle owner-bound for derived keys (`hitl.execution_lost`). (e417b44) |
+| N3 lease expiry on per-process clocks | Postgres does lease arithmetic in SQL on `clock_timestamp()`; stores take `lease_ms`. (806db09) |
+| N4 value redaction hid attacker text; missed secrets | Only whole-string credential tokens are masked; masks are `[redacted sha256:<12 hex>]`; wider key list with `_password`/`_secret`/`_token` suffixes; userinfo URLs mask only the password. (6fd6818) |
+| N5 greedy assignment deadlock | Maximum bipartite matching of people to requirement slots, deterministic order. (21643ef) |
+| N6 shared-secret webhook quorum | A webhook channel is one person; quorum > 1 on a webhook channel is a `PolicyError` (`shared_secret_quorum`). (2b406ad) |
+| N7 OpenAI adapter scope | `scope` or `action` required (`hitl.scope_required`). (dec8fd9; Python 08cf021) |
+| N8 Claude hook timeout | Wait bounded per call to min(hook timeout, tenant policy timeout) - 10s, then deny `hitl.hook_timeout`. (7437b11) |
+| N9 sweep vs takeover | Due executions need both the reservation TTL and a lapsed lease. (0a24e5f) |
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1426,5 +1441,5 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Console H1-H8 in TS (414 tests, 91.8%); Python ported (141/141 conformance, 0 divergence). Note: TS `ReceiptAction | string` widening for `operator_action`
 - [x] Examples (no keys) both languages: 20 examples (`make examples` green)
 - [ ] README quickstarts, docs/ (index, quickstart, 8 concepts, 5 guides, 4 reference; `make docs` green); still to document: durable execution, tenancy, Console channel
-- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; re-review next
+- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; round 2 found 1 high + mediums, fixed in TS (through 0a24e5f), Python mirroring; round 3 next
 - [ ] `make check` green

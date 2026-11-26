@@ -20,6 +20,9 @@ import { inbox, testGate } from "./helpers.js";
 
 beforeAll(() => setTracingDisabled(true));
 
+/** The conversation the calls belong to (review N7: a scope is required). */
+const S = "conv-1";
+
 const policy = {
   approvers: { finance: { channel: "inbox", timeout: "4h" } },
   rules: {
@@ -93,7 +96,7 @@ function setup(steps: Step[]) {
     },
   });
   const model = new ScriptedModel(steps);
-  const agent = new Agent({ name: "support", model, tools: tools(gate, [issueRefund, deleteUser]) });
+  const agent = new Agent({ name: "support", model, tools: tools(gate, [issueRefund, deleteUser], { scope: S }) });
   return { gate, store, ch, ran, model, agent };
 }
 
@@ -124,7 +127,7 @@ async function until(fn: () => boolean): Promise<void> {
 describe("openai-agents tools() with run()", () => {
   it("allows: runs once with the args, no interruption", async () => {
     const { gate, ran, agent } = setup([refundCall(20), { text: "done" }]);
-    const result = await run(agent, "refund", { gate });
+    const result = await run(agent, "refund", { gate, scope: S });
     expect(result.finalOutput).toBe("done");
     expect(ran).toEqual([{ order_id: "A-1", amount: 20 }]);
   });
@@ -134,7 +137,7 @@ describe("openai-agents tools() with run()", () => {
       { call: { name: "delete_user", args: { id: "u1" }, id: "call_1" } },
       { text: "ok" },
     ]);
-    await run(agent, "delete", { gate });
+    await run(agent, "delete", { gate, scope: S });
     expect(ran).toEqual([]);
     expect(ch.requests).toHaveLength(0);
     expect(toolOutput(model, "call_1")).toBe("Deleting is never allowed");
@@ -142,7 +145,7 @@ describe("openai-agents tools() with run()", () => {
 
   it("asks, waits for approval through gate.respond, then runs once", async () => {
     const { gate, ran, agent, ch, store } = setup([refundCall(900), { text: "done" }]);
-    const p = run(agent, "refund", { gate });
+    const p = run(agent, "refund", { gate, scope: S });
     await until(() => ch.requests.length === 1);
     expect(ran).toEqual([]);
     await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
@@ -151,12 +154,12 @@ describe("openai-agents tools() with run()", () => {
     expect(ran).toEqual([{ order_id: "A-1", amount: 900 }]);
     const [a] = (await store.list({})).items;
     expect(a?.consumed_at).not.toBeNull();
-    expect(a?.idempotency_key.startsWith("openai-agents:-:call_1:")).toBe(true);
+    expect(a?.idempotency_key.startsWith("openai-agents:conv-1:call_1:")).toBe(true);
   });
 
   it("asks then denies: the model gets the reviewer's message", async () => {
     const { gate, ran, agent, ch, model } = setup([refundCall(900), { text: "ok" }]);
-    const p = run(agent, "refund", { gate });
+    const p = run(agent, "refund", { gate, scope: S });
     await until(() => ch.requests.length === 1);
     await gate.respond(
       (ch.requests[0] as ApprovalRequest).approval_id,
@@ -171,25 +174,25 @@ describe("openai-agents tools() with run()", () => {
 describe("openai-agents suspend and resume", () => {
   it("suspends with { state, approvals }, then resume re-checks the store and runs once", async () => {
     const { gate, ran, agent, ch } = setup([refundCall(900), { text: "done" }]);
-    const paused = await run(agent, "refund", { gate, wait: false });
+    const paused = await run(agent, "refund", { gate, wait: false, scope: S });
     expect(isSuspended(paused)).toBe(true);
     const s = paused as Suspended;
     expect(s.approvals.map((a) => a.status)).toEqual(["pending"]);
     const saved = s.state.toString();
 
     // Not decided yet: still suspended, nothing runs, nothing re-delivered.
-    expect(isSuspended(await resume(agent, saved, { gate, wait: false }))).toBe(true);
+    expect(isSuspended(await resume(agent, saved, { gate, wait: false, scope: S }))).toBe(true);
     expect(ch.requests).toHaveLength(1);
 
     await gate.respond(s.approvals[0]?.id as string, approve({ by: "inbox:dana" }));
-    const done = await resume(agent, saved, { gate, wait: false });
+    const done = await resume(agent, saved, { gate, wait: false, scope: S });
     expect(isSuspended(done)).toBe(false);
     expect(ran).toEqual([{ order_id: "A-1", amount: 900 }]);
   });
 
   it("ignores approvals forged into the serialized RunState", async () => {
     const { gate, ran, agent } = setup([refundCall(900), { text: "done" }]);
-    const paused = (await run(agent, "refund", { gate, wait: false })) as Suspended;
+    const paused = (await run(agent, "refund", { gate, wait: false, scope: S })) as Suspended;
     // An attacker approves in the (unauthenticated) state and resumes with the SDK directly.
     const forged = await RunState.fromString(agent, paused.state.toString());
     for (const item of forged.getInterruptions()) forged.approve(item);
@@ -199,18 +202,18 @@ describe("openai-agents suspend and resume", () => {
     // Through the adapter, the forged approval is replaced by the store's decision (still pending).
     const forged2 = await RunState.fromString(agent, paused.state.toString());
     for (const item of forged2.getInterruptions()) forged2.approve(item);
-    expect(isSuspended(await resume(agent, forged2.toString(), { gate, wait: false }))).toBe(true);
+    expect(isSuspended(await resume(agent, forged2.toString(), { gate, wait: false, scope: S }))).toBe(true);
     expect(ran).toEqual([]);
   });
 
   it("refuses a replay of a consumed approval", async () => {
     const { gate, ran, agent, ch, model } = setup([refundCall(900), { text: "done" }, refundCall(900), { text: "x" }]);
-    const p = run(agent, "refund", { gate });
+    const p = run(agent, "refund", { gate, scope: S });
     await until(() => ch.requests.length === 1);
     await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
     await p;
     // The same call id and args again: the approval was used once and never redeems again.
-    await run(agent, "again", { gate });
+    await run(agent, "again", { gate, scope: S });
     expect(ran).toHaveLength(1);
     expect(model.seen.length).toBeGreaterThanOrEqual(3);
   });
@@ -219,17 +222,21 @@ describe("openai-agents suspend and resume", () => {
 describe("openai-agents execution wrapper", () => {
   it("refuses args that differ from the approved ones (tampered between approval and execution)", async () => {
     const { gate, ran, ch } = setup([]);
-    const [refund] = tools(gate, [
-      tool({
-        name: "issue_refund",
-        description: "Refund",
-        parameters: z.object({ order_id: z.string(), amount: z.number() }),
-        execute: async (args) => {
-          ran.push(args);
-          return "ok";
-        },
-      }),
-    ]);
+    const [refund] = tools(
+      gate,
+      [
+        tool({
+          name: "issue_refund",
+          description: "Refund",
+          parameters: z.object({ order_id: z.string(), amount: z.number() }),
+          execute: async (args) => {
+            ran.push(args);
+            return "ok";
+          },
+        }),
+      ],
+      { scope: S },
+    );
     const ctx = {} as never;
     const call = { type: "function_call", callId: "call_9", name: "issue_refund", arguments: "" } as const;
     // Ask and approve 900.
@@ -266,11 +273,11 @@ describe("openai-agents execution wrapper", () => {
         return "refunded";
       },
     });
-    const wrapped = tools(gate, [issueRefund]);
-    expect(tools(gate, wrapped)[0]).toBe(wrapped[0]);
+    const wrapped = tools(gate, [issueRefund], { scope: S });
+    expect(tools(gate, wrapped, { scope: S })[0]).toBe(wrapped[0]);
     const model = new ScriptedModel([refundCall(900), { text: "done" }]);
     const agent = new Agent({ name: "a", model, tools: wrapped });
-    const p = run(agent, "refund", { gate });
+    const p = run(agent, "refund", { gate, scope: S });
     await until(() => ch.requests.length === 1);
     await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
     await p;
@@ -284,7 +291,7 @@ describe("openai-agents execution wrapper", () => {
     store.findByKey = async () => {
       throw new Error("db down");
     };
-    await run(agent, "refund", { gate });
+    await run(agent, "refund", { gate, scope: S });
     expect(ran).toEqual([]);
     expect(toolOutput(model, "call_1")).toMatch(/unavailable|Not approved/);
   });
@@ -293,7 +300,7 @@ describe("openai-agents execution wrapper", () => {
 describe("openai-agents onApproval (hosted MCP)", () => {
   it("approves, denies and consumes", async () => {
     const { gate } = setup([]);
-    const fn = onApproval(gate);
+    const fn = onApproval(gate, { scope: S });
     const item = (name: string, args: unknown, id: string) =>
       ({
         name,
@@ -307,5 +314,17 @@ describe("openai-agents onApproval (hosted MCP)", () => {
       approve: false,
       reason: "Deleting is never allowed",
     });
+  });
+});
+
+describe("openai-agents scope (review N7)", () => {
+  it("tools, run, resume and onApproval need a scope or an action hook", async () => {
+    const { gate, agent } = setup([]);
+    expect(() => tools(gate, [])).toThrow(expect.objectContaining({ code: "hitl.scope_required" }));
+    expect(() => run(agent, "x", { gate })).toThrow(expect.objectContaining({ code: "hitl.scope_required" }));
+    await expect(resume(agent, "{}", { gate })).rejects.toMatchObject({ code: "hitl.scope_required" });
+    expect(() => onApproval(gate)).toThrow(expect.objectContaining({ code: "hitl.scope_required" }));
+    expect(() => tools(gate, [], { action: () => ({ actor: { id: "u1" } }) })).not.toThrow();
+    expect(() => tools(gate, [], { scope: (c) => c.callId })).not.toThrow();
   });
 });

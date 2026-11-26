@@ -188,30 +188,44 @@ class ExecutionPut(NamedTuple):
 class ExecutionSettled(NamedTuple):
     execution: Execution
     changed: bool
-    """False when it was already settled."""
+    """False when it was already settled (or, for a leased key, when the caller no longer owns it)."""
+    reason: str | None = None
+    """``hitl.execution_lost`` when a stale holder tried to settle a leased key (N2)."""
 
 
 class ExecutionStore(Protocol):
     """Executions by key (DESIGN D1): put-if-absent at consume, compare-and-set at settle. Shared by every process on
     the store."""
 
-    async def put_execution(self, execution: Execution) -> ExecutionPut:
-        """Insert unless the key exists. Returns the stored record and whether this call created it."""
+    async def put_execution(self, execution: Execution, *, lease_ms: float | None = None) -> ExecutionPut:
+        """Insert unless the key exists. Returns the stored record and whether this call created it. With
+        ``lease_ms``, a store with its own clock (Postgres) sets ``lease_until`` from that clock (N3); others keep the
+        value the gate computed. ``takeover_execution(key, expected_owner, owner, lease_ms, *, now, expired)``
+        (optional) compare-and-sets the holder: only when ``consumed``, owned by ``expected_owner`` and, with
+        ``expired``, past its lease (the store's clock where it has one, else ``now``); it sets
+        ``lease_until = now + lease_ms``. Renewing is the same call with ``expected_owner == owner`` and
+        ``expired=False``."""
         ...
 
     async def get_execution(self, key: str) -> Execution | None: ...
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
     ) -> ExecutionSettled | None:
-        """``consumed`` to ``settled``, once. ``None`` when the key is unknown."""
+        """``consumed`` to ``settled``, once. ``changed`` is False when it was already settled, or when ``owner`` is
+        given and is not the execution's current owner (N2: a stale holder never settles the winner's execution).
+        ``None`` when the key is unknown."""
         ...
 
     async def delete_execution(self, key: str) -> None:
         """Remove a ``consumed`` execution (its consume lost a race). Settled executions are kept."""
         ...
 
-    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
-        """Unsettled executions consumed at or before ``before_iso``."""
+    async def due_executions(
+        self, before_iso: str, limit: int, *, now: float | None = None
+    ) -> builtins.list[Execution]:
+        """Unsettled executions consumed at or before ``before_iso`` whose lease has also run out (N9): ``lease_until``
+        absent or at or before ``now`` (Postgres: its own clock). A lease that is being renewed is never swept.
+        Host-key (``reentrant``) executions are not leased and are due by ``consumed_at`` alone."""
         ...
 
 

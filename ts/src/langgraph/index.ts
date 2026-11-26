@@ -248,12 +248,15 @@ async function gateCall<R>(
     return { kind: "refuse", status: "error", message: auth.message || `Not approved: ${auth.status}` };
   }
   let result: R;
+  const stop = auth.keepAlive();
   try {
     result = await run(auth.args);
   } catch (e) {
+    stop();
     await auth.failed(e);
     throw e;
   }
+  stop();
   if (failed(result)) await auth.failed(new Error("tool returned an error message"));
   else await auth.succeeded();
   return { kind: "run", result };

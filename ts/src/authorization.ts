@@ -15,6 +15,10 @@ export interface AuthorizationInit {
   /** The execution key this grant was recorded under (D1). */
   executionKey?: string;
   settle?: ((ok: boolean, error?: unknown) => Promise<void>) | undefined;
+  /** Extend the lease of a derived execution key (N2). */
+  renew?: () => Promise<boolean>;
+  /** Start renewing on the gate's clock; returns the stop function. */
+  keepAlive?: () => () => void;
 }
 
 /**
@@ -37,6 +41,8 @@ export class Authorization {
   readonly executionKey: string | undefined;
   private readonly frozenArgs: unknown;
   private readonly settleFn: ((ok: boolean, error?: unknown) => Promise<void>) | undefined;
+  private readonly renewFn: (() => Promise<boolean>) | undefined;
+  private readonly keepAliveFn: (() => () => void) | undefined;
   private settled = false;
 
   constructor(init: AuthorizationInit) {
@@ -50,11 +56,29 @@ export class Authorization {
     this.consumed = init.consumed ?? false;
     this.executionKey = init.executionKey;
     this.settleFn = init.settle;
+    this.renewFn = init.renew;
+    this.keepAliveFn = init.keepAlive;
   }
 
   /** The args to execute with: the approver's edited args when there were edits. A fresh mutable copy each time. */
   get args(): unknown {
     return this.frozenArgs === undefined ? undefined : structuredClone(this.frozenArgs);
+  }
+
+  /**
+   * Extend this grant's execution lease (keys the gate derived are leased, N2). False when the lease was lost to a
+   * takeover, or when there is nothing to renew (host keys are not leased).
+   */
+  async renew(): Promise<boolean> {
+    return this.renewFn ? this.renewFn() : false;
+  }
+
+  /**
+   * Renew the lease every `executionLease / 3` while the effect runs; call the returned function when it ends.
+   * Execution wrappers (`gate.wrap` and the adapters) do this for you.
+   */
+  keepAlive(): () => void {
+    return this.keepAliveFn ? this.keepAliveFn() : () => {};
   }
 
   /** True for refusals worth retrying later (`hitl.execution_in_progress`: the same call is executing elsewhere). */

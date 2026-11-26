@@ -143,7 +143,7 @@ export interface Grant {
    * The requirements the creating approval satisfied (H1). A grant turns an ask into allow only when every
    * requirement of the new decision is in this set (same rule id and approver); a grant without it never applies.
    */
-  requirements?: { rule: string; approver: string }[];
+  requirements?: { rule: string; approver: string; quorum?: number }[];
   created_at: string;
   expires_at: string;
   revoked_at: string | null;

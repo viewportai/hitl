@@ -113,7 +113,9 @@ class Decision:
             for t in self.trace
         ]
         if self.requirements:
-            needs = ", ".join(f"{r.approver} x{r.quorum} ({r.rule})" for r in self.requirements)
+            needs = ", ".join(
+                f"{r.approver} x{r.quorum} ({', '.join(requirement_rules(r))})" for r in self.requirements
+            )
             lines.append(f"  needs: {needs}")
         return "\n".join([head, *lines])
 
@@ -340,9 +342,12 @@ def evaluate_policy(
         if not limited and grantable and facts.grants:
 
             def covers(g: Grant) -> bool:
-                have = {(h.rule, h.approver) for h in g.requirements or ()}
+                # N1: only quorum-1 requirements are grantable; a pair granted at quorum 1 no longer applies once the
+                # policy raises that requirement's quorum.
+                have = {(h.rule, h.approver) for h in g.requirements or () if h.quorum == 1}
                 return g.requirements is not None and all(
-                    (rule, q.approver) in have for q in requirements for rule in requirement_rules(q)
+                    q.quorum == 1 and all((rule, q.approver) in have for rule in requirement_rules(q))
+                    for q in requirements
                 )
 
             grant = next(

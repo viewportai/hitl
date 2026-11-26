@@ -174,12 +174,15 @@ export function approval<const T extends Record<string, ToolInput>>(
         }
         if (!auth.granted) throw new NotApproved(refusal(auth), auth.code ?? `hitl.${auth.status}`);
         let result: unknown;
+        const stop = auth.keepAlive();
         try {
           result = await (execute as (a: unknown, o: unknown) => unknown)(auth.args, opts);
         } catch (e) {
+          stop();
           await auth.failed(e);
           throw e;
         }
+        stop();
         await auth.succeeded();
         return result;
       },

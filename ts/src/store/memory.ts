@@ -219,22 +219,25 @@ export class MemoryStore implements HitlStore {
     key: string,
     expectedOwner: string | null,
     owner: string,
-    leaseUntil: number,
+    leaseMs: number,
+    options: { now: number; expired: boolean },
   ): Promise<Execution | null> {
     const e = this.executions.get(key);
     if (e?.status !== "consumed" || (e.owner ?? null) !== expectedOwner) return null;
-    const next = { ...e, owner, lease_until: leaseUntil };
+    if (options.expired && typeof e.lease_until === "number" && options.now < e.lease_until) return null;
+    const next = { ...e, owner, lease_until: options.now + leaseMs };
     this.executions.set(key, next);
     return clone(next);
   }
 
   async settleExecution(
     key: string,
-    o: { ok: boolean; error_type?: string; settled_at: string },
+    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
   ): Promise<{ execution: Execution; changed: boolean } | null> {
     const e = this.executions.get(key);
     if (!e) return null;
     if (e.status === "settled") return { execution: clone(e), changed: false };
+    if (o.owner !== undefined && e.owner !== o.owner) return { execution: clone(e), changed: false };
     const next: Execution = {
       ...e,
       status: "settled",
@@ -250,9 +253,13 @@ export class MemoryStore implements HitlStore {
     if (this.executions.get(key)?.status === "consumed") this.executions.delete(key);
   }
 
-  async dueExecutions(beforeIso: string, limit: number): Promise<Execution[]> {
+  async dueExecutions(beforeIso: string, limit: number, options?: { now: number }): Promise<Execution[]> {
+    const now = options?.now;
     return [...this.executions.values()]
       .filter((e) => e.status === "consumed" && e.consumed_at <= beforeIso)
+      .filter(
+        (e) => now === undefined || e.reentrant === true || typeof e.lease_until !== "number" || e.lease_until <= now,
+      )
       .slice(0, limit)
       .map(clone);
   }

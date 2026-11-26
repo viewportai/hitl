@@ -86,13 +86,15 @@ def issue_refund(order_id: str, amount: float) -> str:
     return f"Refunded ${amount:g} on {order_id}"
 
 
-agent = Agent(name="support", model=ScriptedModel(), tools=hitl.openai_agents.tools(gate, [issue_refund]))
+# Call ids come from the model's client, so approvals are scoped to the conversation (or user) they belong to.
+SCOPE = "conversation-42"
+agent = Agent(name="support", model=ScriptedModel(), tools=hitl.openai_agents.tools(gate, [issue_refund], scope=SCOPE))
 # endregion
 
 
 async def main() -> None:
     # region suspend
-    paused = await hitl.openai_agents.run(agent, "Refund A-1002, it arrived broken", gate=gate, wait=False)
+    paused = await hitl.openai_agents.run(agent, "Refund A-1002, it arrived broken", gate=gate, wait=False, scope=SCOPE)
     assert isinstance(paused, hitl.openai_agents.Suspended)
     saved = paused.state.to_string()  # persist this with paused.approvals[0].id
     # endregion
@@ -103,7 +105,8 @@ async def main() -> None:
     # Later, after finance approved (Slack, the CLI, or gate.respond), any process resumes the run.
     await gate.respond(desk.requests[0].approval_id, hitl.approve(by="desk:dana"))
 
-    done = await hitl.openai_agents.resume(agent, saved, gate=gate, wait=False)  # re-checks approvals in the store
+    # Re-checks approvals in the store:
+    done = await hitl.openai_agents.resume(agent, saved, gate=gate, wait=False, scope=SCOPE)
     assert not isinstance(done, hitl.openai_agents.Suspended)
     print(done.final_output)  # Refund sent.
     # endregion
@@ -111,7 +114,7 @@ async def main() -> None:
     assert refunded == [{"order_id": "A-1002", "amount": 900}]
 
     # The saved state is untrusted input: resuming it again cannot run the refund twice.
-    replay = await hitl.openai_agents.resume(agent, saved, gate=gate, wait=False)
+    replay = await hitl.openai_agents.resume(agent, saved, gate=gate, wait=False, scope=SCOPE)
     assert not isinstance(replay, hitl.openai_agents.Suspended)
     assert len(refunded) == 1
 

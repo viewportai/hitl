@@ -113,9 +113,10 @@ def test_a_sync_host_consumes_in_one_process_and_settles_in_another(tmp_path: Pa
     assert hook.pending and hook.approval is not None
     assert [a.id for a in host.sync.pending()] == [hook.approval.id]
     host.sync.respond(hook.approval.id, hitl.approve(by="inbox:dana"))
-    auth = host.sync.redeem(action, adapter="worker", scope="q")
-    assert auth.status == "approved" and auth.execution_key is not None
-    assert auth.execution_key.startswith("worker:q:job_1:sha256:")
+    # A durable host passes its own execution key (a workflow step id): it settles by key from any process.
+    # Keys the gate derives are leased and owner-bound instead (review N2).
+    auth = host.sync.redeem(action, adapter="worker", scope="q", execution_key="wf-1:step-1")
+    assert auth.status == "approved" and auth.execution_key == "wf-1:step-1"
 
     out = subprocess.run(
         [sys.executable, "-c", _SETTLE_IN_ANOTHER_PROCESS, str(db), auth.execution_key],
@@ -130,7 +131,9 @@ def test_a_sync_host_consumes_in_one_process_and_settles_in_another(tmp_path: Pa
     fresh = hitl.Gate(policy, store=hitl.sqlite(db), channels=[Inbox()])
     again = fresh.sync.settle(auth.execution_key, ok=True)
     assert again.changed is False and again.execution.settled_at is not None
-    assert fresh.sync.redeem(action, adapter="worker", scope="q").code == "hitl.already_used"
+    assert (
+        fresh.sync.redeem(action, adapter="worker", scope="q", execution_key="wf-1:step-1").code == "hitl.already_used"
+    )
     assert fresh.sync.sweep() == 0
     with pytest.raises(hitl.HitlError) as e:
         fresh.sync.settle("worker:q:missing", ok=True)

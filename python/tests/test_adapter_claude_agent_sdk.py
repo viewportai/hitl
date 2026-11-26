@@ -517,3 +517,20 @@ async def test_resumer_background_errors_and_foreign_approvals() -> None:
     await hook(hitl.testing.sample_approval(resume={"adapter": "langgraph", "thread_id": "t"}))
     await hook(hitl.testing.sample_approval(resume=None))
     assert errors == ["cli missing"]
+
+
+# ---------------------------------------------------------------- hook timeout (review N8)
+
+
+async def test_a_waiting_hook_denies_with_hook_timeout_ten_seconds_before_its_timeout(world: World) -> None:
+    pre, _, _ = hook_fns(cas.hooks(world.gate, only="mcp__payments__*", timeout=60))
+    task = asyncio.create_task(pre(pre_input(REFUND, {"order_id": "A-9", "amount": 900}, "t9"), "t9", CTX))
+    await world.until_asked()
+    world.clock.advance(49_000)
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert not task.done()
+    world.clock.advance(1_000)
+    out = decision(await task)
+    assert out["permissionDecision"] == "deny"
+    assert "hitl.hook_timeout" in out["permissionDecisionReason"]

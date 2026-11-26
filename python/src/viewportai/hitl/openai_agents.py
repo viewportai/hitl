@@ -96,7 +96,18 @@ ScopeFn: TypeAlias = Callable[[OpenAIToolCall], "str | None"]
 @dataclass(frozen=True, slots=True)
 class _Options:
     action: ActionFn | None
-    scope: ScopeFn | None
+    scope: str | ScopeFn | None
+
+    @staticmethod
+    def checked(action: ActionFn | None, scope: str | ScopeFn | None) -> _Options:
+        """Call ids come from the model's client, so approval keys need a scope the host owns (review N7)."""
+        if scope is None and action is None:
+            raise HitlError(
+                "hitl.scope_required",
+                "openai_agents needs scope=... (a conversation or user id) or an action hook that sets the actor or "
+                "tenant: tool call ids come from the client",
+            )
+        return _Options(action=action, scope=scope)
 
     def action_of(self, call: OpenAIToolCall) -> dict[str, Any]:
         extra: ActionFields = (self.action(call) if self.action is not None else None) or {}
@@ -115,8 +126,8 @@ class _Options:
         return out
 
     def scope_of(self, call: OpenAIToolCall) -> str:
-        """Idempotency scope for approval keys. Default ``-``: provider call ids are unique."""
-        s = self.scope(call) if self.scope is not None else None
+        """Idempotency scope for approval keys (``-`` when only an action hook scopes the call)."""
+        s = self.scope if isinstance(self.scope, str) else self.scope(call) if self.scope is not None else None
         return s if s else "-"
 
 
@@ -181,16 +192,18 @@ def tools(
     tools: Sequence[ToolInput],
     *,
     action: ActionFn | None = None,
-    scope: ScopeFn | None = None,
+    scope: str | ScopeFn | None = None,
 ) -> list[FunctionTool]:
     """Gate SDK function tools: ``needs_approval``, a tool input guardrail, and an execution wrapper that redeems the
     approval right before the function runs. Core tools and ``@gate`` functions are converted (gated ones unwrapped,
     so a call is never gated twice); tools already gated by this gate are returned as they are.
 
     ``action`` derives per-call action fields (actor, tenant, resource, context), e.g. from ``call.context.context``.
-    ``scope`` sets the approval key scope (a conversation or group id); the default ``-`` relies on unique call ids.
+    ``scope`` (a conversation or user id, or a function of the call) keys approvals: call ids come from the model's
+    client, so ``scope`` or an ``action`` hook that sets the actor or tenant is required (``hitl.scope_required``).
+    Pass the same ``scope`` and ``action`` to ``run`` and ``resume``.
     """
-    opts = _Options(action=action, scope=scope)
+    opts = _Options.checked(action, scope)
     out: list[FunctionTool] = []
     for t in tools:
         if isinstance(t, FunctionTool) and getattr(t, _GATED, None) is gate:
@@ -245,11 +258,14 @@ def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options) -> FunctionTool:
             return _fail_text(e)
         if not auth.granted:
             return _refusal(auth)
+        stop = auth.keep_alive()
         try:
             result = await base.on_invoke_tool(ctx, json.dumps(auth.args))
         except BaseException as e:
+            stop()
             await auth.failed(e)
             raise
+        stop()
         await auth.succeeded()
         return result
 
@@ -352,7 +368,7 @@ async def run(
     gate: Gate,
     wait: Literal[True] = True,
     action: ActionFn | None = None,
-    scope: ScopeFn | None = None,
+    scope: str | ScopeFn | None = None,
     **runner_kwargs: Any,  # noqa: ANN401 - forwarded to Runner.run
 ) -> RunResult: ...
 @overload
@@ -363,7 +379,7 @@ async def run(
     gate: Gate,
     wait: bool,
     action: ActionFn | None = None,
-    scope: ScopeFn | None = None,
+    scope: str | ScopeFn | None = None,
     **runner_kwargs: Any,  # noqa: ANN401
 ) -> RunResult | Suspended[Any]: ...
 async def run(
@@ -373,13 +389,13 @@ async def run(
     gate: Gate,
     wait: bool = True,
     action: ActionFn | None = None,
-    scope: ScopeFn | None = None,
+    scope: str | ScopeFn | None = None,
     **runner_kwargs: Any,
 ) -> RunResult | Suspended[Any]:
     """Run an agent and resolve its approval interruptions from the gate. Wait mode (default) waits for each decision
     and returns the final ``RunResult``; ``wait=False`` returns ``Suspended`` while any approval is pending. Other
     keyword arguments go to ``Runner.run`` (``context``, ``max_turns``, ``run_config``, ``session``...)."""
-    opts = _Options(action=action, scope=scope)
+    opts = _Options.checked(action, scope)
     return await _loop(agent, input, gate, opts, wait=wait, runner_kwargs=runner_kwargs)
 
 
@@ -390,14 +406,14 @@ async def resume(
     gate: Gate,
     wait: bool = True,
     action: ActionFn | None = None,
-    scope: ScopeFn | None = None,
+    scope: str | ScopeFn | None = None,
     context_override: Any = None,  # noqa: ANN401 - the caller's context object
     **runner_kwargs: Any,  # noqa: ANN401 - forwarded to Runner.run
 ) -> RunResult | Suspended[Any]:
     """Resume a suspended run from its serialized state. The state string is unauthenticated: approvals it carries
     are ignored, and every pending item is decided again from the gate's store before the run continues. The gate's
     execution wrapper still refuses any call that was not granted."""
-    opts = _Options(action=action, scope=scope)
+    opts = _Options.checked(action, scope)
     restored: RunState[Any] = (
         await RunState.from_string(agent, state, context_override=context_override)
         if context_override is not None

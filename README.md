@@ -100,7 +100,7 @@ tool runs.
 |---|---|---|---|
 | LangGraph / LangChain v1 | `hitl.langgraph.middleware(gate)` | `middleware(gate)` from `@viewportai/hitl/langgraph` | [docs](./docs/guides/langgraph.mdx) |
 | Claude Agent SDK | `hitl.claude_agent_sdk.hooks(gate)` | `hooks(gate)` from `@viewportai/hitl/claude-agent-sdk` | [docs](./docs/guides/claude-agent-sdk.mdx) |
-| OpenAI Agents SDK | `hitl.openai_agents.tools(gate, [...])` | `tools(gate, [...])` from `@viewportai/hitl/openai-agents` | [docs](./docs/guides/openai-agents.mdx) |
+| OpenAI Agents SDK | `hitl.openai_agents.tools(gate, [...], scope=...)` | `tools(gate, [...], { scope })` from `@viewportai/hitl/openai-agents` | [docs](./docs/guides/openai-agents.mdx) |
 | Vercel AI SDK | | `approval(gate, tools, { scope })` from `@viewportai/hitl/ai-sdk` | [docs](./docs/guides/ai-sdk.mdx) |
 | Pydantic AI | `hitl.pydantic_ai.toolset(gate, [...], scope=...)` | | [docs](./docs/guides/pydantic-ai.mdx) |
 | Any loop | `@gate`, `gate.authorize(action)` | `gate.tool({...})`, `gate.authorize(action)` | [docs](./docs/concepts/approvals.mdx) |

@@ -345,11 +345,14 @@ async def _agate(
     out = g.outcome(auth, responded)
     if out is not None:
         return out
+    stop = auth.keep_alive()
     try:
         result = await run(auth.args)
     except BaseException as e:
+        stop()
         await auth.failed(e)
         raise
+    stop()
     if failed(result):
         await auth.failed(RuntimeError("the tool returned an error message"))
     else:

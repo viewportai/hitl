@@ -182,13 +182,16 @@ class GatedToolset(WrapperToolset[Any]):
             )
         if not auth.granted:
             raise ToolFailed(_refusal(auth))
+        stop = auth.keep_alive()
         try:
             granted = auth.args
             run_args = tool_args if granted == call.args else tool.args_validator.validate_python(granted)
             result = await self.wrapped.call_tool(name, run_args, ctx, tool)
         except BaseException as e:
+            stop()
             await auth.failed(e)
             raise
+        stop()
         await auth.succeeded()
         return result
 

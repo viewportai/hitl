@@ -51,8 +51,12 @@ export interface OpenAIToolCall {
 export interface AdapterOptions {
   /** Per-call action fields: actor, tenant, resource, extra context (e.g. from `runContext.context`). */
   action?: (call: OpenAIToolCall) => ActionFields | undefined;
-  /** Idempotency scope for approval keys (e.g. a conversation or group id). Default `"-"`: call ids are unique. */
-  scope?: (call: OpenAIToolCall) => string | undefined;
+  /**
+   * Who the calls belong to: a conversation or user id, or a function of the call (N7). Tool call ids come from the
+   * model provider and the client, so approvals are keyed inside this scope. Required unless `action` sets an actor
+   * or tenant (`hitl.scope_required`).
+   */
+  scope?: string | ((call: OpenAIToolCall) => string | undefined);
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: SDK tool lists are FunctionTool<any, any, any>
@@ -88,7 +92,17 @@ function buildAction(call: OpenAIToolCall, options: AdapterOptions): Action {
   };
 }
 
-const scopeOf = (call: OpenAIToolCall, options: AdapterOptions): string => options.scope?.(call) ?? "-";
+const scopeOf = (call: OpenAIToolCall, options: AdapterOptions): string =>
+  (typeof options.scope === "function" ? options.scope(call) : options.scope) ?? "-";
+
+/** N7: a scope (or an action hook) is required, like the AI SDK adapter. */
+function requireScope(options: AdapterOptions, where: string): void {
+  if (options.scope === undefined && options.action === undefined)
+    throw new HitlError(
+      "hitl.scope_required",
+      `${where} needs a scope (a conversation or user id) or an action hook that sets the actor or tenant: tool call ids come from the client`,
+    );
+}
 
 const refusal = (auth: Authorization): string => auth.message || `Not approved: ${auth.status}`;
 
@@ -115,6 +129,7 @@ function fromCoreTool(t: Tool): AnyFunctionTool {
  * consumes. Core tools are converted (gated ones unwrapped, so a call is never gated twice).
  */
 export function tools(gate: Gate, list: readonly ToolInput[], options: AdapterOptions = {}): AnyFunctionTool[] {
+  requireScope(options, "tools(gate, tools, { scope })");
   return list.map((t) => {
     if (isFunctionTool(t) && (t as { [GATED]?: Gate })[GATED] === gate) return t;
     const base = isFunctionTool(t) ? t : fromCoreTool(t as Tool);
@@ -165,12 +180,15 @@ export function tools(gate: Gate, list: readonly ToolInput[], options: AdapterOp
       }
       if (!auth.granted) return refusal(auth);
       let result: unknown;
+      const stop = auth.keepAlive();
       try {
         result = await base.invoke(runContext, JSON.stringify(auth.args), details);
       } catch (e) {
+        stop();
         await auth.failed(e);
         throw e;
       }
+      stop();
       await auth.succeeded();
       return result;
     };
@@ -287,6 +305,7 @@ export function run<TAgent extends AnyAgent>(
   options: RunOptions,
 ): Promise<ResultOf<TAgent> | Suspended<TAgent>>;
 export function run<TAgent extends AnyAgent>(agent: TAgent, input: unknown, options: RunOptions) {
+  requireScope(options, "run(agent, input, { gate, scope })");
   return loop(agent, input, options);
 }
 
@@ -299,6 +318,7 @@ export async function resume<TAgent extends AnyAgent>(
   state: string,
   options: RunOptions,
 ): Promise<ResultOf<TAgent> | Suspended<TAgent>> {
+  requireScope(options, "resume(agent, state, { gate, scope })");
   const restored = await RunState.fromString(agent, state);
   const pending = await settleInterruptions(restored, restored.getInterruptions(), options);
   if (pending.length > 0) {
@@ -324,6 +344,7 @@ type HostedApproval = NonNullable<HostedMCPTool["providerData"]["on_approval"]>;
  * side, so this callback is the last check: it waits for the decision and consumes the approval.
  */
 export function onApproval(gate: Gate, options: AdapterOptions = {}): HostedApproval {
+  requireScope(options, "onApproval(gate, { scope })");
   return (async (context: RunContext<unknown>, item: RunToolApprovalItem) => {
     try {
       const call = itemCall(item, context);

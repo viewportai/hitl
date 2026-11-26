@@ -72,3 +72,11 @@ cases:
       - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, key: wf1:step1, expect: { status: allowed, consumed: true } }
       - { gate: B, do: settle, key: wf1:step1, ok: true, expect: { changed: true } }
     expect: { usage: { send-budget: 1 }, executed: [{ ok: true, execution_key: "wf1:step1" }] }
+  - name: a derived key is swept only after both the reservation TTL and its lease (N9)
+    steps:
+      - { gate: A, do: authorize, action: { tool: send, call_id: c1 }, adapter: x, expect: { status: allowed, consumed: true } }
+      - { do: advance, by: 14m }
+      - { gate: B, do: sweep, expect: { count: 0 } }
+      - { do: advance, by: 1m }
+      - { gate: B, do: sweep, expect: { count: 1 } }
+    expect: { usage: { send-budget: 1 }, executed: [{ ok: false, error_type: hitl.unsettled }] }

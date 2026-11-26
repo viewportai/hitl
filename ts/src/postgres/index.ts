@@ -56,6 +56,8 @@ export interface PostgresOptions {
 }
 
 const CHANNEL = "viewport_hitl_approvals";
+/** The database clock in epoch milliseconds. */
+const NOW_MS = "(extract(epoch from clock_timestamp()) * 1000)";
 
 async function makePool(dsn: string, max: number, readonly: boolean): Promise<PgPool> {
   try {
@@ -430,12 +432,20 @@ export class PostgresStore implements HitlStore {
 
   // ---------------------------------------------------------------- executions
 
-  async putExecution(e: Execution): Promise<{ execution: Execution; created: boolean }> {
+  async putExecution(
+    e: Execution,
+    options: { leaseMs?: number } = {},
+  ): Promise<{ execution: Execution; created: boolean }> {
     this.writable();
     const x = this.t.executions;
+    // N3: with a lease length, lease_until comes from the database clock.
+    const lease =
+      options.leaseMs === undefined
+        ? "$4::jsonb"
+        : `$4::jsonb || jsonb_build_object('lease_until', ${NOW_MS} + $5::double precision)`;
     const r = await this.q(
-      `INSERT INTO ${x} (key, status, consumed_at, doc) VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO NOTHING RETURNING doc`,
-      [e.key, e.status, e.consumed_at, JSON.stringify(e)],
+      `INSERT INTO ${x} (key, status, consumed_at, doc) VALUES ($1, $2, $3, ${lease}) ON CONFLICT (key) DO NOTHING RETURNING doc`,
+      [e.key, e.status, e.consumed_at, JSON.stringify(e), ...(options.leaseMs === undefined ? [] : [options.leaseMs])],
     );
     if (r.rows.length === 1) return { execution: doc<Execution>(r.rows[0]), created: true };
     const cur = await this.getExecution(e.key);
@@ -452,20 +462,26 @@ export class PostgresStore implements HitlStore {
     key: string,
     expectedOwner: string | null,
     owner: string,
-    leaseUntil: number,
+    leaseMs: number,
+    options: { now: number; expired: boolean },
   ): Promise<Execution | null> {
     this.writable();
+    // N3: lease arithmetic on the database clock, so gates with skewed clocks agree.
     const r = await this.q(
-      `UPDATE ${this.t.executions} SET doc = doc || jsonb_build_object('owner', $3::text, 'lease_until', $4::double precision)
-       WHERE key = $1 AND status = 'consumed' AND (doc->>'owner') IS NOT DISTINCT FROM $2 RETURNING doc`,
-      [key, expectedOwner, owner, leaseUntil],
+      `UPDATE ${this.t.executions}
+       SET doc = doc || jsonb_build_object('owner', $3::text, 'lease_until', ${NOW_MS} + $4::double precision)
+       WHERE key = $1 AND status = 'consumed' AND (doc->>'owner') IS NOT DISTINCT FROM $2
+       AND (NOT $5::boolean OR (doc->>'lease_until') IS NULL OR (doc->>'lease_until')::double precision <= ${NOW_MS})
+       RETURNING doc`,
+      [key, expectedOwner, owner, leaseMs, options.expired],
     );
+    void options.now;
     return r.rows[0] ? doc<Execution>(r.rows[0]) : null;
   }
 
   async settleExecution(
     key: string,
-    o: { ok: boolean; error_type?: string; settled_at: string },
+    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
   ): Promise<{ execution: Execution; changed: boolean } | null> {
     this.writable();
     const patch = {
@@ -475,8 +491,9 @@ export class PostgresStore implements HitlStore {
       ...(o.error_type !== undefined ? { error_type: o.error_type } : {}),
     };
     const r = await this.q(
-      `UPDATE ${this.t.executions} SET status = 'settled', doc = doc || $2::jsonb WHERE key = $1 AND status = 'consumed' RETURNING doc`,
-      [key, JSON.stringify(patch)],
+      `UPDATE ${this.t.executions} SET status = 'settled', doc = doc || $2::jsonb
+       WHERE key = $1 AND status = 'consumed' AND ($3::text IS NULL OR doc->>'owner' = $3) RETURNING doc`,
+      [key, JSON.stringify(patch), o.owner ?? null],
     );
     if (r.rows.length === 1) return { execution: doc<Execution>(r.rows[0]), changed: true };
     const cur = await this.getExecution(key);
@@ -488,9 +505,14 @@ export class PostgresStore implements HitlStore {
     await this.q(`DELETE FROM ${this.t.executions} WHERE key = $1 AND status = 'consumed'`, [key]);
   }
 
-  async dueExecutions(beforeIso: string, limit: number): Promise<Execution[]> {
+  async dueExecutions(beforeIso: string, limit: number, options?: { now: number }): Promise<Execution[]> {
+    // N9 and N3: the lease is judged on the database clock.
+    const lease =
+      options === undefined
+        ? ""
+        : ` AND ((doc->>'reentrant') = 'true' OR (doc->>'lease_until') IS NULL OR (doc->>'lease_until')::double precision <= ${NOW_MS})`;
     const r = await this.q(
-      `SELECT doc FROM ${this.t.executions} WHERE status = 'consumed' AND consumed_at <= $1 ORDER BY consumed_at LIMIT $2`,
+      `SELECT doc FROM ${this.t.executions} WHERE status = 'consumed' AND consumed_at <= $1${lease} ORDER BY consumed_at LIMIT $2`,
       [beforeIso, limit],
     );
     return r.rows.map((row) => doc<Execution>(row));

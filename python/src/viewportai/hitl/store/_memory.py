@@ -277,7 +277,7 @@ class MemoryStore:
 
     # ---------------------------------------------------------------- executions
 
-    async def put_execution(self, execution: Execution) -> ExecutionPut:
+    async def put_execution(self, execution: Execution, *, lease_ms: float | None = None) -> ExecutionPut:
         with self._lock:
             cur = self._executions.get(execution.key)
             if cur is not None:
@@ -291,10 +291,11 @@ class MemoryStore:
         return Execution.model_validate_json(cur) if cur is not None else None
 
     async def takeover_execution(
-        self, key: str, expected_owner: str | None, owner: str, lease_until: float
+        self, key: str, expected_owner: str | None, owner: str, lease_ms: float, *, now: float, expired: bool
     ) -> Execution | None:
-        """Compare-and-set the holder of an unsettled execution (C1): only when it is ``consumed`` and its ``owner``
-        equals ``expected_owner``, set ``owner`` and ``lease_until``. ``None`` when another caller won or it settled."""
+        """Compare-and-set the holder of an unsettled execution (C1, N2, N3): only when it is ``consumed``, its
+        ``owner`` equals ``expected_owner`` and, with ``expired``, its lease ran out (judged at ``now``, the gate's
+        clock: one host), set ``owner`` and ``lease_until = now + lease_ms``. ``None`` otherwise."""
         with self._lock:
             cur = self._executions.get(key)
             if cur is None:
@@ -302,12 +303,14 @@ class MemoryStore:
             e = Execution.model_validate_json(cur)
             if e.status != "consumed" or e.owner != expected_owner:
                 return None
-            nxt = e.model_copy(update={"owner": owner, "lease_until": lease_until})
+            if expired and e.lease_until is not None and now < e.lease_until:
+                return None
+            nxt = e.model_copy(update={"owner": owner, "lease_until": now + lease_ms})
             self._executions[key] = nxt.model_dump_json()
             return nxt
 
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
     ) -> ExecutionSettled | None:
         with self._lock:
             cur = self._executions.get(key)
@@ -315,6 +318,8 @@ class MemoryStore:
                 return None
             e = Execution.model_validate_json(cur)
             if e.status == "settled":
+                return ExecutionSettled(e, False)
+            if owner is not None and e.owner != owner:
                 return ExecutionSettled(e, False)
             nxt = e.model_copy(
                 update={"status": "settled", "ok": ok, "settled_at": settled_at, "error_type": error_type}
@@ -328,10 +333,18 @@ class MemoryStore:
             if cur is not None and Execution.model_validate_json(cur).status == "consumed":
                 del self._executions[key]
 
-    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
+    async def due_executions(
+        self, before_iso: str, limit: int, *, now: float | None = None
+    ) -> builtins.list[Execution]:
         with self._lock:
             rows = [Execution.model_validate_json(x) for x in self._executions.values()]
-        return [e for e in rows if e.status == "consumed" and e.consumed_at <= before_iso][:limit]
+        return [
+            e
+            for e in rows
+            if e.status == "consumed"
+            and e.consumed_at <= before_iso
+            and (now is None or e.reentrant is True or e.lease_until is None or e.lease_until <= now)
+        ][:limit]
 
     # ---------------------------------------------------------------- grants
 

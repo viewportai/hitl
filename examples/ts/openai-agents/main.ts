@@ -86,11 +86,17 @@ const issueRefund = tool({
   },
 });
 
-const agent = new Agent({ name: "support", model: new ScriptedModel(), tools: tools(gate, [issueRefund]) });
+// Call ids come from the model's client, so approvals are scoped to the conversation (or user) they belong to.
+const SCOPE = "conversation-42";
+const agent = new Agent({
+  name: "support",
+  model: new ScriptedModel(),
+  tools: tools(gate, [issueRefund], { scope: SCOPE }),
+});
 // #endregion
 
 // #region suspend
-const paused = await run(agent, "Refund A-1002, it arrived broken", { gate, wait: false });
+const paused = await run(agent, "Refund A-1002, it arrived broken", { gate, wait: false, scope: SCOPE });
 assert.ok(isSuspended(paused));
 const saved = paused.state.toString(); // persist this with paused.approvals[0].id
 // #endregion
@@ -104,7 +110,7 @@ assert.deepEqual(refunded, []);
 // Later, after finance approved (Slack, the CLI, or gate.respond), any process resumes the run.
 await gate.respond(requests[0]?.approval_id as string, approve({ by: "desk:dana" }));
 
-const done = await resume(agent, saved, { gate, wait: false }); // re-checks every approval in the store
+const done = await resume(agent, saved, { gate, wait: false, scope: SCOPE }); // re-checks every approval in the store
 if (isSuspended(done) || !("finalOutput" in done)) throw new Error("still waiting for approval");
 console.log(done.finalOutput); // Refund sent.
 // #endregion
@@ -112,7 +118,7 @@ assert.equal(done.finalOutput, "Refund sent.");
 assert.deepEqual(refunded, [{ order_id: "A-1002", amount: 900 }]);
 
 // The saved state is untrusted input: resuming it again cannot run the refund twice.
-const replay = await resume(agent, saved, { gate, wait: false });
+const replay = await resume(agent, saved, { gate, wait: false, scope: SCOPE });
 assert.ok(!isSuspended(replay));
 assert.equal(refunded.length, 1);
 

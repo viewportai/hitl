@@ -225,3 +225,21 @@ cases:
     context: { approvers: { a1: { channel: slack }, a2: { channel: slack } } }
     review: { id: r1, answer: approve, by: "slack:UBOB", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
     expect: { kind: accepted, decided: true, status: approved }
+  - name: "assignment is a maximum matching: an early review never blocks a complete one (N5)"
+    op: review
+    approval:
+      requirements: [{ rule: r1, approver: ops, quorum: 1, satisfied: true }, { rule: r2, approver: security, quorum: 1, satisfied: false }]
+      reviews: [{ id: r0, answer: approve, by: "slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", at: "2026-11-25T10:01:00.000Z" }]
+      version: 2
+    context: { approvers: { ops: { channel: slack, members: ["slack:UDANA", "slack:UED"] }, security: { channel: slack, members: ["slack:UDANA"] } } }
+    review: { id: r1, answer: approve, by: "slack:UED", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved }
+  - name: "reviews through one webhook channel are one person (N6)"
+    op: review
+    approval:
+      requirements: [{ rule: r1, approver: a1, quorum: 1, satisfied: true }, { rule: r2, approver: a2, quorum: 1, satisfied: false }]
+      reviews: [{ id: r0, answer: approve, by: "webhook:hooks:alice", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", at: "2026-11-25T10:01:00.000Z" }]
+      version: 2
+    context: { approvers: { a1: { channel: hooks }, a2: { channel: hooks } } }
+    review: { id: r1, answer: approve, by: "webhook:hooks:bob", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: false, status: pending }

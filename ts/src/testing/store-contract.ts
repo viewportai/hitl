@@ -111,15 +111,18 @@ export function storeContract(
       });
       const wins = await Promise.all(
         Array.from({ length: Math.min(writers, 10) }, (_, i) =>
-          store.takeoverExecution?.(key, "own_a", `own_${i}`, 99),
+          store.takeoverExecution?.(key, "own_a", `own_${i}`, 60_000, { now: 0, expired: false }),
         ),
       );
       expect(wins.filter((w) => w)).toHaveLength(1);
-      expect(await store.takeoverExecution(key, "own_a", "own_z", 1)).toBeNull();
+      expect(await store.takeoverExecution(key, "own_a", "own_z", 1, { now: 0, expired: false })).toBeNull();
+      const holder = (await store.getExecution(key))?.owner ?? null;
+      // A live lease is never taken over (memory and SQLite judge by the given now; Postgres by its own clock).
+      expect(await store.takeoverExecution(key, holder, "own_late", 1, { now: 0, expired: true })).toBeNull();
       const now = await store.getExecution(key);
-      expect(now?.lease_until).toBe(99);
+      expect(typeof now?.lease_until).toBe("number");
       await store.settleExecution(key, { ok: true, settled_at: isoTimestamp(T0) });
-      expect(await store.takeoverExecution(key, now?.owner ?? null, "own_y", 1)).toBeNull();
+      expect(await store.takeoverExecution(key, now?.owner ?? null, "own_y", 1, { now: 0, expired: false })).toBeNull();
     });
 
     it("finds approvals by idempotency key prefix (exact prefix, newest first, limited)", async () => {

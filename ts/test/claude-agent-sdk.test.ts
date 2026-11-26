@@ -396,3 +396,19 @@ describe("claude-agent-sdk resumer", () => {
     expect(sent).toEqual([]);
   });
 });
+
+describe("claude-agent-sdk hook timeout (review N8)", () => {
+  it("denies with hitl.hook_timeout 10 s before the registered timeout, on the gate's clock", async () => {
+    const { gate, ch, clock } = setup();
+    const h = hooks(gate, { timeout: 60 });
+    const p = pre(h, preInput("Bash", { command: "ls" }, "t9"));
+    await until(() => ch.requests.length === 1);
+    clock.advance(49_000);
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    clock.advance(1_000);
+    expect(await p).toMatchObject({
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringMatching(/hitl\.hook_timeout/),
+    });
+  });
+});

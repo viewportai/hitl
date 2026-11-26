@@ -85,15 +85,15 @@ def lint_policy(
         )
     for a in policy.approvers.values():
         kind = (channel_kinds or {}).get(a.channel) or ("webhook" if a.channel == "webhook" else None)
-        if kind == "webhook" and (a.quorum or 1) > 1 and not a.members:
+        if kind == "webhook" and (a.quorum or 1) > 1:
             out.append(
                 LintFinding(
-                    level="warning",
-                    code="hitl.shared_secret_quorum",
+                    level="error",
+                    code="shared_secret_quorum",
                     path=f"approvers.{a.name}.quorum",
                     message=(
-                        f'quorum {a.quorum} on webhook channel "{a.channel}": one shared secret is one identity, so a '
-                        "holder of it can supply every approval; use members, or a channel that authenticates people"
+                        f'quorum {a.quorum} on webhook channel "{a.channel}": one shared secret is one identity, so it '
+                        f"can never supply {a.quorum} distinct approvals; use a channel that authenticates people"
                     ),
                     file=a.source.file if a.source else None,
                     line=a.source.line if a.source else None,

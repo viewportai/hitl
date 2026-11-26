@@ -33,6 +33,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk";
 import { compileMatcher, jcsDigest } from "@viewportai/core";
 import { type Action, type Approval, type Authorization, type Gate, HitlError } from "../index.js";
+import { sleepOn } from "../util.js";
 
 const ADAPTER = "claude-agent-sdk";
 
@@ -84,6 +85,8 @@ interface State {
   readonly tickets: Map<string, Ticket[]>;
   /** Consumed authorizations waiting for PostToolUse / PostToolUseFailure, by tool use id. */
   readonly unsettled: Map<string, Authorization>;
+  /** Lease renewals of consumed calls, stopped when PostToolUse settles them (N2). */
+  readonly renewing: Map<string, () => void>;
   /** PreToolUse callbacks in flight, by session: several at once means `defer` would be ignored. */
   readonly inflight: Map<string, number>;
   /** Tool-name filters of the `hooks()` built for this gate: a covered call always passes PreToolUse first. */
@@ -95,7 +98,14 @@ const states = new WeakMap<Gate, State>();
 function stateOf(gate: Gate): State {
   let s = states.get(gate);
   if (!s) {
-    s = { wrapped: new Set(), tickets: new Map(), unsettled: new Map(), inflight: new Map(), covers: [] };
+    s = {
+      wrapped: new Set(),
+      tickets: new Map(),
+      unsettled: new Map(),
+      renewing: new Map(),
+      inflight: new Map(),
+      covers: [],
+    };
     states.set(gate, s);
   }
   return s;
@@ -202,6 +212,24 @@ export function defaultHookTimeoutS(gate: Gate): number {
   return Math.ceil(Math.max(...all) / 1000) + 30;
 }
 
+/** Per call (N8): the longest approval wait the tenant's current policy allows, plus the margin, in seconds. */
+async function hookTimeoutFor(gate: Gate, tenant: string | undefined): Promise<number> {
+  let policy: Gate["policy"];
+  try {
+    policy = await gate.policyFor(tenant ?? null);
+  } catch {
+    return Math.ceil(gate.approvalTimeoutMs / 1000) + 30;
+  }
+  const all = [
+    gate.approvalTimeoutMs,
+    ...policy.rules.map((r) => r.timeoutMs ?? 0),
+    ...[...policy.approvers.values()].map((a) => a.timeoutMs ?? 0),
+  ];
+  return Math.ceil(Math.max(...all) / 1000) + 30;
+}
+
+const HOOK_TIMEOUT = Symbol("hitl.hook_timeout");
+
 export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
   const state = stateOf(gate);
   const filter = onlyFilter(options.only);
@@ -223,6 +251,7 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
     };
     const session = input.session_id ?? "-";
     state.inflight.set(session, (state.inflight.get(session) ?? 0) + 1);
+    const cleanups: Array<() => void> = [];
     try {
       const action = buildAction(call, options.action?.(call) ?? {});
       const selfConsuming = state.wrapped.has(call.toolName);
@@ -233,7 +262,22 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
         ...(input.permission_mode !== undefined ? { permission_mode: input.permission_mode } : {}),
         cwd: input.cwd,
       };
-      const common = { adapter: ADAPTER, scope: session, consume: !selfConsuming, signal, resume };
+      // N8: answer before the SDK's own timeout: the wait is bounded to the registered timeout (or this call's policy
+      // default, whichever is shorter) minus 10 s, on the gate's clock; on expiry the hook denies.
+      const budgetS = Math.min(timeout, options.timeout ?? (await hookTimeoutFor(gate, action.tenant))) - 10;
+      const bounded = new AbortController();
+      const onAbort = () => bounded.abort(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = new AbortController();
+      void sleepOn(gate.clock, Math.max(1, budgetS) * 1000, timer.signal).then(
+        () => bounded.abort(HOOK_TIMEOUT),
+        () => undefined,
+      );
+      const common = { adapter: ADAPTER, scope: session, consume: !selfConsuming, signal: bounded.signal, resume };
+      cleanups.push(() => {
+        timer.abort();
+        signal?.removeEventListener("abort", onAbort);
+      });
       // Defer only when this is the session's single call in flight; otherwise Claude would ignore it.
       const suspend = options.mode === "suspend" && (state.inflight.get(session) ?? 0) <= 1;
       let auth = await gate.authorize(action, { ...common, wait: !suspend });
@@ -255,13 +299,19 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
         return deny("Not approved: tool input must be an object");
       }
       if (selfConsuming) issueTicket(state, call.toolName, args, { toolUseId, sessionId: input.session_id });
-      else if (auth.consumed) state.unsettled.set(toolUseId, auth);
+      else if (auth.consumed) {
+        state.unsettled.set(toolUseId, auth);
+        state.renewing.set(toolUseId, auth.keepAlive());
+      }
       return {
         hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: args },
       };
     } catch (e) {
+      if (e === HOOK_TIMEOUT)
+        return deny("Not approved: hitl.hook_timeout (no decision before the hook timeout; the call was denied)");
       return deny(failText(e));
     } finally {
+      for (const c of cleanups) c();
       const n = (state.inflight.get(session) ?? 1) - 1;
       if (n <= 0) state.inflight.delete(session);
       else state.inflight.set(session, n);
@@ -273,6 +323,8 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
     const auth = state.unsettled.get(input.tool_use_id);
     if (!auth) return {};
     state.unsettled.delete(input.tool_use_id);
+    state.renewing.get(input.tool_use_id)?.();
+    state.renewing.delete(input.tool_use_id);
     try {
       if (input.hook_event_name === "PostToolUse") await auth.succeeded();
       else await auth.failed(new Error(input.error));
@@ -325,7 +377,10 @@ export function canUseTool(gate: Gate, options: CanUseToolOptions = {}): CanUseT
         return { behavior: "deny", message: "Not approved: tool input must be an object", toolUseID: toolUseId };
       }
       if (selfConsuming) issueTicket(state, toolName, args, { toolUseId, sessionId: undefined });
-      else if (auth.consumed) state.unsettled.set(toolUseId, auth);
+      else if (auth.consumed) {
+        state.unsettled.set(toolUseId, auth);
+        state.renewing.set(toolUseId, auth.keepAlive());
+      }
       const permissions = sessionPermissions(toolName, auth.approval, opts.suggestions);
       return {
         behavior: "allow",
@@ -411,12 +466,15 @@ export function tools<T extends SdkMcpToolDefinition<any>>(gate: Gate, list: rea
       }
       if (!auth.granted) return errorResult(refusal(auth));
       let result: CallToolResult;
+      const stop = auth.keepAlive();
       try {
         result = await inner(auth.args, extra);
       } catch (e) {
+        stop();
         await auth.failed(e);
         throw e;
       }
+      stop();
       if (result?.isError) await auth.failed(new Error("tool returned an error result"));
       else await auth.succeeded();
       return result;

@@ -279,8 +279,12 @@ class Approval(Wire):
 class GrantRequirement(Wire):
     """One ``{rule, approver}`` pair a grant covers."""
 
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"quorum"})
+
     rule: str
     approver: str
+    quorum: int | None = None
+    """The quorum the pair was granted at (N1: always 1; a later, higher quorum invalidates the grant)."""
 
 
 class Grant(Wire):

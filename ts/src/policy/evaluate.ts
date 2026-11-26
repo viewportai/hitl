@@ -95,7 +95,9 @@ export class Decision implements DecisionData {
     );
     const req =
       this.requirements.length > 0
-        ? [`  needs: ${this.requirements.map((r) => `${r.approver} x${r.quorum} (${r.rule})`).join(", ")}`]
+        ? [
+            `  needs: ${this.requirements.map((r) => `${r.approver} x${r.quorum} (${requirementRules(r).join(", ")})`).join(", ")}`,
+          ]
         : [];
     return [head, ...lines, ...req].join("\n");
   }
@@ -306,10 +308,14 @@ export function evaluatePolicy(
           g.tool === action.tool &&
           (g.match === "tool" || (facts.actionDigest !== undefined && g.action_digest === facts.actionDigest)) &&
           Array.isArray(g.requirements) &&
-          requirements.every((q) =>
-            requirementRules(q).every((rule) =>
-              (g.requirements ?? []).some((h) => h.rule === rule && h.approver === q.approver),
-            ),
+          // N1: only quorum-1 requirements are grantable; a pair granted at quorum 1 no longer applies once the
+          // policy raises that requirement's quorum.
+          requirements.every(
+            (q) =>
+              q.quorum === 1 &&
+              requirementRules(q).every((rule) =>
+                (g.requirements ?? []).some((h) => h.rule === rule && h.approver === q.approver && h.quorum === 1),
+              ),
           ),
       );
       if (grant) {

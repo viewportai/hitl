@@ -487,14 +487,16 @@ export class SqliteStore implements HitlStore {
     key: string,
     expectedOwner: string | null,
     owner: string,
-    leaseUntil: number,
+    leaseMs: number,
+    options: { now: number; expired: boolean },
   ): Promise<Execution | null> {
     return this.tx((db) => {
       const row = this.st(db, "SELECT doc FROM hitl_executions WHERE key = ? AND status = 'consumed'").get(key);
       if (!row) return null;
       const e = parse<Execution>(row);
       if ((e.owner ?? null) !== expectedOwner) return null;
-      const next: Execution = { ...e, owner, lease_until: leaseUntil };
+      if (options.expired && typeof e.lease_until === "number" && options.now < e.lease_until) return null;
+      const next: Execution = { ...e, owner, lease_until: options.now + leaseMs };
       this.st(db, "UPDATE hitl_executions SET doc = ? WHERE key = ? AND status = 'consumed'").run(
         JSON.stringify(next),
         key,
@@ -505,13 +507,14 @@ export class SqliteStore implements HitlStore {
 
   async settleExecution(
     key: string,
-    o: { ok: boolean; error_type?: string; settled_at: string },
+    o: { ok: boolean; error_type?: string; settled_at: string; owner?: string },
   ): Promise<{ execution: Execution; changed: boolean } | null> {
     return this.tx((db) => {
       const row = this.st(db, "SELECT doc FROM hitl_executions WHERE key = ?").get(key);
       if (!row) return null;
       const e = parse<Execution>(row);
       if (e.status === "settled") return { execution: e, changed: false };
+      if (o.owner !== undefined && e.owner !== o.owner) return { execution: e, changed: false };
       const next: Execution = {
         ...e,
         status: "settled",
@@ -532,12 +535,12 @@ export class SqliteStore implements HitlStore {
     this.st(await this.conn(), "DELETE FROM hitl_executions WHERE key = ? AND status = 'consumed'").run(key);
   }
 
-  async dueExecutions(beforeIso: string, limit: number): Promise<Execution[]> {
+  async dueExecutions(beforeIso: string, limit: number, options?: { now: number }): Promise<Execution[]> {
     return this.st(
       await this.conn(),
-      "SELECT doc FROM hitl_executions WHERE status = 'consumed' AND consumed_at <= ? ORDER BY consumed_at LIMIT ?",
+      "SELECT doc FROM hitl_executions WHERE status = 'consumed' AND consumed_at <= ? AND (? IS NULL OR json_extract(doc, '$.reentrant') = 1 OR json_extract(doc, '$.lease_until') IS NULL OR json_extract(doc, '$.lease_until') <= ?) ORDER BY consumed_at LIMIT ?",
     )
-      .all(beforeIso, limit)
+      .all(beforeIso, options?.now ?? null, options?.now ?? null, limit)
       .map((r) => parse<Execution>(r));
   }
 

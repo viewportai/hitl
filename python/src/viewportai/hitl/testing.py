@@ -443,13 +443,18 @@ async def _takeover(store: HitlStore, writers: int) -> None:
             }
         )
     )
-    wins = await asyncio.gather(*(take(key, "own_a", f"own_{i}", 99) for i in range(min(writers, 10))))
+    wins = await asyncio.gather(
+        *(take(key, "own_a", f"own_{i}", 60_000, now=0, expired=False) for i in range(min(writers, 10)))
+    )
     assert len([w for w in wins if w is not None]) == 1, "exactly one takeover wins the compare-and-set"
-    assert await take(key, "own_a", "own_z", 1) is None
+    assert await take(key, "own_a", "own_z", 1, now=0, expired=False) is None
+    holder = (await store.get_execution(key) or cast("Any", None)).owner
+    # A live lease is never taken over (memory and SQLite judge by the given now; Postgres by its own clock).
+    assert await take(key, holder, "own_late", 1, now=0, expired=True) is None, "a live lease is never taken over"
     now = await store.get_execution(key)
-    assert now is not None and now.lease_until == 99
+    assert now is not None and isinstance(now.lease_until, float | int)
     await store.settle_execution(key, ok=True, settled_at=iso_timestamp(T0))
-    assert await take(key, now.owner, "own_y", 1) is None, "a settled execution is never taken over"
+    assert await take(key, now.owner, "own_y", 1, now=0, expired=False) is None, "a settled execution is never taken"
 
 
 async def _one_create_under_race(store: HitlStore, writers: int) -> None:

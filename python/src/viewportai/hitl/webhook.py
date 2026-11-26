@@ -116,7 +116,7 @@ class WebhookChannel:
         self._receiver = WebhookReceiver(self)
 
     kind = "webhook"
-    """What kind of channel this is (lint's ``hitl.shared_secret_quorum`` check)."""
+    """What kind of channel this is (the ``shared_secret_quorum`` load check)."""
 
     @property
     def name(self) -> str:

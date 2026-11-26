@@ -511,7 +511,7 @@ class SqliteStore:
 
     # ---------------------------------------------------------------- executions
 
-    async def put_execution(self, execution: Execution) -> ExecutionPut:
+    async def put_execution(self, execution: Execution, *, lease_ms: float | None = None) -> ExecutionPut:
         def run(db: sqlite3.Connection) -> ExecutionPut:
             cur = db.execute(
                 "INSERT INTO hitl_executions (key, status, consumed_at, doc) VALUES (?, ?, ?, ?) "
@@ -530,9 +530,10 @@ class SqliteStore:
         return Execution.model_validate_json(row[0]) if row else None
 
     async def takeover_execution(
-        self, key: str, expected_owner: str | None, owner: str, lease_until: float
+        self, key: str, expected_owner: str | None, owner: str, lease_ms: float, *, now: float, expired: bool
     ) -> Execution | None:
-        """Compare-and-set the holder of an unsettled execution (C1) inside one write transaction."""
+        """Compare-and-set the holder of an unsettled execution (C1, N2, N3) inside one write transaction. One host:
+        the lease is judged at ``now`` (the gate's clock)."""
 
         def run(db: sqlite3.Connection) -> Execution | None:
             row = db.execute("SELECT doc FROM hitl_executions WHERE key = ? AND status = 'consumed'", (key,)).fetchone()
@@ -541,7 +542,9 @@ class SqliteStore:
             e = Execution.model_validate_json(row[0])
             if e.owner != expected_owner:
                 return None
-            nxt = e.model_copy(update={"owner": owner, "lease_until": lease_until})
+            if expired and e.lease_until is not None and now < e.lease_until:
+                return None
+            nxt = e.model_copy(update={"owner": owner, "lease_until": now + lease_ms})
             db.execute(
                 "UPDATE hitl_executions SET doc = ? WHERE key = ? AND status = 'consumed'",
                 (json.dumps(nxt.to_json(), separators=(",", ":")), key),
@@ -551,7 +554,7 @@ class SqliteStore:
         return await self._tx(run)
 
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
     ) -> ExecutionSettled | None:
         def run(db: sqlite3.Connection) -> ExecutionSettled | None:
             row = db.execute("SELECT doc FROM hitl_executions WHERE key = ?", (key,)).fetchone()
@@ -559,6 +562,8 @@ class SqliteStore:
                 return None
             e = Execution.model_validate_json(row[0])
             if e.status == "settled":
+                return ExecutionSettled(e, False)
+            if owner is not None and e.owner != owner:
                 return ExecutionSettled(e, False)
             nxt = e.model_copy(
                 update={"status": "settled", "ok": ok, "settled_at": settled_at, "error_type": error_type}
@@ -576,11 +581,14 @@ class SqliteStore:
             lambda db: db.execute("DELETE FROM hitl_executions WHERE key = ? AND status = 'consumed'", (key,))
         )
 
-    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
+    async def due_executions(
+        self, before_iso: str, limit: int, *, now: float | None = None
+    ) -> builtins.list[Execution]:
         rows = await self._all(
-            "SELECT doc FROM hitl_executions WHERE status = 'consumed' AND consumed_at <= ? "
-            "ORDER BY consumed_at LIMIT ?",
-            (before_iso, limit),
+            "SELECT doc FROM hitl_executions WHERE status = 'consumed' AND consumed_at <= ? AND (? IS NULL OR "
+            "json_extract(doc, '$.reentrant') = 1 OR json_extract(doc, '$.lease_until') IS NULL OR "
+            "json_extract(doc, '$.lease_until') <= ?) ORDER BY consumed_at LIMIT ?",
+            (before_iso, now, now, limit),
         )
         return [Execution.model_validate_json(r[0]) for r in rows]
 

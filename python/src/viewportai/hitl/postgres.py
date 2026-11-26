@@ -12,7 +12,7 @@ import math
 import re
 import weakref
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, LiteralString, TypeVar
+from typing import TYPE_CHECKING, Any, Final, LiteralString, TypeVar
 
 from viewportai.core import new_id
 
@@ -62,6 +62,10 @@ def _sql(text: str) -> LiteralString:
     """Our SQL with the validated table prefix interpolated (the prefix is checked against ``[A-Za-z_][A-Za-z0-9_]*``;
     values always travel as parameters)."""
     return text  # pyright: ignore[reportReturnType]
+
+
+_NOW_MS: Final = "(extract(epoch from clock_timestamp()) * 1000)"
+"""The database clock in epoch milliseconds."""
 
 
 def _doc(v: object) -> Any:  # noqa: ANN401 - JSON
@@ -506,13 +510,22 @@ class PostgresStore:
 
     # ---------------------------------------------------------------- executions
 
-    async def put_execution(self, execution: Execution) -> ExecutionPut:
+    async def put_execution(self, execution: Execution, *, lease_ms: float | None = None) -> ExecutionPut:
+        """With ``lease_ms``, ``lease_until`` comes from the database clock (N3)."""
         x = self.tables["executions"]
-        row = await self._wone(
-            f"INSERT INTO {x} (key, status, consumed_at, doc) VALUES (%s, %s, %s, %s::jsonb) "
-            "ON CONFLICT (key) DO NOTHING RETURNING doc",
-            (execution.key, execution.status, execution.consumed_at, execution.model_dump_json()),
-        )
+        if lease_ms is None:
+            row = await self._wone(
+                f"INSERT INTO {x} (key, status, consumed_at, doc) VALUES (%s, %s, %s, %s::jsonb) "
+                "ON CONFLICT (key) DO NOTHING RETURNING doc",
+                (execution.key, execution.status, execution.consumed_at, execution.model_dump_json()),
+            )
+        else:
+            row = await self._wone(
+                f"INSERT INTO {x} (key, status, consumed_at, doc) VALUES (%s, %s, %s, "
+                f"%s::jsonb || jsonb_build_object('lease_until', {_NOW_MS} + %s::double precision)) "
+                "ON CONFLICT (key) DO NOTHING RETURNING doc",
+                (execution.key, execution.status, execution.consumed_at, execution.model_dump_json(), lease_ms),
+            )
         if row:
             return ExecutionPut(Execution.model_validate(_doc(row[0])), True)
         cur = await self.get_execution(execution.key)
@@ -525,27 +538,31 @@ class PostgresStore:
         return Execution.model_validate(_doc(row[0])) if row else None
 
     async def takeover_execution(
-        self, key: str, expected_owner: str | None, owner: str, lease_until: float
+        self, key: str, expected_owner: str | None, owner: str, lease_ms: float, *, now: float, expired: bool
     ) -> Execution | None:
-        """Compare-and-set the holder of an unsettled execution (C1) in one UPDATE."""
+        """Compare-and-set the holder of an unsettled execution (C1, N2, N3) in one UPDATE. Lease arithmetic runs on
+        the database clock (``clock_timestamp()``), so gates with skewed clocks agree; ``now`` is unused here."""
+        del now
         row = await self._wone(
             f"UPDATE {self.tables['executions']} SET doc = doc || jsonb_build_object('owner', %s::text, "
-            "'lease_until', %s::double precision) "
-            "WHERE key = %s AND status = 'consumed' AND (doc->>'owner') IS NOT DISTINCT FROM %s RETURNING doc",
-            (owner, lease_until, key, expected_owner),
+            f"'lease_until', {_NOW_MS} + %s::double precision) "
+            "WHERE key = %s AND status = 'consumed' AND (doc->>'owner') IS NOT DISTINCT FROM %s "
+            f"AND (NOT %s::boolean OR (doc->>'lease_until') IS NULL "
+            f"OR (doc->>'lease_until')::double precision <= {_NOW_MS}) RETURNING doc",
+            (owner, lease_ms, key, expected_owner, expired),
         )
         return Execution.model_validate(_doc(row[0])) if row else None
 
     async def settle_execution(
-        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None
+        self, key: str, *, ok: bool, settled_at: str, error_type: str | None = None, owner: str | None = None
     ) -> ExecutionSettled | None:
         patch: dict[str, Any] = {"status": "settled", "ok": ok, "settled_at": settled_at}
         if error_type is not None:
             patch["error_type"] = error_type
         row = await self._wone(
             f"UPDATE {self.tables['executions']} SET status = 'settled', doc = doc || %s::jsonb "
-            "WHERE key = %s AND status = 'consumed' RETURNING doc",
-            (json.dumps(patch), key),
+            "WHERE key = %s AND status = 'consumed' AND (%s::text IS NULL OR doc->>'owner' = %s) RETURNING doc",
+            (json.dumps(patch), key, owner, owner),
         )
         if row:
             return ExecutionSettled(Execution.model_validate(_doc(row[0])), True)
@@ -555,9 +572,18 @@ class PostgresStore:
     async def delete_execution(self, key: str) -> None:
         await self._exec(f"DELETE FROM {self.tables['executions']} WHERE key = %s AND status = 'consumed'", (key,))
 
-    async def due_executions(self, before_iso: str, limit: int) -> builtins.list[Execution]:
+    async def due_executions(
+        self, before_iso: str, limit: int, *, now: float | None = None
+    ) -> builtins.list[Execution]:
+        # N9 and N3: the lease is judged on the database clock.
+        lease = (
+            ""
+            if now is None
+            else " AND ((doc->>'reentrant') = 'true' OR (doc->>'lease_until') IS NULL "
+            f"OR (doc->>'lease_until')::double precision <= {_NOW_MS})"
+        )
         rows = await self._all(
-            f"SELECT doc FROM {self.tables['executions']} WHERE status = 'consumed' AND consumed_at <= %s "
+            f"SELECT doc FROM {self.tables['executions']} WHERE status = 'consumed' AND consumed_at <= %s{lease} "
             "ORDER BY consumed_at LIMIT %s",
             (before_iso, limit),
         )

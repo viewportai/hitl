@@ -84,44 +84,101 @@ export function eligible(
 
 const pairsOf = (r: Requirement): string[] => (r.rules ?? [r.rule]).map((rule) => `${rule}\u0000${r.approver}`);
 
-/** Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target digest. */
-export function satisfy(
+type AssignContext = Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers" | "hostReviewed">;
+
+/**
+ * The person a review counts as: the resolved identity, else `by`. Every review through one shared-secret webhook
+ * channel (`webhook:<channel>:<by>`) is the same person, `webhook:<channel>` (N6): the secret authenticates the
+ * channel, never a person.
+ */
+export const personOf = (r: Review): string => {
+  const m = /^webhook:([^:]+):./.exec(r.by);
+  return m ? `webhook:${m[1]}` : (r.identity ?? r.by);
+};
+
+/**
+ * Which requirement each approving review counts toward (review id -> requirement index), and which requirements
+ * are satisfied. A person counts once per approval; trusted resume payloads count for every requirement (they map
+ * to -1).
+ */
+export function assignReviews(
   approval: Approval,
-  ctx: Pick<ReviewContext, "approvers" | "defaultChannel" | "codeApprovers" | "hostReviewed">,
+  ctx: AssignContext,
   trustedIds: ReadonlySet<string> = new Set(),
-): Requirement[] {
+): { assigned: Map<string, number>; satisfied: boolean[] } {
   const target = approval.granted_digest ?? approval.action_digest;
   // A review counts for the action it saw, or for the edited action it produced.
   const approvals = approval.reviews.filter(
     (r) => r.answer === "approve" && (r.digest === target || r.edit_digest === target),
   );
-  // H2: reviews are assigned in the order they arrived. A person (resolved identity, else `by`) counts once in the
-  // whole approval, toward the first unsatisfied requirement (in decision order) they are eligible for. Trusted
-  // resume payloads are the host's own decision and count for every requirement.
+  // N5: maximum bipartite matching of people to requirement slots (quorum slots per requirement), so an early
+  // review never blocks a later complete assignment. Deterministic: people in arrival order (their first approving
+  // review), requirements in decision order, augmenting paths tried in that order. Trusted resume payloads are the
+  // host's own decision and fill a slot in every requirement.
   const reqs = approval.requirements;
-  const counted = reqs.map(() => new Set<string>());
-  const used = new Set<string>();
+  const assigned = new Map<string, number>();
+  const filled = reqs.map(() => 0);
+  const people: { person: string; review: Review }[] = [];
+  const seen = new Set<string>();
   for (const r of approvals) {
-    const person = r.identity ?? r.by;
+    const person = personOf(r);
+    if (seen.has(person)) continue;
+    seen.add(person);
     if (trustedIds.has(r.id) || r.decided_via === "resume_payload") {
-      for (const c of counted) c.add(person);
+      for (let j = 0; j < reqs.length; j++) filled[j] = (filled[j] as number) + 1;
+      assigned.set(r.id, -1);
       continue;
     }
-    if (used.has(person)) continue;
-    const i = reqs.findIndex(
-      (req, j) =>
-        (counted[j] as Set<string>).size < req.quorum &&
-        !(counted[j] as Set<string>).has(person) &&
-        (r.for_approver === undefined || r.for_approver === req.approver) &&
-        (ctx.hostReviewed?.has(req.approver)
-          ? structurallyEligible(r.by, req.approver, ctx) && (r.eligible_for ?? []).includes(req.approver)
-          : structurallyEligible(r.by, req.approver, ctx)),
-    );
-    if (i < 0) continue;
-    (counted[i] as Set<string>).add(person);
-    used.add(person);
+    people.push({ person, review: r });
   }
-  return reqs.map((req, i) => ({ ...req, satisfied: (counted[i] as Set<string>).size >= req.quorum }));
+  const eligibleFor = (r: Review, req: Requirement) =>
+    (r.for_approver === undefined || r.for_approver === req.approver) &&
+    (ctx.hostReviewed?.has(req.approver)
+      ? structurallyEligible(r.by, req.approver, ctx) && (r.eligible_for ?? []).includes(req.approver)
+      : structurallyEligible(r.by, req.approver, ctx));
+  const edges = people.map((p) => reqs.map((req) => eligibleFor(p.review, req)));
+  const slotOf: number[] = people.map(() => -1);
+  const holders = reqs.map(() => [] as number[]);
+  const tryAssign = (p: number, visited: Set<number>): boolean => {
+    for (let j = 0; j < reqs.length; j++) {
+      if (!edges[p]?.[j] || visited.has(j)) continue;
+      visited.add(j);
+      const req = reqs[j] as Requirement;
+      const room = req.quorum - (filled[j] as number) - (holders[j] as number[]).length;
+      if (room > 0) {
+        (holders[j] as number[]).push(p);
+        slotOf[p] = j;
+        return true;
+      }
+      for (const q of [...(holders[j] as number[])]) {
+        if (tryAssign(q, visited)) {
+          holders[j] = (holders[j] as number[]).filter((x) => x !== q);
+          (holders[j] as number[]).push(p);
+          slotOf[p] = j;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  for (let p = 0; p < people.length; p++) tryAssign(p, new Set());
+  people.forEach((p, k) => {
+    if ((slotOf[k] as number) >= 0) assigned.set(p.review.id, slotOf[k] as number);
+  });
+  return {
+    assigned,
+    satisfied: reqs.map((req, j) => (filled[j] as number) + (holders[j] as number[]).length >= req.quorum),
+  };
+}
+
+/** Recompute which requirements are satisfied by distinct eligible approvers whose review matches the target digest. */
+export function satisfy(
+  approval: Approval,
+  ctx: AssignContext,
+  trustedIds: ReadonlySet<string> = new Set(),
+): Requirement[] {
+  const { satisfied } = assignReviews(approval, ctx, trustedIds);
+  return approval.requirements.map((req, i) => ({ ...req, satisfied: satisfied[i] === true }));
 }
 
 function selfApprovalAllowed(names: readonly string[], approvers: ReadonlyMap<string, ApproverSpec>): boolean {
