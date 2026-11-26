@@ -146,7 +146,9 @@ def _check_one(inv: CompiledInvariant, action: Action, guarded: EventDoc, facts:
         if inv.kind == "not_after":
             return r("violated", "a matching earlier approval exists") if by_call else r("pass", "")
         return r("pass", "") if by_call else r("violated", "no approval for this call")
-    candidates: list[EventDoc] = list(history)
+    # F3: a write-ahead entry whose effect has not settled may or may not have happened: it counts for not_after
+    # (conservative) but never satisfies an after precondition.
+    candidates: list[EventDoc] = [e for e in history if inv.kind != "after" or e.get("pending") is not True]
     if facts.self_status is not None:
         own: EventDoc = {"type": "approval", "tool_name": action.tool, "status": facts.self_status}
         if action.call_id is not None:

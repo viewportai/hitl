@@ -62,6 +62,26 @@
       "items": {
         "$ref": "#/$defs/invariant"
       }
+    },
+    "secrets": {
+      "type": "object",
+      "description": "Declared secrets: tool patterns (rule pattern sugar) to JSONPaths over the action document. Always masked in deliveries and persisted approvals, in every shape.",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string",
+            "pattern": "^\\$"
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "pattern": "^\\$"
+            }
+          }
+        ]
+      }
     }
   },
   "$defs": {

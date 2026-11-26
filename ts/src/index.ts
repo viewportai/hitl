@@ -98,7 +98,14 @@ export {
   verifyReceipts,
 } from "./receipts/chain.js";
 export { FileReceipts, fileReceipts } from "./receipts/file.js";
-export { hmacSha256Hex, redactionMarker, redactSecrets, SECRET_KEY_SUFFIXES, SECRET_KEYS } from "./redact.js";
+export {
+  deriveRedactKey,
+  hmacSha256Hex,
+  redactionMarker,
+  redactSecrets,
+  SECRET_KEY_SUFFIXES,
+  SECRET_KEYS,
+} from "./redact.js";
 export { MemoryStore, memory } from "./store/memory.js";
 export type {
   ApprovalQuery,

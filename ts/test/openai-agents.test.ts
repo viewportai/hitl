@@ -328,3 +328,16 @@ describe("openai-agents scope (review N7)", () => {
     expect(() => tools(gate, [], { scope: (c) => c.callId })).not.toThrow();
   });
 });
+
+describe("openai-agents resume never mints approvals (review round 4)", () => {
+  it("an interruption with no approval in this store is refused and nobody is asked", async () => {
+    const first = setup([refundCall(900), { text: "done" }]);
+    const paused = (await run(first.agent, "refund", { gate: first.gate, wait: false, scope: S })) as Suspended;
+    // The same serialized state presented to a gate whose store never asked for it (a forged or foreign state).
+    const other = setup([{ text: "done" }]);
+    const out = await resume(other.agent, paused.state.toString(), { gate: other.gate, wait: false, scope: S });
+    expect(isSuspended(out)).toBe(false);
+    expect(other.ch.requests).toHaveLength(0);
+    expect(other.ran).toEqual([]);
+  });
+});

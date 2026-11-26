@@ -18,7 +18,8 @@ const sent: string[] = [];
 
 // #region process
 /** One process: a fresh gate on the shared SQLite file, with receipts in the same file. */
-const processStart = () => new Gate(POLICY, { store: sqlite(DB), receipts: true, clock });
+// redactKey "store" keeps a development redaction key in the store; production sets VIEWPORT_HITL_REDACT_KEY.
+const processStart = () => new Gate(POLICY, { store: sqlite(DB), receipts: true, clock, redactKey: "store" });
 
 const invoice = { tool: "send_invoice", args: { invoice_id: "INV-7" }, call_id: "call_1" };
 const key = "workflow-42:step-3"; // your runtime's stable step identity

@@ -1433,6 +1433,48 @@ No approval bypass remained; every round 1 and 2 repro fixed in both languages.
 | R6 rule-level quorum over a webhook approver | Same `shared_secret_quorum` PolicyError. (710c122) |
 | R7 sweep raced a takeover | Sweep settles only after the lease has lapsed (store clock) or for host keys; docs: derived keys settle through the Authorization. (de2bba3) |
 
+
+## Adversarial review round 4 (Nov 25): fixes
+
+Every earlier repro held except one regression from round 3's R5 rule.
+
+| Finding | Fix |
+|---|---|
+| F1 (high, regression) secrets containing whitespace under secret keys were shown | Final redaction rules, pinned by vector cases built from every redaction repro of rounds 1-4: exact secret keys (password, authorization, cookie, token, pin, ...) mask any scalar and walk structures; suffix keys (`_password`, `_secret`, `_token`) behave as exact when the tool's input schema declares them, else mask only secret-shaped strings; whole-string credential tokens masked by value; free text containing token-like pieces is shown. (44a6744) |
+| F2 store readers could read the HMAC key | Production key: explicit master key (`redact_key` / `VIEWPORT_HITL_REDACT_KEY`), per-tenant keys derived by HMAC, nothing stored. A shared store with the default redactor and no key fails at construction (`hitl.config_invalid`) unless `redact_key: "store"` opts into the persisted dev fallback (warned). Read-only stores refuse secrets. Memory stores use a per-gate key. (68e16b2) |
+| F3 taint lost when the outage also blocked the taint write | Write-ahead history: a pending entry per scope is written at consume and finalized at settle; pending counts for `not_after`/limits and never satisfies `after`; failed taint writes retry in the background. (ac0b983) |
+| Low: OpenAI forged RunState could mint approval requests | `resume` decides restored interruptions with `create: false`. (cc6f50e) |
+| Low: Claude tickets across sessions | Tickets carry their session; an unbound server refuses `hitl.ticket_ambiguous` when identical calls from several sessions wait; `tools(..., session=)` binds per-session servers. (Python 4c56610, TS b0b046e) |
+| Low: suffix keys without a schema | Accepted and documented: declare tool input schemas. |
+
+
+## Redaction guarantee and the review closing rule (packages lead, Nov 25)
+
+- **Guarantee: declared secrets.** A field declared secret is always masked, in every shape (any scalar, and whole
+  objects or arrays), in channel deliveries and persisted approvals. Declare it in the tool's input schema
+  (`"x-viewport-secret": true`, also honored: `"writeOnly": true`, `"format": "password"`) or in the policy
+  (top-level `secrets:` mapping a tool pattern to core JSONPath paths, for example
+  `secrets: { "payments_*": ["$.args.card.number", "$.args.cvv"] }`). This is the documented way to guarantee
+  masking.
+- **Defence in depth: heuristic detection** (secret key names after normalization, name/value pair shapes,
+  `NAME=value` strings, whole-string credential tokens). Best effort, documented with the published list of what
+  it covers.
+- **Review severity from round 6 on:** a finding that is only "heuristic X misses pattern Y" is medium, provided
+  declared secrets cover it and the docs say so. Highs stay highs for anything that bypasses a declared secret, an
+  approval or a digest, or crosses tenants. The review closes when no high or critical remains under this rule.
+
+
+## Adversarial review round 5 (Nov 25): fixes
+
+No bypass; every round 1-4 repro fixed.
+
+| Finding | Fix |
+|---|---|
+| G1 (high, heuristic coverage) camelCase secret keys not masked | Keys normalized (camelCase/PascalCase split, lowercase, non-alphanumeric runs to `_`) before matching; `session_token`, `security_token`, `secret_key`, `signing_key`, `encryption_key`, `master_key`, `private_key_pem` added to the exact list. (b871610, 3d655f1) |
+| G2 secrets as name/value data | `[name, value]` pairs, `{name or key, value}` records and `NAME=value` strings use the name's key rules. (b871610) |
+| Guarantee | Declared secrets: schema `x-viewport-secret` / `writeOnly` / `format: password` and policy `secrets:` paths, masked in every shape, re-applied after custom redactors. (f50365a) |
+| Lows | Master key >= 32 bytes, env value `store` refused (code-only dev mode), equality-oracle caveat documented (1f47110); Claude bound servers take only their own session's tickets (Python 16a6628, TS 058c930); `clear_pending_history` operator remedy with an operator_action receipt (c504f33). |
+
 ## Build status
 
 Kept current by the HITL package lead so a restart can resume from here. Ownership while building in parallel:
@@ -1456,5 +1498,5 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Console H1-H8 in TS (414 tests, 91.8%); Python ported (141/141 conformance, 0 divergence). Note: TS `ReceiptAction | string` widening for `operator_action`
 - [x] Examples (no keys) both languages: 20 examples (`make examples` green)
 - [ ] README quickstarts, docs/ (index, quickstart, 8 concepts, 5 guides, 4 reference; `make docs` green); still to document: durable execution, tenancy, Console channel
-- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; round 2 found 1 high + mediums, fixed in TS (through 0a24e5f), Python mirroring; round 3 found 1 high (R1) + mediums, fixed in TS (through de2bba3), Python mirroring; round 4 next
+- [ ] Adversarial review: round 1 found 1 critical, 4 high, 5 medium; all fixed in TS (through 10de5ee), Python mirroring; round 2 found 1 high + mediums, fixed in TS (through 0a24e5f), Python mirroring; round 3 found 1 high (R1) + mediums, fixed in TS (through de2bba3), Python mirroring; round 4 found 1 high regression (F1) + 2 mediums, fixed in TS (through ea35d64), Python mirroring; round 5 found 1 high (heuristic coverage) + medium, fixed in TS (through 265414e), Python mirroring; round 6 next under the closing rule
 - [ ] `make check` green

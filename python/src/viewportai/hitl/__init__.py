@@ -59,7 +59,14 @@ from .approvers import Approver, ApproverContext, Deferred, approve, auto, chain
 from .channel import Channel, InboundRequest, InboundResponse, RespondResult
 from .policy import Decision, Facts, Policy, PolicyInput, lint_policy, run_policy_tests
 from .receipts import FileReceipts, ReceiptLog, file_receipts, verify_receipts
-from .redact import SECRET_KEY_SUFFIXES, SECRET_KEYS, hmac_sha256_hex, redact_secrets, redaction_marker
+from .redact import (
+    SECRET_KEY_SUFFIXES,
+    SECRET_KEYS,
+    derive_redact_key,
+    hmac_sha256_hex,
+    redact_secrets,
+    redaction_marker,
+)
 from .store import ExecutionStore, HistoryEntry, HistoryStore, HitlStore, MemoryStore, SecretStore, memory
 
 if TYPE_CHECKING:
@@ -167,6 +174,7 @@ __all__ = [
     "bound_context",
     "chain",
     "deny",
+    "derive_redact_key",
     "escalate",
     "file_receipts",
     "freeze_args",

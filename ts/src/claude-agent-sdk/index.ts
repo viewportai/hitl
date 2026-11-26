@@ -125,12 +125,29 @@ function issueTicket(state: State, tool: string, args: unknown, ticket: Ticket):
   state.tickets.set(key, [...(state.tickets.get(key) ?? []), ticket]);
 }
 
-function takeTicket(state: State, tool: string, args: unknown): Ticket | undefined {
+/**
+ * Take the ticket for a call. SDK MCP handlers get no session, so tickets carry theirs. Unbound (`session`
+ * undefined): with waiting tickets from more than one distinct session (none counts as one), refuse
+ * (`hitl.ticket_ambiguous`) and take nothing; else the oldest. Bound to a session: the oldest ticket of exactly that
+ * session, else none (session-less tickets from canUseTool are taken only by unbound servers).
+ */
+function takeTicket(state: State, tool: string, args: unknown, session?: string): Ticket | undefined {
   const key = ticketKey(tool, args);
   if (key === null) return undefined;
   const list = state.tickets.get(key);
-  const t = list?.shift();
-  if (list && list.length === 0) state.tickets.delete(key);
+  if (!list || list.length === 0) return undefined;
+  let i: number;
+  if (session === undefined) {
+    if (new Set(list.map((t) => t.sessionId ?? null)).size > 1)
+      throw new HitlError(
+        "hitl.ticket_ambiguous",
+        "Identical calls from several sessions are waiting; bind each session's server with tools(..., { session })",
+      );
+    i = 0;
+  } else i = list.findIndex((t) => t.sessionId === session);
+  if (i < 0) return undefined;
+  const [t] = list.splice(i, 1);
+  if (list.length === 0) state.tickets.delete(key);
   return t;
 }
 
@@ -416,6 +433,11 @@ export interface ToolsOptions {
   server: string;
   /** Per-call action fields: actor, tenant, resource, extra context. */
   action?: (call: ClaudeToolCall) => ActionFields | undefined;
+  /**
+   * Bind this server to one SDK session: its handlers take only that session's tickets. Without it, identical calls
+   * waiting from several sessions are refused (`hitl.ticket_ambiguous`). Create one server per session to bind.
+   */
+  session?: string;
 }
 
 const WRAPPED = Symbol.for("viewportai.hitl.claude-agent-sdk.wrapped");
@@ -438,12 +460,15 @@ export function tools<T extends SdkMcpToolDefinition<any>>(gate: Gate, list: rea
   return list.map((def) => {
     const name = `mcp__${options.server}__${def.name}`;
     state.wrapped.add(name);
-    if ((def as { [WRAPPED]?: Gate })[WRAPPED] === gate) return def;
-    const inner = def.handler as (args: unknown, extra: unknown) => Promise<CallToolResult>;
+    const mark = (def as { [WRAPPED]?: { gate: Gate; session: string | undefined; original: T } })[WRAPPED];
+    if (mark?.gate === gate && mark.session === options.session) return def;
+    // Re-wrapping for another session wraps the original handler, never a bound wrapper.
+    const original = mark?.gate === gate ? mark.original : def;
+    const inner = original.handler as (args: unknown, extra: unknown) => Promise<CallToolResult>;
     const handler = async (args: unknown, extra: unknown): Promise<CallToolResult> => {
       let auth: Authorization;
       try {
-        const ticket = takeTicket(state, name, args);
+        const ticket = takeTicket(state, name, args, options.session);
         // PreToolUse covers this tool, so an approved call always has a ticket for exactly these args. None means
         // the args changed after approval (or the call skipped the hook): refuse rather than ask again.
         if (!ticket && state.covers.some((test) => test(name)))
@@ -479,8 +504,11 @@ export function tools<T extends SdkMcpToolDefinition<any>>(gate: Gate, list: rea
       else await auth.succeeded();
       return result;
     };
-    const wrapped = { ...def, handler } as T;
-    Object.defineProperty(wrapped, WRAPPED, { value: gate, enumerable: false });
+    const wrapped = { ...original, handler } as T;
+    Object.defineProperty(wrapped, WRAPPED, {
+      value: { gate, session: options.session, original },
+      enumerable: false,
+    });
     return wrapped;
   });
 }

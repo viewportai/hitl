@@ -262,7 +262,8 @@ async def receipts_verify(source: str, *, anchor: str | None = None, chain: str 
 async def pending(store_spec: str, paths: Sequence[str], *, io: Io = CONSOLE) -> int:
     store = open_store(store_spec)
     try:
-        gate = Gate(_paths(paths), store=store)
+        # The CLI never creates approvals, so it never redacts: no redaction key needed.
+        gate = Gate(_paths(paths), store=store, redact=False)
         n = 0
         async for a in gate.pending():
             n += 1
@@ -298,7 +299,7 @@ async def answer(
     """``approve <id>`` / ``deny <id>`` against a shared store. Store access is trusted; membership still applies."""
     s = open_store(store)
     try:
-        gate = Gate(_paths(paths), store=s)
+        gate = Gate(_paths(paths), store=s, redact=False)
         who = by or cli_identity()
         review = approve(by=who, reason=reason) if kind == "approve" else deny(by=who, message=message, reason=message)
         r = await gate.respond(approval_id, review, via="cli")

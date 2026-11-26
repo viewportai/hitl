@@ -1,6 +1,7 @@
 import {
   type CompiledMatcher,
   compileMatcher,
+  jcs,
   jcsDigest,
   MATCHER_OPERATORS,
   type Matcher,
@@ -12,6 +13,7 @@ import {
 } from "@viewportai/core";
 import { PolicyError } from "../errors.js";
 import { type CompiledInvariant, parseInvariants } from "../invariants/schema.js";
+import { checkSecretPath } from "../redact-declared.js";
 import type { Effect } from "../types.js";
 import { isPlainObject } from "../util.js";
 
@@ -30,7 +32,17 @@ const RANK: Readonly<Record<Effect, number>> = { allow: 0, ask: 1, deny: 2 };
 export const mostRestrictive = (a: Effect, b: Effect): Effect => (RANK[a] >= RANK[b] ? a : b);
 export const effectRank = (e: Effect): number => RANK[e];
 
-const TOP_KEYS = ["$schema", "version", "default", "approvers", "risk", "rules", "invariants", "tests"] as const;
+const TOP_KEYS = [
+  "$schema",
+  "version",
+  "default",
+  "approvers",
+  "risk",
+  "rules",
+  "invariants",
+  "secrets",
+  "tests",
+] as const;
 const RULE_KEYS = [
   "allow",
   "ask",
@@ -132,7 +144,16 @@ export interface PolicyDocument {
   approvers: ApproverSpec[];
   risk: string[];
   tests: PolicyTest[];
+  /** Declared secrets: tool patterns to JSONPaths over the Action document (always masked). */
+  secrets?: SecretDeclaration[];
   file?: string;
+}
+
+/** One `secrets:` entry: tool patterns (rule pattern sugar) and the JSONPaths they declare secret. */
+export interface SecretDeclaration {
+  tools: string[];
+  toolMatcher: CompiledMatcher;
+  paths: string[];
 }
 
 export interface NormalizeOptions {
@@ -598,8 +619,44 @@ export function normalizeDocument(raw: unknown, options: NormalizeOptions = {}):
       issues.list.push(...e.issues);
     }
   }
+  const secrets: SecretDeclaration[] = [];
+  if (raw.secrets !== undefined) {
+    if (!isPlainObject(raw.secrets)) issues.add(["secrets"], "type", "expected a mapping of tool pattern to JSONPaths");
+    else
+      for (const [pattern, v] of Object.entries(raw.secrets)) {
+        const list = typeof v === "string" ? [v] : v;
+        if (!Array.isArray(list) || list.length === 0 || !list.every((x) => typeof x === "string")) {
+          issues.add(["secrets", pattern], "type", "expected a JSONPath or a list of them, e.g. $.args.card.number");
+          continue;
+        }
+        const paths: string[] = [];
+        list.forEach((path, i) => {
+          const at = typeof v === "string" ? ["secrets", pattern] : ["secrets", pattern, i];
+          if (!(path as string).startsWith("$")) {
+            issues.add(
+              at,
+              "path_invalid",
+              `expected a JSONPath over the action, e.g. $.args.cvv, got ${JSON.stringify(path)}`,
+            );
+            return;
+          }
+          try {
+            checkSecretPath(path as string);
+            paths.push(path as string);
+          } catch (e) {
+            issues.add(at, "path_invalid", e instanceof SpecError ? (e.issues[0]?.message ?? e.message) : String(e));
+          }
+        });
+        secrets.push({
+          tools: [pattern],
+          toolMatcher: compileMatcher(toolPatternMatcher([pattern]), POLICY_MATCHER_OPTIONS),
+          paths,
+        });
+      }
+  }
   if (issues.list.length > 0) throw new PolicyError(issues.list, file);
   return {
+    ...(secrets.length > 0 ? { secrets } : {}),
     ...(isEffect(raw.default) ? { default: raw.default } : {}),
     rules,
     invariants,
@@ -617,6 +674,8 @@ export interface MergedPolicy {
   risk: string[];
   tests: PolicyTest[];
   invariants: CompiledInvariant[];
+  /** Declared secrets from every document (union). */
+  secrets: SecretDeclaration[];
   digest: string;
   /** Context and actor paths that any rule reads; they become part of the action digest. */
   boundPaths: string[];
@@ -641,8 +700,10 @@ export function mergeDocuments(docs: readonly PolicyDocument[], options: MergeOp
   const risk: string[] = [];
   const tests: PolicyTest[] = [];
   const invariants: CompiledInvariant[] = [];
+  const secrets: SecretDeclaration[] = [];
   let def: Effect | undefined;
   for (const doc of docs) {
+    secrets.push(...(doc.secrets ?? []));
     for (const r of doc.rules) {
       if (seenRules.has(r.id)) {
         issues.push({
@@ -734,8 +795,12 @@ export function mergeDocuments(docs: readonly PolicyDocument[], options: MergeOp
     ),
     risk: [...risk].sort(),
     ...(invariants.length > 0 ? { invariants: invariants.map((i) => i.doc) } : {}),
+    ...(secrets.length > 0
+      ? { secrets: secrets.map((d) => ({ tools: d.tools, paths: d.paths })).sort((a, b) => (jcs(a) < jcs(b) ? -1 : 1)) }
+      : {}),
   };
   return {
+    secrets,
     default: effective,
     rules,
     approvers,

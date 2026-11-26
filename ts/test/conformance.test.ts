@@ -36,7 +36,8 @@ import { parseInvariants } from "../src/invariants/schema.js";
 import { normalizeDocument } from "../src/policy/normalize.js";
 import { Policy } from "../src/policy/policy.js";
 import { digestReceipt, type Receipt, seal, verifyReceipts } from "../src/receipts/chain.js";
-import { redactSecrets, SECRET_KEY_SUFFIXES, SECRET_KEYS } from "../src/redact.js";
+import { redactionMarker, redactSecrets, SECRET_KEY_SUFFIXES, SECRET_KEYS } from "../src/redact.js";
+import { maskDeclared } from "../src/redact-declared.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { Action, Approval, Grant, Review } from "../src/types.js";
 
@@ -361,9 +362,14 @@ describe("redact vectors", () => {
     });
     for (const c of list(doc.cases)) {
       it(String(c.name), () => {
+        const key = String(doc.key);
+        const declared = maskDeclared(c.args, (v) => redactionMarker(v, key), {
+          ...(c.input_schema !== undefined ? { inputSchema: c.input_schema } : {}),
+          paths: (c.secret_paths ?? []) as string[],
+        });
         const redacted = redactSecrets(
-          c.args,
-          String(doc.key),
+          declared,
+          key,
           c.input_schema !== undefined ? { inputSchema: c.input_schema } : {},
         );
         record(file, String(c.name), { redacted });

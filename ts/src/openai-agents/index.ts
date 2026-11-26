@@ -246,6 +246,7 @@ async function settleInterruptions(
   state: StateOf<AnyAgent>,
   interruptions: readonly RunToolApprovalItem[],
   options: RunOptions,
+  create = true,
 ): Promise<Approval[]> {
   const pending: Approval[] = [];
   const wait = options.wait ?? true;
@@ -258,6 +259,8 @@ async function settleInterruptions(
         adapter: ADAPTER,
         scope: scopeOf(call, options),
         consume: false,
+        // A resumed state is client data: it may only redeem approvals that exist, never mint new requests.
+        ...(create ? {} : { create: false }),
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (e) {
@@ -320,7 +323,7 @@ export async function resume<TAgent extends AnyAgent>(
 ): Promise<ResultOf<TAgent> | Suspended<TAgent>> {
   requireScope(options, "resume(agent, state, { gate, scope })");
   const restored = await RunState.fromString(agent, state);
-  const pending = await settleInterruptions(restored, restored.getInterruptions(), options);
+  const pending = await settleInterruptions(restored, restored.getInterruptions(), options, false);
   if (pending.length > 0) {
     // Still waiting: hand back the (re-decided) state without running the model.
     return { status: "suspended", state: restored, approvals: pending };

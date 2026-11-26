@@ -133,12 +133,14 @@ from .invariants._evaluate import HISTORY_UNAVAILABLE
 from .policy import ApproverSpec, Decision, Facts, Policy, PolicyInput, Rule, lint_policy, refusal
 from .policy._evaluate import limit_amount, limit_partition, rule_scope_matches
 from .receipts import ReceiptLog, operator_action_entry
-from .redact import redact_secrets
+from .redact import derive_redact_key, redact_secrets, redaction_marker
+from .redact_declared import mask_declared
 from .store import (
     ANY_TENANT,
     ExecutionPut,
     ExecutionSettled,
     GrantQuery,
+    HistoryEntry,
     HitlStore,
     MemoryStore,
     ReceiptStore,
@@ -238,6 +240,40 @@ class _Env:
     resolved: bool = False
     """True when ``policy`` was resolved for ``tenant`` (a gate with ``policy_resolver``)."""
     tenant: str | None = None
+
+
+_HEX: Final = re.compile(r"(?:[0-9a-fA-F]{2})+")
+_B64: Final = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
+
+
+def _decode_master_key(k: bytes | str) -> bytes:
+    """A redaction master key: at least 32 bytes after decoding. ``base64:<...>`` and ``hex:<...>`` are decoded; any
+    other string is its UTF-8 bytes and must be at least 32 characters. Anything shorter is ``hitl.config_invalid``."""
+    try:
+        if isinstance(k, bytes):
+            raw = k
+        elif k.startswith("base64:"):
+            text = k[7:]
+            if not _B64.fullmatch(text):
+                raise ValueError("not canonical base64")
+            raw = base64.b64decode(text, validate=True)
+            if base64.b64encode(raw).decode("ascii") != text:
+                raise ValueError("not canonical base64")
+        elif k.startswith("hex:"):
+            if not _HEX.fullmatch(k[4:]):
+                raise ValueError("not hex")
+            raw = bytes.fromhex(k[4:])
+        else:
+            raw = k.encode("utf-8")
+    except ValueError as e:
+        raise HitlError("hitl.config_invalid", "The redaction key is not valid base64: or hex:") from e
+    if len(raw) < 32:
+        raise HitlError(
+            "hitl.config_invalid",
+            "The redaction key must be at least 32 bytes (VIEWPORT_HITL_REDACT_KEY: 64 hex chars as hex:..., "
+            "base64:..., or 32+ characters)",
+        )
+    return raw
 
 
 def _about(tool: str, call_id: str | None, scopes: Sequence[str] = ()) -> dict[str, Any]:
@@ -399,16 +435,15 @@ class Gate:
         self._redact: Callable[[Any, Action], Any] | None = None if redact is False else redact
         self._redact_default = redact is None
         self._redact_key_option = redact_key
-        rk = self._explicit_redact_key()
-        if rk is not None and len(rk.encode("utf-8") if isinstance(rk, str) else rk) < 16:
-            raise HitlError("hitl.gate_options", "redact_key must be at least 16 bytes")
-        self._redact_keys: dict[str, bytes] = {}
+        self._redact_keys: dict[str, tuple[bytes, float]] = {}
+        self._master_key: bytes | None = None
         self._tainted_scopes: set[str] = set()
         """Scopes whose invariant history was lost in this process (R4)."""
         self._process_redact_key: bytes | None = None
         self._deny_message = deny_message
         self._on_error = on_error
         self._logger = logger or _log
+        self._redact_mode = self._decide_redact_mode()
         self._sink = sink
         self._context = dict(context or {})
         self._tenant = tenant
@@ -520,6 +555,45 @@ class Gate:
                     tenant=tenant if tenant and tenant != "-" else None,
                 )
             )
+
+    async def clear_pending_history(
+        self,
+        execution_key: str,
+        *,
+        by: str,
+        tenant: str | None = None,
+        scopes: Sequence[str] | None = None,
+    ) -> int:
+        """Operator remedy for write-ahead history that stays pending (an execution whose settle never finalized it,
+        or an orphan whose execution record was never written): finalize its entries as ``ok: false, abandoned: true``
+        and write an ``operator_action`` receipt (``history.clear_pending``). Until then pending entries stay
+        conservative. Scopes come from the execution record, or ``scopes`` for an orphan. Returns how many entries
+        changed. Another tenant's key is ``HitlError("hitl.unknown_execution")``."""
+        env = self._env()
+        ex = await env.store.get_execution(execution_key)
+        if ex is not None and ex.action.tenant != tenant:
+            raise HitlError("hitl.unknown_execution", f"No execution {execution_key}")
+        found = scopes if scopes is not None else (ex.history.scopes if ex is not None and ex.history else None)
+        if found is None:
+            raise HitlError("hitl.unknown_execution", f"No execution {execution_key}; pass its scopes")
+        update = getattr(env.store, "update_history", None)
+        if update is None:
+            raise HitlError("hitl.store_unsupported", f'store "{env.store.name}" cannot update history')
+        changed = 0
+        for scope in found:
+            entry_id = f"wal:{execution_key}:{scope}"
+            entry = next((e for e in await env.store.read_history(scope) if e.id == entry_id), None)
+            if entry is None or entry.event.get("pending") is not True:
+                continue
+            event = {k: v for k, v in entry.event.items() if k != "pending"}
+            if await update(entry_id, {**event, "ok": False, "abandoned": True}):
+                changed += 1
+        who = tenant if tenant is not None else (ex.action.tenant if ex is not None else None)
+        if env.receipts is not None:
+            await env.receipts.append(
+                operator_action_entry(action="history.clear_pending", target=execution_key, by=by, tenant=who or None)
+            )
+        return changed
 
     @property
     def clock(self) -> Clock:
@@ -1213,56 +1287,89 @@ class Gate:
             else os.environ.get("VIEWPORT_HITL_REDACT_KEY") or None
         )
 
-    async def _redact_key_for(self, env: _Env, tenant: str | None) -> bytes | str:
-        """The key for redaction markers (R1), stable across processes. In order: the explicit ``redact_key`` option or
-        ``VIEWPORT_HITL_REDACT_KEY`` (recommended for production, from a secret manager); a key kept in the store per
-        tenant (``redact:<tenant or "">``, created once by put-if-absent); for a store without secret support (or
-        read-only), a random key for this gate, with a warning. The key never appears in receipts, events, logs or
-        deliveries."""
+    def _decide_redact_mode(self) -> Literal["custom", "master", "store", "process"]:
+        """How the default redactor gets its key (R1, F2). An explicit master key (``redact_key`` /
+        ``VIEWPORT_HITL_REDACT_KEY``) derives a key per tenant with no storage; ``redact_key="store"`` opts into a key
+        persisted per tenant in the store (development only: store readers could brute-force masked values); a memory
+        store without a key uses a random key per gate. A shared store with no key and no opt-in is a configuration
+        error: no silent fallback in production."""
         if not self._redact_default:
-            return "unused"
+            return "custom"
+        rk = self._explicit_redact_key()
+        if self._redact_key_option is None and os.environ.get("VIEWPORT_HITL_REDACT_KEY") == "store":
+            raise HitlError(
+                "hitl.config_invalid",
+                'VIEWPORT_HITL_REDACT_KEY=store is refused: store mode must be chosen in code (redact_key="store")',
+            )
+        if rk == "store":
+            self._logger.warning(
+                "redact_key store: set VIEWPORT_HITL_REDACT_KEY in production; store readers can brute-force masked "
+                "values"
+            )
+            return "store"
+        if rk is not None:
+            self._master_key = _decode_master_key(rk)
+            return "master"
+        if getattr(self._store, "get_secret", None) is not None and self._store.name != "memory":
+            raise HitlError(
+                "hitl.config_invalid",
+                f'The default redactor needs a key with a shared store ("{self._store.name}"): set '
+                'VIEWPORT_HITL_REDACT_KEY (from a secret manager) or redact_key, or pass redact_key="store" for '
+                "development",
+            )
+        return "process"
+
+    @staticmethod
+    def _tenant_tag(tenant: str | None) -> str:
+        """The tenant tag in derived and stored key names: ``t:<tenant>``, or ``none`` without a tenant."""
+        return "none" if tenant is None else f"t:{tenant}"
+
+    async def _redact_key_for(self, env: _Env, tenant: str | None) -> bytes | str:
+        """The redaction key for one tenant. Never logged, persisted (except in store mode), sent or recorded."""
+        tag = self._tenant_tag(tenant)
+        now = time.monotonic()
+        cached = self._redact_keys.get(tag)
+        if cached is not None and cached[1] > now:
+            return cached[0]
         explicit = self._explicit_redact_key()
-        if explicit is not None:
-            return explicit
-        name = f"redact:{tenant or ''}"
-        cached = self._redact_keys.get(name)
-        if cached is not None:
-            return cached
+        # A custom redactor still masks declared secrets: with the explicit key when one is set, else a process key.
+        if self._redact_mode == "master" or (
+            self._redact_mode == "custom" and explicit is not None and explicit != "store"
+        ):
+            if self._master_key is None:
+                self._master_key = _decode_master_key(cast("bytes | str", explicit))
+            key = derive_redact_key(self._master_key, tenant)
+            self._redact_keys[tag] = (key, math.inf)
+            return key
         store = env.store
         get = getattr(store, "get_secret", None)
         put_if_absent = getattr(store, "put_secret_if_absent", None)
-        if get is not None and put_if_absent is not None and getattr(store, "readonly", False) is not True:
-            try:
-                got = await get(name)
-                if got is None:
-                    got = await put_if_absent(name, base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
-                key = base64.b64decode(cast("str", got))
-                self._redact_keys[name] = key
-                return key
-            except Exception as e:
-                self._logger.warning(
-                    "could not read or create the stored redaction key; using a key for this gate (%s)",
-                    _error_type(e),
-                )
-        elif self._process_redact_key is None:
-            self._logger.warning("the store keeps no redaction key: markers differ across processes; set redact_key")
+        if self._redact_mode == "store" and get is not None and put_if_absent is not None:
+            name = f"redact:{tag}"
+            got = await get(name)
+            if got is None:
+                got = await put_if_absent(name, base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
+            key = base64.b64decode(cast("str", got))
+            # Re-read after a minute so a rotation in another process reaches this one.
+            self._redact_keys[tag] = (key, now + 60)
+            return key
         if self._process_redact_key is None:
             self._process_redact_key = secrets.token_bytes(32)
         return self._process_redact_key
 
     async def rotate_redact_key(self, tenant: str | None = None) -> None:
-        """Replace the stored redaction key for a tenant (explicit rotation only). Markers written before keep their old
-        form. Not available with an explicit ``redact_key`` (rotate it in your secret manager)."""
-        if self._explicit_redact_key() is not None:
-            raise HitlError("hitl.redact_key", "The redaction key is explicit (redact_key or VIEWPORT_HITL_REDACT_KEY)")
+        """Replace the stored redaction key for a tenant (``redact_key="store"`` only; explicit rotation). Markers
+        written before keep their old form; other processes pick the new key up within a minute."""
+        if self._redact_mode != "store":
+            raise HitlError("hitl.redact_key", 'Only a stored redaction key (redact_key="store") can be rotated here')
         store = self._env().store
         put = getattr(store, "put_secret", None)
         if put is None:
             raise HitlError("hitl.redact_key", f'store "{store.name}" keeps no secrets')
-        name = f"redact:{tenant or ''}"
+        tag = self._tenant_tag(tenant)
         key = secrets.token_bytes(32)
-        await put(name, base64.b64encode(key).decode("ascii"))
-        self._redact_keys[name] = key
+        await put(f"redact:{tag}", base64.b64encode(key).decode("ascii"))
+        self._redact_keys[tag] = (key, time.monotonic() + 60)
 
     def _new_approval(
         self,
@@ -1276,7 +1383,9 @@ class Gate:
     ) -> Approval:
         now = env.clock.now()
         tp = opts.span.traceparent()
-        shown, redacted = self._redact_args(action, frozen.args.digest, redact_key, opts.input_schema)
+        shown, redacted = self._redact_args(
+            action, frozen.args.digest, redact_key, opts.input_schema, env.policy.secret_paths(action.tool)
+        )
         return Approval(
             id=self._ids.next("apr"),
             idempotency_key=key,
@@ -1309,17 +1418,29 @@ class Gate:
         )
 
     def _redact_args(
-        self, action: Action, args_digest: str, redact_key: bytes | str, input_schema: Mapping[str, Any] | None = None
+        self,
+        action: Action,
+        args_digest: str,
+        redact_key: bytes | str,
+        input_schema: Mapping[str, Any] | None = None,
+        secret_paths: Sequence[str] = (),
     ) -> tuple[Any, bool]:
         """The args to store and show, and whether the redact hook changed them (compared by JCS digest)."""
+        # ``redact=False`` turns all redaction off explicitly.
         if self._redact is None and not self._redact_default:
             return action.args, False
+
+        def mark(v: str) -> str:
+            return redaction_marker(v, redact_key)
+
         try:
-            frozen_args = freeze_args(action.args).args
+            # The guarantee first: declared secrets (schema annotations, policy secrets:) are masked in every shape.
+            masked = mask_declared(freeze_args(action.args).args, mark, input_schema=input_schema, paths=secret_paths)
             args = (
-                self._redact(frozen_args, action)
+                # A custom function sees the declared masking and cannot undo it: the gate re-applies it after.
+                mask_declared(self._redact(masked, action), mark, input_schema=input_schema, paths=secret_paths)
                 if self._redact is not None
-                else redact_secrets(frozen_args, redact_key, input_schema=input_schema)
+                else redact_secrets(masked, redact_key, input_schema=input_schema)
             )
         except Exception:
             self._logger.warning("redact raised; args are withheld", exc_info=True)
@@ -1871,6 +1992,32 @@ class Gate:
             ),
             history=ExecutionHistory(scopes=tuple(history[0]), event=history[1]) if history is not None else None,
         )
+        # F3: write-ahead history while the store is up: a pending entry per scope, finalized at settle. Written before
+        # the execution record, which remembers whether it landed (wal); if not, settle appends instead (and a lost
+        # append taints the scope).
+        if execution.history is not None and env.policy.invariants:
+            h = execution.history
+            o = self._invariant_options
+            landed = True
+            for scope in h.scopes:
+                try:
+                    await env.store.append_history(
+                        HistoryEntry(
+                            id=f"wal:{execution.key}:{scope}",
+                            scope=scope,
+                            at=env.clock.now(),
+                            event={**h.event, "pending": True, "execution_key": execution.key},
+                        ),
+                        now=env.clock.now(),
+                        retention_ms=parse_duration(o.retention) if o.retention is not None else None,
+                        max_entries=o.max_entries,
+                    )
+                except Exception as e:
+                    landed = False
+                    self._logger.warning("write-ahead history failed; it is appended at settle (%s)", _error_type(e))
+                    break
+            if landed:
+                execution = execution.model_copy(update={"wal": True})
         try:
             put = await env.store.put_execution(execution, lease_ms=self._execution_lease_ms)
         except Exception as e:
@@ -2050,14 +2197,29 @@ class Gate:
                 except Exception as e:
                     last = e
             # R4: the scopes it was for are tainted, so their invariants deny until an operator clears them.
-            taint = getattr(env.store, "taint", None)
-            for scope in about.get("scopes", ()):
+            scopes = list(about.get("scopes", ()))
+            for scope in scopes:
                 self._tainted_scopes.add(scope)
-                if taint is not None:
-                    try:
-                        await taint(scope, "hitl.history_lost")
-                    except Exception as e:
-                        self._logger.warning("could not record a history taint in the store (%s)", _error_type(e))
+            taint = getattr(env.store, "taint", None)
+            if taint is not None:
+                # F3: the taint must reach the store for other processes; the same outage may block it, so retry with
+                # backoff on the clock (1 s doubling to 60 s, 12 attempts) until it lands.
+                async def record_taint() -> None:
+                    wait = 1000.0
+                    for _ in range(12):
+                        try:
+                            for scope in scopes:
+                                await taint(scope, "hitl.history_lost")
+                            return
+                        except Exception as e:
+                            self._logger.warning(
+                                "could not record a history taint in the store; retrying (%s)", _error_type(e)
+                            )
+                        with contextlib.suppress(Exception):
+                            await sleep_on(env.clock, wait)
+                        wait = min(wait * 2, 60_000.0)
+
+                self._track(record_taint())
             err = HitlError(
                 "hitl.history_lost", "Invariant history for an action was lost after retries", details=dict(about)
             )
@@ -2070,6 +2232,25 @@ class Gate:
                 emit(cast("Any", event), sink=self._sink)
 
         self._track(retry())
+
+    async def _finalize_history(self, env: _Env, ex: Execution, ok: bool) -> bool:
+        """F3: finalize the execution's write-ahead entries in place. True when every scope's entry was finalized;
+        False when any was missing (it is appended instead). A store error leaves them pending, which stays
+        conservative."""
+        h = ex.history
+        update = getattr(env.store, "update_history", None)
+        if h is None or update is None or ex.wal is not True:
+            return False
+        event = {**h.event, "ok": ok}
+        try:
+            for scope in h.scopes:
+                if not await update(f"wal:{ex.key}:{scope}", event):
+                    return False
+        except Exception as e:
+            self._logger.warning(
+                "could not finalize write-ahead history; it stays pending (conservative) (%s)", _error_type(e)
+            )
+        return True
 
     async def _release_all(self, env: _Env, ids: Sequence[str]) -> None:
         for rid in ids:
@@ -2254,7 +2435,9 @@ class Gate:
                     await env.store.release(rid)
             except Exception:
                 self._logger.warning("limit reservation could not be settled; it expires on its own", exc_info=True)
-        if ex.history is not None:
+        if ex.history is not None and await self._finalize_history(env, ex, ok):
+            pass  # finalized in place
+        elif ex.history is not None:
             h = ex.history
             await self._remember(
                 env,
@@ -3217,6 +3400,12 @@ class SyncGate:
     ) -> ExecutionSettled:
         """``gate.settle``: settle an execution by key from any process sharing the store (D1). Idempotent."""
         return run_sync(self._gate.settle(execution_key, ok=ok, error_type=error_type, tenant=tenant))
+
+    def clear_pending_history(
+        self, execution_key: str, *, by: str, tenant: str | None = None, scopes: Sequence[str] | None = None
+    ) -> int:
+        """``gate.clear_pending_history``: finalize stuck pending history as abandoned (operator action)."""
+        return run_sync(self._gate.clear_pending_history(execution_key, by=by, tenant=tenant, scopes=scopes))
 
     def clear_history_taint(self, scope: str, *, by: str) -> None:
         """``gate.clear_history_taint``: an operator clears a lost-history taint (R4)."""

@@ -534,3 +534,52 @@ async def test_a_waiting_hook_denies_with_hook_timeout_ten_seconds_before_its_ti
     out = decision(await task)
     assert out["permissionDecision"] == "deny"
     assert "hitl.hook_timeout" in out["permissionDecisionReason"]
+
+
+# ---------------------------------------------------------------- tickets carry their session (review round 4)
+
+
+async def test_identical_calls_from_two_sessions_are_refused_by_an_unbound_server(world: World) -> None:
+    pre, _, _ = hook_fns(cas.hooks(world.gate, only="mcp__payments__*"))
+    refund = world.refund()
+    args = {"order_id": "A-1", "amount": 20}
+    for tuid, session in (("t-a", "s-a"), ("t-b", "s-b")):
+        out = decision(await pre(pre_input(REFUND, args, tuid, session), tuid, CTX))
+        assert out["permissionDecision"] == "allow"
+    result = await world.handler(refund, args)
+    assert result["is_error"] is True
+    assert "hitl.ticket_ambiguous" in result["content"][0]["text"]
+    assert world.ran == []
+
+
+async def test_a_server_bound_to_a_session_takes_only_its_sessions_ticket(world: World) -> None:
+    pre, _, _ = hook_fns(cas.hooks(world.gate, only="mcp__payments__*"))
+    [for_a] = cas.tools(world.gate, [world.refund_def], server="payments", session="s-a")
+    [for_b] = cas.tools(world.gate, [world.refund_def], server="payments", session="s-b")
+    args = {"order_id": "A-1", "amount": 20}
+    await pre(pre_input(REFUND, args, "t-a", "s-a"), "t-a", CTX)
+    assert (await world.handler(for_b, args))["is_error"] is True  # s-b has no ticket yet
+    await pre(pre_input(REFUND, args, "t-b", "s-b"), "t-b", CTX)
+    assert (await world.handler(for_a, args)) == {"content": [{"type": "text", "text": "refunded"}]}
+    assert (await world.handler(for_b, args)) == {"content": [{"type": "text", "text": "refunded"}]}
+    assert len(world.ran) == 2
+    # Each session's ticket was used once: a replay in either finds none.
+    assert (await world.handler(for_a, args))["is_error"] is True
+    # Re-wrapping for another session wraps the original handler, not the bound wrapper.
+    [again] = cas.tools(world.gate, [for_a], server="payments", session="s-c")
+    assert again is not for_a
+
+
+async def test_a_bound_server_never_takes_a_session_less_ticket(world: World) -> None:
+    """Review round 5: tickets from can_use_tool carry no session, so only an unbound server takes them."""
+    allow = cas.can_use_tool(world.gate)
+    cas.hooks(world.gate, only="mcp__payments__*")  # the tool is covered, so a call without a ticket is refused
+    [bound] = cas.tools(world.gate, [world.refund_def], server="payments", session="s-a")
+    [unbound] = cas.tools(world.gate, [world.refund_def], server="payments")
+    args = {"order_id": "A-1", "amount": 20}
+    res = await allow(REFUND, args, permission_context("t-x"))
+    assert isinstance(res, PermissionResultAllow)
+    assert (await world.handler(bound, args))["is_error"] is True
+    assert world.ran == []
+    assert (await world.handler(unbound, args)) == {"content": [{"type": "text", "text": "refunded"}]}
+    assert world.ran == [args]

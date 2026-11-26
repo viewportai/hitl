@@ -36,6 +36,7 @@ gate = hitl.Gate(
     # denied (hitl.policy_unavailable); the others are unaffected.
     policy_resolver=lambda tenant: POLICIES / f"{tenant}.yaml",
     store=hitl.sqlite(DB),
+    redact_key="store",  # development only: production sets VIEWPORT_HITL_REDACT_KEY from a secret manager
     receipts=True,  # one hash chain per tenant, in the store
     channels=[desk],
     clock=FakeClock("2026-11-25T10:00:00Z"),

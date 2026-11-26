@@ -107,6 +107,7 @@ HOOK_ANSWER_MARGIN_S: Final = 10
 """A waiting hook answers this many seconds before its timeout (N8)."""
 
 _WRAPPED: Final = "__viewport_hitl_claude__"
+_ORIGINAL: Final = "__viewport_hitl_claude_original__"
 
 
 class ActionFields(TypedDict, total=False):
@@ -180,14 +181,36 @@ def _issue_ticket(state: _State, tool: str, args: object, ticket: _Ticket) -> No
         state.tickets.setdefault(key, []).append(ticket)
 
 
-def _take_ticket(state: _State, tool: str, args: object) -> _Ticket | None:
+_UNBOUND: Final = object()
+"""``tools()`` without ``session=``: the handler's session is unknown."""
+
+
+def _take_ticket(state: _State, tool: str, args: object, session: object = _UNBOUND) -> _Ticket | None:
+    """The ticket for this call. Tickets are keyed by tool and args digest and carry the session that issued them.
+    A server bound to a session (``tools(..., session=...)``) takes only the oldest ticket of its own session;
+    session-less tickets (issued by ``can_use_tool``) are taken only by unbound servers. An unbound server cannot
+    tell sessions apart, so it takes a ticket only when every ticket waiting for this key comes from one session;
+    otherwise it refuses with
+    ``HitlError("hitl.ticket_ambiguous")`` and takes nothing, so one session never runs on another's approval."""
     key = _ticket_key(tool, args)
     if key is None:
         return None
     queue = state.tickets.get(key)
     if not queue:
         return None
-    ticket = queue.pop(0)
+    if session is _UNBOUND:
+        if len({t.session_id for t in queue}) > 1:
+            raise HitlError(
+                "hitl.ticket_ambiguous",
+                "Identical calls from several sessions are waiting; bind each session's server with "
+                "tools(..., session=...)",
+            )
+        i = 0
+    else:
+        i = next((n for n, t in enumerate(queue) if t.session_id == session), -1)
+        if i < 0:
+            return None
+    ticket = queue.pop(i)
     if not queue:
         del state.tickets[key]
     return ticket
@@ -562,12 +585,18 @@ def tools(
     *,
     server: str,
     action: ActionFn | None = None,
+    session: str | None = None,
 ) -> list[SdkMcpTool[Any]]:
     """Wrap SDK MCP tool handlers (from ``@tool``) with execution-time verification: right before a handler runs, the
     args it received must digest to the action the hook (or ``can_use_tool``) approved, and the approval is consumed
     (single use, current policy, limits). The SDK gives handlers no tool use id, so the hook hands the wrapper a
     ticket keyed by tool name and args digest; with ``hooks()`` covering the tool, a call without a matching ticket is
     refused. Without hooks, the call is authorized here in wait mode, so the handler is never ungated.
+
+    Tickets carry the session that issued them. The SDK does not tell a handler its session, so when identical calls
+    from several sessions wait at once an unbound server refuses (``hitl.ticket_ambiguous``) instead of guessing.
+    Hosts that build one SDK MCP server per session pass ``session=<session id>`` to bind it to that session's
+    tickets.
 
     ``server`` is the name passed to ``create_sdk_mcp_server``: calls are gated as ``mcp__<server>__<tool>``."""
     if not isinstance(server, str) or not server:  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -577,19 +606,23 @@ def tools(
     for d in tools:
         name = f"mcp__{server}__{d.name}"
         state.wrapped.add(name)
-        if getattr(d, _WRAPPED, None) is gate:
+        marker = getattr(d, _WRAPPED, None)
+        if marker == (gate, session):
             out.append(d)
             continue
-        out.append(_wrap_tool(gate, state, d, name, action))
+        original = getattr(d, _ORIGINAL, d) if marker is not None and marker[0] is gate else d
+        out.append(_wrap_tool(gate, state, original, name, action, session))
     return out
 
 
-def _wrap_tool(gate: Gate, state: _State, d: SdkMcpTool[Any], name: str, action: ActionFn | None) -> SdkMcpTool[Any]:
+def _wrap_tool(
+    gate: Gate, state: _State, d: SdkMcpTool[Any], name: str, action: ActionFn | None, session: str | None
+) -> SdkMcpTool[Any]:
     inner: Callable[[Any], Awaitable[dict[str, Any]]] = d.handler
 
     async def handler(args: Any) -> dict[str, Any]:  # noqa: ANN401 - the SDK passes the validated arguments
         try:
-            ticket = _take_ticket(state, name, args)
+            ticket = _take_ticket(state, name, args, _UNBOUND if session is None else session)
             # PreToolUse covers this tool, so an approved call always has a ticket for exactly these args. None means
             # the args changed after approval (or the call skipped the hook): refuse rather than ask again.
             if ticket is None and any(test(name) for test in state.covers):
@@ -627,7 +660,8 @@ def _wrap_tool(gate: Gate, state: _State, d: SdkMcpTool[Any], name: str, action:
         return result
 
     wrapped = dataclasses.replace(d, handler=handler)
-    object.__setattr__(wrapped, _WRAPPED, gate)
+    object.__setattr__(wrapped, _WRAPPED, (gate, session))
+    object.__setattr__(wrapped, _ORIGINAL, d)
     return wrapped
 
 

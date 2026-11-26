@@ -158,6 +158,11 @@ export interface HistoryAppendOptions {
 
 /** Per-scope event history for `after` invariants. Bounded by retention and a per-scope cap. */
 export interface HistoryStore {
+  /**
+   * Replace one entry's event in place (F3: a write-ahead `pending` entry is finalized at settle). Returns false when
+   * no entry has that id. Optional: without it the gate appends at settle instead.
+   */
+  updateHistory?(id: string, event: EventDoc): Promise<boolean>;
   /** Mark a scope's history as incomplete (R4: an append was lost). Optional; the gate also keeps it in process. */
   taint?(scope: string, reason: string): Promise<void>;
   /** Which of these scopes are tainted. */
@@ -194,6 +199,8 @@ export interface Execution {
   decision: DecisionRecord;
   /** What the `executed` receipt records. */
   action: { tool: string; call_id?: string; args_digest: string; actor_id?: string; tenant?: string };
+  /** True when the write-ahead `pending` history entries landed at consume (F3); settle finalizes them in place. */
+  wal?: boolean;
   /** Invariant history to append at settle: the scopes and the projected event (ok is added then). */
   history: { scopes: string[]; event: EventDoc } | null;
   [key: string]: unknown;

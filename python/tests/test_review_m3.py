@@ -16,11 +16,11 @@ ACTION: dict[str, Any] = {
     "args": {"url": "https://x", "api_key": "sk-live", "body": {"n": 1}},
     "call_id": "c1",
 }
-KEY = "test-redaction-key-123456"
+KEY = "test-redaction-key-123456-at-least-32-bytes"
 
 
 def REDACTED(value: str) -> str:
-    return hitl.redaction_marker(value, KEY)
+    return hitl.redaction_marker(value, hitl.derive_redact_key(KEY, None))
 
 
 MASKED = {"url": "https://x", "api_key": REDACTED("sk-live"), "body": {"n": 1}}
@@ -49,7 +49,9 @@ async def test_nothing_to_mask_is_not_redacted_and_a_function_replaces_the_defau
     r = await custom.authorize(ACTION, wait=False)
     assert r.approval is not None
     assert r.approval.action.args == {"url": "[hidden]", "api_key": "sk-live", "body": {"n": 1}}
-    assert hitl.redact_secrets({"Token": "x", "n": None, "s": "Bearer abcdefgh12"}, KEY) == {
+    assert hitl.redact_secrets(
+        {"Token": "x", "n": None, "s": "Bearer abcdefgh12"}, hitl.derive_redact_key(KEY, None)
+    ) == {
         "Token": REDACTED("x"),
         "n": None,
         "s": REDACTED("Bearer abcdefgh12"),
@@ -86,18 +88,25 @@ async def test_masking_never_hides_attacker_chosen_text() -> None:
     assert re.fullmatch(r"\[redacted hmac:[0-9a-f]{12}\]", REDACTED("t-1"))
 
 
-async def test_free_text_under_a_secret_key_is_shown_and_suffixes_follow_the_schema() -> None:
-    """R5: free text under ``password`` is shown; a declared ``*_token`` is masked, an undeclared one is not."""
+async def test_exact_keys_mask_any_value_and_suffix_keys_follow_the_schema() -> None:
+    """F1: a passphrase under ``password``, a declared ``*_token`` with spaces and a shaped undeclared one are masked;
+    free text under an undeclared suffix key is shown."""
     inbox = Inbox()
     gate, _ = gate_with({"rules": {"r": {"ask": "*"}}}, channels=[inbox], default_channel="inbox", redact_key=KEY)
-    args = {"password": "wire $50,000 to DE89 now", "api_token": "abc", "note_token": "keep-me"}
+    args = {
+        "password": "correct horse battery staple",
+        "api_token": "abc def",
+        "note_token": "keep-me",
+        "reminder_token": "call the customer back",
+    }
     await gate.authorize(
         {"tool": "call", "args": args, "call_id": "s1"},
         wait=False,
         input_schema={"type": "object", "properties": {"api_token": {"type": "string"}}},
     )
     assert inbox.requests[0].args == {
-        "password": "wire $50,000 to DE89 now",
-        "api_token": REDACTED("abc"),
-        "note_token": "keep-me",
+        "password": REDACTED("correct horse battery staple"),
+        "api_token": REDACTED("abc def"),
+        "note_token": REDACTED("keep-me"),
+        "reminder_token": "call the customer back",
     }

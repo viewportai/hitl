@@ -15,6 +15,7 @@ import {
   type PolicyDocument,
   type PolicyTest,
   type Rule,
+  type SecretDeclaration,
 } from "./normalize.js";
 
 /** What a gate accepts as a policy: a path, a folder, a list of either, an inline document, shorthand, or a Policy. */
@@ -45,6 +46,8 @@ export class Policy {
   readonly risk: readonly string[];
   readonly tests: readonly PolicyTest[];
   readonly invariants: readonly CompiledInvariant[];
+  /** Declared secrets (`secrets:`), unioned across files. */
+  readonly secrets: readonly SecretDeclaration[];
   readonly digest: string;
   readonly boundPaths: readonly string[];
   readonly files: readonly string[];
@@ -59,6 +62,7 @@ export class Policy {
     this.risk = merged.risk;
     this.tests = merged.tests;
     this.invariants = merged.invariants;
+    this.secrets = merged.secrets;
     this.digest = merged.digest;
     this.boundPaths = merged.boundPaths;
     this.files = merged.files;
@@ -117,6 +121,11 @@ export class Policy {
     if (typeof input === "string" || Array.isArray(input)) return Policy.load(input as string | string[], options);
     if (isPlainObject(input)) return Policy.fromObject(input, options);
     throw new HitlError("hitl.policy_input", "expected a policy path, a list of paths, an inline policy or a Policy");
+  }
+
+  /** The JSONPaths (over the Action document) this policy declares secret for `tool`. */
+  secretPaths(tool: string): string[] {
+    return [...new Set(this.secrets.filter((d) => d.toolMatcher.match(tool).passed).flatMap((d) => d.paths))];
   }
 
   /** Pure, synchronous evaluation with the facts given (no IO). */

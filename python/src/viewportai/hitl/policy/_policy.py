@@ -26,6 +26,7 @@ from ._normalize import (
 
 if TYPE_CHECKING:
     from ..invariants._compiled import CompiledInvariant
+    from ._normalize import SecretDeclaration
 
 PolicyInput: TypeAlias = "str | Path | Sequence[str | Path] | Mapping[str, Any] | Policy"
 """A path, a folder, a list of either, an inline document, shorthand, or a ``Policy``."""
@@ -213,6 +214,19 @@ class Policy:
     @property
     def files(self) -> tuple[str, ...]:
         return self._merged.files
+
+    @property
+    def secrets(self) -> tuple[SecretDeclaration, ...]:
+        """Declared secrets (``secrets:``), unioned across files."""
+        return self._merged.secrets
+
+    def secret_paths(self, tool: str) -> list[str]:
+        """The JSONPaths (over the Action document) this policy declares secret for ``tool``."""
+        out: list[str] = []
+        for d in self._merged.secrets:
+            if d.tool_matcher.match(tool).passed:
+                out.extend(p for p in d.paths if p not in out)
+        return out
 
     def evaluate(
         self,

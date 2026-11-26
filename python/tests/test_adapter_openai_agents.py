@@ -395,3 +395,15 @@ async def test_a_scope_or_an_action_hook_is_required(world: World) -> None:
     with pytest.raises(hitl.HitlError) as q:
         await oa.resume(world.agent([]), "{}", gate=world.gate)
     assert q.value.code == "hitl.scope_required"
+
+
+async def test_resume_never_mints_approvals_for_a_state_this_store_never_asked_for(world: World) -> None:
+    """Review round 4: a forged or foreign state is refused and nobody is asked."""
+    agent = world.agent([fn_call("issue_refund", {"order_id": "A-1", "amount": 900})])
+    paused = await oa.run(agent, "refund", gate=world.gate, wait=False, scope=SCOPE)
+    assert isinstance(paused, oa.Suspended)
+    other = World()
+    out = await oa.resume(other.agent([]), paused.state.to_string(), gate=other.gate, wait=False, scope=SCOPE)
+    assert not oa.is_suspended(out)
+    assert other.inbox.requests == []
+    assert other.ran == []

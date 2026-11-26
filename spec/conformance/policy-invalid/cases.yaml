@@ -43,3 +43,6 @@ cases:
     policy: { rules: {} }
     overlays: { acme: { approvers: { a: { channel: inbox, on_timeout: allow } }, rules: { r: { ask: x, approver: a } } } }
     issues: [{ path: approvers.a.on_timeout, code: overlay_on_timeout_allow }]
+  - name: a declared secret path must be a JSONPath over the action
+    policy: { rules: { r: { ask: pay } }, secrets: { pay: ["$.args.card.number", "args.cvv", "$.args[?bad]"] } }
+    issues: [{ path: "secrets.pay[1]", code: path_invalid }, { path: "secrets.pay[2]", code: path_invalid }]

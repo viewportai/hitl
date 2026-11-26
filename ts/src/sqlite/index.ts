@@ -8,6 +8,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { newId } from "@viewportai/core";
 import { HitlError } from "../errors.js";
+import type { EventDoc } from "../invariants/schema.js";
 import type { Receipt } from "../receipts/chain.js";
 import type {
   ApprovalQuery,
@@ -431,6 +432,16 @@ export class SqliteStore implements HitlStore {
     return this.usageIn(await this.conn(), key, windowMs, now);
   }
 
+  async updateHistory(id: string, event: EventDoc): Promise<boolean> {
+    this.writable();
+    const db = await this.conn();
+    const row = this.st(db, "SELECT doc FROM hitl_history WHERE id = ?").get(id);
+    if (!row) return false;
+    const entry = { ...parse<HistoryEntry>(row), event };
+    this.st(db, "UPDATE hitl_history SET doc = ? WHERE id = ?").run(JSON.stringify(entry), id);
+    return true;
+  }
+
   // ---------------------------------------------------------------- history taints (R4)
 
   async taint(scope: string, reason: string): Promise<void> {
@@ -457,6 +468,7 @@ export class SqliteStore implements HitlStore {
   // ---------------------------------------------------------------- secrets
 
   async getSecret(name: string): Promise<string | null> {
+    this.writable(); // F2: a read-only reader never sees a secret
     const row = this.st(await this.conn(), "SELECT value FROM hitl_secrets WHERE name = ?").get(name) as
       | { value: string }
       | undefined;

@@ -314,16 +314,24 @@ async def _settle_interruptions(
     opts: _Options,
     *,
     wait: bool,
+    create: bool = True,
 ) -> list[Approval]:
     """Decide every pending interruption from the gate's store: approve what the gate granted, reject the rest with
-    the gate's message. Returns the approvals still pending (suspend mode only)."""
+    the gate's message. Returns the approvals still pending (suspend mode only). With ``create=False`` (resume) an
+    item whose call has no approval in the store is refused instead of asked."""
     pending: list[Approval] = []
     context: RunContextWrapper[Any] | None = state._context  # pyright: ignore[reportPrivateUsage]
     for item in interruptions:
         call = _item_call(item, context)
         try:
+            # A resumed state is client data: it may only redeem approvals that exist, never mint new requests.
             auth = await gate.authorize(
-                opts.action_of(call), wait=wait, adapter=ADAPTER, scope=opts.scope_of(call), consume=False
+                opts.action_of(call),
+                wait=wait,
+                adapter=ADAPTER,
+                scope=opts.scope_of(call),
+                consume=False,
+                create=create,
             )
         except Exception as e:
             state.reject(item, rejection_message=_fail_text(e))
@@ -419,7 +427,7 @@ async def resume(
         if context_override is not None
         else await RunState.from_string(agent, state)
     )
-    pending = await _settle_interruptions(gate, restored, restored.get_interruptions(), opts, wait=wait)
+    pending = await _settle_interruptions(gate, restored, restored.get_interruptions(), opts, wait=wait, create=False)
     if pending:
         # Still waiting: hand back the (re-decided) state without running the model.
         return Suspended(state=restored, approvals=tuple(pending))

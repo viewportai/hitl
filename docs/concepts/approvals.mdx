@@ -110,21 +110,45 @@ the policy evaluates it, and the tool runs with exactly the edited arguments, ne
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit</include>
 
-Secrets are masked by default before anything is stored or delivered: values under keys such as `password`,
-`token`, `api_key`, `authorization`, `cookie`, `session`, `x-api-key` or any key ending in `_password`, `_secret` or
-`_token` (any case, `-` and `_` alike), strings that are entirely a credential (`Bearer <token>`, `sk-...`, `ghp_...`,
-`AKIA...`, a JWT, a private key block), and the password in a URL like `https://user:pass@host`. A masked value reads
-`[redacted hmac:<12 hex>]`, an HMAC under the gate's redaction key, so approvers can tell values apart and see
-that something was hidden, while nobody without the key can guess a short secret from it. The key is, in order: the
-`redact_key` / `redactKey` option or `VIEWPORT_HITL_REDACT_KEY` (at least 16 bytes; pass one from a secret manager in
-production), else a key the store keeps per tenant (`hitl_secrets`, created once), else a random key per gate.
-Anyone who can read `hitl_secrets` could brute-force low-entropy masked values, which is why production should pass
-an explicit key. `rotate_redact_key` / `rotateRedactKey(tenant)` replaces a stored key; markers written before keep
-their old form. Markers never affect digests: approvals bind the unredacted args. Free text is
-never masked, even when it contains something token-like or sits under a secret-looking key (only a value with no
-whitespace, at most 512 characters, or a number or boolean is masked there): an approver always sees the command or
-account an agent chose. When the tool has an input schema, suffix matches (`*_token`) apply only to keys it declares. Digests still cover the real args. Pass your own `redact` function to replace the default, or
-`redact=False` / `redact: false` to opt out.
+**Declared secrets are always masked.** This is the guarantee: declare a field secret and it is masked in every
+channel delivery and every persisted approval, whatever its shape (scalars by value, objects and arrays whole).
+Declare it in the tool's input schema (`"x-viewport-secret": true`; `"writeOnly": true` and `"format": "password"`
+count too, at any depth) or in the policy with a top-level `secrets:` mapping tool patterns to JSONPaths over the
+action, for example `secrets: { "payments_*": ["$.args.card.number", "$.args.cvv", "$.args.headers[*].value"] }`
+(unioned across policy files; an invalid path is a load error). A custom `redact` function sees the declared masking
+and cannot undo it: the gate applies it again afterwards. Only `redact: false` turns redaction off.
+
+**Heuristics are defence in depth (best effort).** On top of declared secrets, the gate masks what looks secret. Keys are normalized before matching:
+camelCase and PascalCase are split (`accessToken`, `APIKey`), everything is lowercased, and any run of `-`, `.`,
+spaces or `_` becomes one `_` (`x.api.key`, `Api Key`):
+
+- Exact secret keys mask any value, spaces included; objects and arrays under them are walked, so a nested
+  `Authorization` header is masked too. The full list (after normalization): `access_token`, `api_key`, `apikey`, `auth_token`, `authorization`, `aws_secret_access_key`, `client_secret`, `cookie`, `cvc`, `cvv`, `db_password`, `encryption_key`, `id_token`, `master_key`, `otp`, `passcode`, `passphrase`, `passwd`, `password`, `pin`, `private_key`, `private_key_pem`, `proxy_authorization`, `refresh_token`, `secret`, `secret_key`, `security_token`, `session_token`, `set_cookie`, `signing_key`, `token`, `x_api_key`, `x_auth_token`.
+- Keys ending in `_password`, `_secret` or `_token` behave like exact keys when the tool's input schema declares them.
+  In a free-form map they mask only a secret-shaped string (no whitespace, at most 512 characters) and show anything
+  else, so text an agent wrote under such a key stays visible. Declare tool input schemas to get exact behaviour.
+- Secrets carried as data are treated as keys too: a `[name, value]` pair, a `{ name | key, value }` record (HAR
+  headers, Kubernetes-style env lists), and a `NAME=value` string (`DB_PASSWORD=hunter2` keeps `DB_PASSWORD=` and
+  masks the value).
+- Under any key, a string that is entirely a credential (`Bearer <token>`, `sk-...`, `ghp_...`, `AKIA...`, a JWT, a
+  private key block) is masked, and a URL like `https://user:pass@host` masks only its password. A string that merely
+  contains something token-like is shown: an approver always sees the command or account an agent chose.
+
+A masked value reads `[redacted hmac:<12 hex>]`, an HMAC under the gate's redaction key, so approvers can tell values
+apart without anyone being able to guess a short secret from it. Markers never affect digests: approvals bind the
+unredacted args.
+
+The redaction key. In production, set `VIEWPORT_HITL_REDACT_KEY` from a secret manager (at least 32 bytes: `hex:` plus 64 hex characters, `base64:...`, or a string of 32 or more characters), or pass
+`redact_key` / `redactKey`: the gate derives one key per tenant from it and stores nothing. With a shared store
+(SQLite, Postgres) and no key, the gate refuses to start (`hitl.config_invalid`) rather than fall back silently.
+For development, `redactKey: "store"` (in code only; the environment cannot choose it) keeps a per-tenant key in the store
+(`hitl_secrets`) and logs a warning: anyone who can read that table could brute-force low-entropy masked values.
+`rotate_redact_key` / `rotateRedactKey(tenant)` replaces a stored key (other processes pick it up within a minute;
+older markers keep their form). Markers are stable within a tenant by design, so approvers can tell equal values
+apart; the flip side is that someone who can trigger approval requests in a tenant can test guesses online, one visible
+approval request per guess. The in-memory store needs no key: it uses a random one for the process. A custom
+`redact` function, or `redact: false`, needs no key. Pass your own `redact` function to replace the default, or `redact=False` / `redact: false` to opt
+out.
 
 When the request shown to approvers was redacted (the gate's `redact` hook changed the args), the request carries
 `redacted: true` and edits are refused (`hitl.edits_redacted`, recorded on the receipt chain, the approval stays

@@ -284,6 +284,18 @@ class SqliteStore:
     async def _all(self, sql: str, params: tuple[Any, ...]) -> builtins.list[Any]:
         return await self._run(lambda db: db.execute(sql, params).fetchall())
 
+    async def update_history(self, entry_id: str, event: dict[str, Any]) -> bool:
+        def run(db: sqlite3.Connection) -> bool:
+            row = db.execute("SELECT doc FROM hitl_history WHERE id = ?", (entry_id,)).fetchone()
+            if not row:
+                return False
+            doc = json.loads(row[0])
+            doc["event"] = event
+            db.execute("UPDATE hitl_history SET doc = ? WHERE id = ?", (json.dumps(doc), entry_id))
+            return True
+
+        return await self._tx(run)
+
     # ---------------------------------------------------------------- history taints (R4)
 
     async def taint(self, scope: str, reason: str) -> None:
@@ -308,6 +320,8 @@ class SqliteStore:
     # ---------------------------------------------------------------- secrets
 
     async def get_secret(self, name: str) -> str | None:
+        """Refused on a read-only store (F2): dashboards and auditors never read secrets."""
+        self._writable()
         row = await self._one("SELECT value FROM hitl_secrets WHERE name = ?", (name,))
         return str(row[0]) if row else None
 

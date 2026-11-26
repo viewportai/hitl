@@ -412,3 +412,68 @@ describe("claude-agent-sdk hook timeout (review N8)", () => {
     });
   });
 });
+
+describe("claude-agent-sdk tickets carry their session (review round 4)", () => {
+  it("identical calls from two sessions are refused by an unbound server", async () => {
+    const { gate } = setup();
+    const { ran, run } = refundServer(gate);
+    const h = hooks(gate, { only: "mcp__payments__*" });
+    const args = { order_id: "A-1", amount: 20 };
+    for (const [tuid, session] of [
+      ["t-a", "s-a"],
+      ["t-b", "s-b"],
+    ] as const)
+      expect(await pre(h, preInput("mcp__payments__issue_refund", args, tuid, session))).toMatchObject({
+        permissionDecision: "allow",
+      });
+    const result = await run(args);
+    expect(result).toMatchObject({
+      isError: true,
+      content: [{ text: expect.stringMatching(/hitl\.ticket_ambiguous/) }],
+    });
+    expect(ran).toEqual([]);
+  });
+
+  it("a server bound to a session takes only its session's ticket", async () => {
+    const { gate } = setup();
+    const { ran, wrapped: w } = refundServer(gate);
+    const wrapped = w as NonNullable<typeof w>;
+    const h = hooks(gate, { only: "mcp__payments__*" });
+    const forA = tools(gate, [wrapped], { server: "payments", session: "s-a" })[0] as typeof wrapped;
+    const forB = tools(gate, [wrapped], { server: "payments", session: "s-b" })[0] as typeof wrapped;
+    const call = (t: typeof forA, a: unknown) => (t as typeof wrapped).handler(a as never, {});
+    const args = { order_id: "A-1", amount: 20 };
+    await pre(h, preInput("mcp__payments__issue_refund", args, "t-a", "s-a"));
+    expect(await call(forB, args)).toMatchObject({ isError: true });
+    await pre(h, preInput("mcp__payments__issue_refund", args, "t-b", "s-b"));
+    expect(await call(forA, args)).toMatchObject({ content: [{ text: "Refunded 20" }] });
+    expect(await call(forB, args)).toMatchObject({ content: [{ text: "Refunded 20" }] });
+    expect(ran).toHaveLength(2);
+    expect(await call(forA, args)).toMatchObject({ isError: true });
+    const [again] = tools(gate, [forA], { server: "payments", session: "s-c" });
+    expect(again).not.toBe(forA);
+    expect(tools(gate, [forA], { server: "payments", session: "s-a" })[0]).toBe(forA);
+  });
+});
+
+describe("claude-agent-sdk bound servers (review round 5)", () => {
+  it("a bound server never takes a session-less ticket", async () => {
+    const { gate } = setup();
+    const { ran, wrapped: w } = refundServer(gate);
+    const wrapped = w as NonNullable<typeof w>;
+    const allow = canUseTool(gate);
+    hooks(gate, { only: "mcp__payments__*" });
+    const bound = tools(gate, [wrapped], { server: "payments", session: "s-a" })[0] as typeof wrapped;
+    const args = { order_id: "A-1", amount: 20 };
+    const ctx = {
+      signal: new AbortController().signal,
+      toolUseID: "t-x",
+      requestId: "r1",
+    } as Parameters<CanUseTool>[2];
+    expect(await allow("mcp__payments__issue_refund", args, ctx)).toMatchObject({ behavior: "allow" });
+    expect(await bound.handler(args as never, {})).toMatchObject({ isError: true });
+    expect(ran).toEqual([]);
+    expect(await wrapped.handler(args as never, {})).toMatchObject({ content: [{ text: "Refunded 20" }] });
+    expect(ran).toEqual([args]);
+  });
+});

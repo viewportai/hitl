@@ -521,6 +521,13 @@ class PostgresStore:
         finally:
             listener.remove(approval_id, ev)
 
+    async def update_history(self, entry_id: str, event: dict[str, Any]) -> bool:
+        n = await self._exec(
+            f"UPDATE {self.tables['history']} SET doc = jsonb_set(doc, '{{event}}', %s::jsonb) WHERE id = %s",
+            (json.dumps(event), entry_id),
+        )
+        return n > 0
+
     # ---------------------------------------------------------------- history taints (R4)
 
     async def taint(self, scope: str, reason: str) -> None:
@@ -544,6 +551,8 @@ class PostgresStore:
     # ---------------------------------------------------------------- secrets
 
     async def get_secret(self, name: str) -> str | None:
+        """Refused on a read-only store (F2): dashboards and auditors never read secrets."""
+        self._writable()
         row = await self._one(f"SELECT value FROM {self.tables['secrets']} WHERE name = %s", (name,))
         return str(row[0]) if row else None
 

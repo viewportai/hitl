@@ -121,7 +121,10 @@ export function checkInvariants(
           },
         ]
       : [];
-    const found = [...history, ...self].some(
+    // F3: a write-ahead entry whose effect has not settled may or may not have happened: it counts for not_after
+    // (conservative) but never satisfies an after precondition.
+    const seen = inv.kind === "after" ? history.filter((e) => e.pending !== true) : history;
+    const found = [...seen, ...self].some(
       (e) =>
         inv.target?.test(e) === "pass" &&
         inv.same.every((p, i) => {

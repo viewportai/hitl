@@ -339,7 +339,7 @@ class Execution(Wire):
     """One consumed execution (DESIGN D1): what was granted under an execution key and how it settled."""
 
     _omit_none: ClassVar[frozenset[str]] = frozenset(
-        {"ok", "error_type", "settled_at", "owner", "lease_until", "reentrant", "held"}
+        {"ok", "error_type", "settled_at", "owner", "lease_until", "reentrant", "held", "wal"}
     )
 
     key: str
@@ -364,6 +364,8 @@ class Execution(Wire):
     decision: DecisionRecord
     """The decision that granted it, so a re-entry returns the same Authorization without re-evaluating."""
     action: ExecutionAction
+    wal: bool | None = None
+    """True when the write-ahead ``pending`` history entries landed at consume (F3); settle finalizes them in place."""
     history: ExecutionHistory | None = None
 
 

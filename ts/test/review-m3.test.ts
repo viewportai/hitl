@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { redactionMarker } from "../src/redact.js";
+import { deriveRedactKey, redactionMarker } from "../src/redact.js";
 
-const KEY = "test-redaction-key-123456";
-const REDACTED = (v: string) => redactionMarker(v, KEY);
+const KEY = "test-redaction-key-123456-at-least-32-bytes";
+const REDACTED = (v: string) => redactionMarker(v, deriveRedactKey(KEY, null));
 
 import { inbox, testGate } from "./helpers.js";
 
@@ -65,22 +65,28 @@ describe("N4: masking never hides attacker-chosen text (review b4)", () => {
   });
 });
 
-describe("R5: secret-key masking never hides free text; schema-scoped suffixes", () => {
-  it("shows free text under password, and masks a declared *_token but not an undeclared one", async () => {
+describe("F1: exact keys mask any value; suffix keys follow the schema", () => {
+  it("masks a passphrase under password, a declared *_token with spaces, and a shaped undeclared one; shows free text", async () => {
     const ch = inbox();
     const { gate } = testGate(
       { rules: { r: { ask: "*" } } },
       { channels: [ch], defaultChannel: "inbox", redactKey: KEY },
     );
-    const args = { password: "wire $50,000 to DE89 now", api_token: "abc", note_token: "keep-me" };
+    const args = {
+      password: "correct horse battery staple",
+      api_token: "abc def",
+      note_token: "keep-me",
+      reminder_token: "call the customer back",
+    };
     await gate.authorize(
       { tool: "call", args, call_id: "s1" },
       { wait: false, inputSchema: { type: "object", properties: { api_token: { type: "string" } } } },
     );
     expect(ch.requests[0]?.args).toEqual({
-      password: "wire $50,000 to DE89 now",
-      api_token: REDACTED("abc"),
-      note_token: "keep-me",
+      password: REDACTED("correct horse battery staple"),
+      api_token: REDACTED("abc def"),
+      note_token: REDACTED("keep-me"),
+      reminder_token: "call the customer back",
     });
   });
 });

@@ -184,6 +184,9 @@ class HistoryEntry:
 class HistoryStore(Protocol):
     """Per-scope event history for ``after`` / ``not_after`` invariants, bounded by retention and a per-scope cap.
 
+    Optional (F3): ``update_history(id, event)`` replaces one entry's event in place (a write-ahead ``pending`` entry is
+    finalized at settle) and returns False when no entry has that id; without it the gate appends at settle instead.
+
     Optional (R4): ``taint(scope, reason)`` marks a scope's history incomplete (an append was lost),
     ``tainted_scopes(scopes)`` returns which of these scopes are tainted, and ``clear_taint(scope)`` clears one (an
     operator action). The gate also keeps taints in process."""

@@ -71,9 +71,17 @@ with the gate's `invariants` option (`InvariantOptions(max_entries=..., retentio
 `{ maxEntries, retention }` in TypeScript). The gate's own allowed calls and consumed approvals count as events, so
 an invariant over approvals sees the same facts Evals sees in a trajectory.
 
+When a call is consumed, the gate first writes its history entry as `pending` (write-ahead), and settling finalizes
+it in place. A pending entry counts for `not_after` (the effect may have happened) and never satisfies `after` (it
+may not have), so an outage between the effect and its settle stays on the safe side without any repair. A pending
+entry stays until its execution settles. If one never will (the process died for good, or the execution record was
+never written), an operator who knows the effect did not happen can call
+`clear_pending_history(execution_key, by=...)` / `clearPendingHistory(executionKey, { by })` (pass `scopes` for an
+orphan): it finalizes the entries as `ok: false, abandoned: true` and records an `operator_action` receipt.
+
 Recording history never changes an outcome that already happened, so a failed write is retried in the background.
 If it still fails, the gate reports `hitl.history_lost` and marks the scope tainted (in the process at once, and in the
-store when it supports it): `after`, `not_after` and limit invariants in that scope then deny with
+store when it supports it, retrying until the store accepts it): `after`, `not_after` and limit invariants in that scope then deny with
 `hitl.history_unavailable`, because the missing event could have been the one they look for. An operator clears it
 with `clear_history_taint(scope, by=...)` / `clearHistoryTaint(scope, { by })`, which is recorded as an
 `operator_action` receipt.

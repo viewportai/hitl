@@ -247,7 +247,8 @@ export async function receiptsVerify(
 export async function pending(storeSpec: string, paths: readonly string[], io: Io = consoleIo): Promise<number> {
   const store = await openStore(storeSpec);
   try {
-    const gate = new Gate({ policy: policyPaths(paths), store });
+    // The CLI never creates approvals, so it never redacts: no redaction key needed.
+    const gate = new Gate({ policy: policyPaths(paths), store, redact: false });
     let n = 0;
     for await (const a of gate.pending()) {
       n++;
@@ -284,7 +285,7 @@ export async function answer(
 ): Promise<number> {
   const store = await openStore(options.store);
   try {
-    const gate = new Gate({ policy: policyPaths(options.paths ?? []), store });
+    const gate = new Gate({ policy: policyPaths(options.paths ?? []), store, redact: false });
     const by = options.by ?? cliIdentity();
     const review =
       kind === "approve"

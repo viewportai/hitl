@@ -3,6 +3,7 @@ The twin of ``ts/src/policy/normalize.ts``; issue paths and codes are pinned by 
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -17,6 +18,7 @@ from viewportai.core import (
     SpecIssue,
     compile_matcher,
     format_path,
+    jcs,
     jcs_digest,
     parse_duration,
     parse_path,
@@ -24,6 +26,7 @@ from viewportai.core import (
 
 from .._errors import PolicyError
 from ..invariants._compiled import CompiledInvariant, parse_invariants
+from ..redact_declared import check_secret_path
 
 if TYPE_CHECKING:
     from .._types import Effect, OnTimeout
@@ -39,7 +42,17 @@ documents) does not need to carry it: changing it is a HITL release, not a polic
 EFFECTS: Final[tuple[Effect, ...]] = ("allow", "ask", "deny")
 _RANK: Final[Mapping[str, int]] = {"allow": 0, "ask": 1, "deny": 2}
 
-_TOP_KEYS: Final = ("$schema", "version", "default", "approvers", "risk", "rules", "invariants", "tests")
+_TOP_KEYS: Final = (
+    "$schema",
+    "version",
+    "default",
+    "approvers",
+    "risk",
+    "rules",
+    "invariants",
+    "secrets",
+    "tests",
+)
 _RULE_KEYS: Final = (
     "allow",
     "ask",
@@ -175,6 +188,15 @@ class PolicyTest:
 
 
 @dataclass(frozen=True, slots=True)
+class SecretDeclaration:
+    """One ``secrets:`` entry: tool patterns (rule pattern sugar) and the JSONPaths they declare secret."""
+
+    tools: tuple[str, ...]
+    tool_matcher: CompiledMatcher
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PolicyDocument:
     """One validated document, before merging."""
 
@@ -186,6 +208,8 @@ class PolicyDocument:
     file: str | None = None
     invariants: tuple[CompiledInvariant, ...] = ()
     """``invariant/v1`` documents enforced before each action (tenant overlays may add them too)."""
+    secrets: tuple[SecretDeclaration, ...] = ()
+    """Declared secrets: tool patterns to JSONPaths over the Action document (always masked)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +224,8 @@ class MergedPolicy:
     """Context and actor paths that any rule reads; they become part of the action digest."""
     files: tuple[str, ...]
     invariants: tuple[CompiledInvariant, ...] = ()
+    secrets: tuple[SecretDeclaration, ...] = ()
+    """Declared secrets from every document (union)."""
 
 
 # ---------------------------------------------------------------- helpers
@@ -669,6 +695,49 @@ def normalize_document(
                 invariants = [inv.for_tenant(tenant) for inv in invariants]
         except SpecError as e:
             issues.list.extend(e.issues)
+    secrets: list[SecretDeclaration] = []
+    if "secrets" in d:
+        sv = d["secrets"]
+        if not isinstance(sv, Mapping):
+            issues.add(["secrets"], "type", "expected a mapping of tool pattern to JSONPaths")
+        else:
+            for pattern, v in cast("Mapping[str, object]", sv).items():
+                lst: object = [v] if isinstance(v, str) else v
+                if (
+                    not _is_list(lst)
+                    or not cast("Sequence[object]", lst)
+                    or not all(isinstance(x, str) for x in cast("Sequence[object]", lst))
+                ):
+                    issues.add(
+                        ["secrets", pattern], "type", "expected a JSONPath or a list of them, e.g. $.args.card.number"
+                    )
+                    continue
+                paths: list[str] = []
+                for i, path in enumerate(cast("Sequence[str]", lst)):
+                    at: list[str | int] = ["secrets", pattern] if isinstance(v, str) else ["secrets", pattern, i]
+                    if not path.startswith("$"):
+                        issues.add(
+                            at,
+                            "path_invalid",
+                            f"expected a JSONPath over the action, e.g. $.args.cvv, got {json.dumps(path)}",
+                        )
+                        continue
+                    try:
+                        check_secret_path(path)
+                        paths.append(path)
+                    except SpecError as e:
+                        issues.add(at, "path_invalid", e.issues[0].message if e.issues else str(e))
+                secrets.append(
+                    SecretDeclaration(
+                        tools=(pattern,),
+                        tool_matcher=compile_matcher(
+                            tool_pattern_matcher([pattern]),
+                            operators=POLICY_OPERATORS,
+                            parse_json_strings=POLICY_PARSE_JSON_STRINGS,
+                        ),
+                        paths=tuple(paths),
+                    )
+                )
     if issues.list:
         raise PolicyError(issues.list, file)
     default = d.get("default")
@@ -680,6 +749,7 @@ def normalize_document(
         default=cast("Effect", default) if _is_effect(default) else None,
         file=file,
         invariants=tuple(invariants),
+        secrets=tuple(secrets),
     )
 
 
@@ -802,6 +872,9 @@ def merge_documents(
     }
     if invariants:
         digest_doc["invariants"] = [dict(i.doc) for i in invariants]
+    secrets = [s for doc in docs for s in doc.secrets]
+    if secrets:
+        digest_doc["secrets"] = sorted(({"tools": list(s.tools), "paths": list(s.paths)} for s in secrets), key=jcs)
     return MergedPolicy(
         default=effective,
         rules=tuple(rules),
@@ -812,6 +885,7 @@ def merge_documents(
         bound_paths=tuple(collect_bound_paths(rules)),
         files=tuple(d.file for d in docs if d.file is not None),
         invariants=tuple(invariants),
+        secrets=tuple(secrets),
     )
 
 

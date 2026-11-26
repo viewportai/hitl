@@ -30,6 +30,15 @@ export function hmacSha256Hex(key: Uint8Array | string, message: string): string
   return sha256Hex(outer);
 }
 
+/**
+ * The per-tenant redaction key derived from a master key (F2): HMAC-SHA256(master, "viewport.hitl.redact:" + tag),
+ * tag `t:<tenant>` or `none`. Nothing is stored.
+ */
+export function deriveRedactKey(master: Uint8Array | string, tenant: string | null | undefined): Uint8Array {
+  const tag = tenant === null || tenant === undefined ? "none" : `t:${tenant}`;
+  return fromHex(hmacSha256Hex(master, `viewport.hitl.redact:${tag}`));
+}
+
 /** The marker for one masked value: `[redacted hmac:<first 12 hex of HMAC-SHA256(key, value)>]`. */
 export const redactionMarker = (value: string, key: Uint8Array | string): string =>
   `[redacted hmac:${hmacSha256Hex(key, value).slice(0, 12)}]`;
@@ -39,25 +48,39 @@ export const redactionMarker = (value: string, key: Uint8Array | string): string
  * ending in one of `SECRET_KEY_SUFFIXES`. Same lists in both languages (spec/conformance/redact).
  */
 export const SECRET_KEYS: readonly string[] = [
-  "api_key",
-  "apikey",
-  "secret",
+  "session_token",
+  "security_token",
+  "secret_key",
+  "signing_key",
+  "encryption_key",
+  "master_key",
+  "private_key_pem",
   "password",
   "passwd",
+  "passphrase",
+  "pin",
+  "passcode",
+  "otp",
+  "cvv",
+  "cvc",
+  "secret",
+  "client_secret",
+  "api_key",
+  "apikey",
+  "x_api_key",
   "token",
   "access_token",
   "refresh_token",
-  "authorization",
-  "cookie",
-  "private_key",
-  "client_secret",
-  "x_api_key",
-  "x_auth_token",
+  "id_token",
   "auth_token",
+  "x_auth_token",
+  "authorization",
+  "proxy_authorization",
+  "cookie",
+  "set_cookie",
+  "private_key",
   "aws_secret_access_key",
   "db_password",
-  "session",
-  "set_cookie",
 ];
 export const SECRET_KEY_SUFFIXES: readonly string[] = ["_password", "_secret", "_token"];
 
@@ -77,13 +100,27 @@ const TOKENS: readonly RegExp[] = [
 const USERINFO_URL = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s:/@]*:)([^\s@/]+)(@\S*)$/;
 
 const KEYS = new Set(SECRET_KEYS);
-const normalizeKey = (k: string): string => k.toLowerCase().replace(/-/g, "_");
-/** Exact names match everywhere; suffixes match only keys the tool's schema declares, when it has one (R5). */
-const secretKey = (k: string, declared: ReadonlySet<string> | undefined): boolean => {
+/**
+ * Key normalization (G1): split camelCase and PascalCase (`accessToken` -> `access_token`, `APIKey` -> `api_key`),
+ * lowercase, map every run of non-alphanumerics to one `_`, trim `_`.
+ */
+export function normalizeKey(k: string): string {
+  return k
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+/**
+ * How a key is treated (F1): `exact` (an exact secret key, or a suffix key the tool's schema declares) masks any
+ * scalar; `shaped` (a suffix key in a free-form map or not declared) masks only a secret-shaped string; `none`.
+ */
+const keyKind = (k: string, declared: ReadonlySet<string> | undefined): "exact" | "shaped" | "none" => {
   const n = normalizeKey(k);
-  if (KEYS.has(n)) return true;
-  if (declared && !declared.has(k)) return false;
-  return SECRET_KEY_SUFFIXES.some((s) => n.endsWith(s) && n.length > s.length);
+  if (KEYS.has(n)) return "exact";
+  if (!SECRET_KEY_SUFFIXES.some((s) => n.endsWith(s) && n.length > s.length)) return "none";
+  return declared?.has(k) ? "exact" : "shaped";
 };
 
 /** Every property name a JSON Schema declares, at any depth (`properties` of objects, arrays and combinators). */
@@ -117,27 +154,62 @@ export function redactSecrets(
 ): unknown {
   const declared = options.inputSchema === undefined ? undefined : declaredKeys(options.inputSchema);
   const mark = (v: string) => redactionMarker(v, key);
-  // R5: under a secret-looking key, a value is masked only when it looks like a secret: a string with no whitespace
-  // of at most 512 characters, or a number or boolean. Free text is shown; nested structures are walked.
-  const maskValue = (v: unknown): unknown => {
+  // F1: an exact secret key masks any scalar whatever it contains (a passphrase has spaces); objects and arrays under
+  // it are walked. A suffix key without a declaring schema masks only a secret-shaped string (no whitespace, at most
+  // 512 code points), so attacker free text under such a key stays visible.
+  const maskExact = (v: unknown): unknown => {
     if (v === null || v === undefined) return v;
-    if (typeof v === "string") return /\s/.test(v) || [...v].length > 512 ? maskString(v) : mark(v);
+    if (typeof v === "string") return mark(v);
     if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return mark(String(v));
     return walk(v);
   };
+  const maskShaped = (v: unknown): unknown =>
+    typeof v === "string" && !/\s/.test(v) && [...v].length <= 512 ? mark(v) : walk(v);
   const maskString = (s: string): string => {
     if (TOKENS.some((re) => re.test(s))) return mark(s);
     const url = USERINFO_URL.exec(s);
     if (url) return `${url[1]}${mark(url[2] as string)}${url[3]}`;
     return s;
   };
+  const byKind = (k: string, v: unknown): unknown => {
+    const kind = keyKind(k, declared);
+    return kind === "exact" ? maskExact(v) : kind === "shaped" ? maskShaped(v) : walk(v);
+  };
+  // G2: `NAME=value` with a secret NAME masks the value (exact names any value; suffix names a secret-shaped value).
+  const envString = (s: string): string | undefined => {
+    const m = /^([^\s=]+)=([\s\S]*)$/.exec(s);
+    if (!m) return undefined;
+    const kind = keyKind(m[1] as string, declared);
+    const value = m[2] as string;
+    if (kind === "exact" || (kind === "shaped" && !/\s/.test(value) && [...value].length <= 512))
+      return `${m[1]}=${mark(value)}`;
+    return undefined;
+  };
   const walk = (v: unknown): unknown => {
-    if (typeof v === "string") return maskString(v);
-    if (Array.isArray(v)) return v.map(walk);
+    if (typeof v === "string") {
+      const t = maskString(v);
+      return t !== v ? t : (envString(v) ?? v);
+    }
+    if (Array.isArray(v)) {
+      // G2: a [name, value] pair with a secret name.
+      if (v.length === 2 && typeof v[0] === "string" && keyKind(v[0], declared) !== "none")
+        return [v[0], byKind(v[0], v[1])];
+      return v.map(walk);
+    }
     if (v && typeof v === "object") {
+      const o = v as Record<string, unknown>;
+      // G2: { name | key, value } records (HAR headers, k8s env) with a secret name.
+      const named = typeof o.name === "string" ? o.name : typeof o.key === "string" ? o.key : undefined;
+      if (named !== undefined && "value" in o && keyKind(named, declared) !== "none") {
+        const out: Record<string, unknown> = {};
+        for (const [k, x] of Object.entries(o)) out[k] = k === "value" ? byKind(named, x) : walk(x);
+        return out;
+      }
       const out: Record<string, unknown> = {};
-      for (const [k, x] of Object.entries(v as Record<string, unknown>))
-        out[k] = secretKey(k, declared) ? maskValue(x) : walk(x);
+      for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+        const kind = keyKind(k, declared);
+        out[k] = kind === "exact" ? maskExact(x) : kind === "shaped" ? maskShaped(x) : walk(x);
+      }
       return out;
     }
     return v;

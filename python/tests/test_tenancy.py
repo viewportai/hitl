@@ -312,6 +312,10 @@ async def test_sqlite_read_only_reads_work_and_every_write_raises(tmp_path: Path
         lambda: ro.delete_execution("k"),
         lambda: ro.append_history(cast("Any", None), now=0, retention_ms=None, max_entries=1),
         lambda: ro.receipts.append({"seq": 9, "tenant": "acme"}, None),
+        # F2: secrets (the redaction key) are never readable through a read-only store.
+        lambda: ro.get_secret("redact:none"),
+        lambda: ro.put_secret_if_absent("redact:none", "x"),
+        lambda: ro.put_secret("redact:none", "x"),
     ]
     for write in writes:
         with pytest.raises(hitl.HitlError) as e:
@@ -343,6 +347,9 @@ async def test_postgres_read_only_and_tenant_chain_locks() -> None:
         with pytest.raises(hitl.HitlError) as e:
             await ro.commit("x", 0)
         assert e.value.code == "hitl.read_only"
+        with pytest.raises(hitl.HitlError) as secret:
+            await ro.get_secret("redact:none")
+        assert secret.value.code == "hitl.read_only"
         with pytest.raises(hitl.HitlError):
             await ro.receipts.append({"seq": 1, "tenant": "acme"}, None)
         # The session itself is read-only too.

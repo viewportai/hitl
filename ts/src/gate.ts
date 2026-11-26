@@ -86,7 +86,8 @@ import type { ApproverSpec, Rule } from "./policy/normalize.js";
 import { Policy, type PolicyInput } from "./policy/policy.js";
 import { operatorActionEntry, type ReceiptEntry, ReceiptLog } from "./receipts/chain.js";
 import { FileReceipts } from "./receipts/file.js";
-import { redactSecrets } from "./redact.js";
+import { deriveRedactKey, redactionMarker, redactSecrets } from "./redact.js";
+import { maskDeclared } from "./redact-declared.js";
 import { terminalChannel } from "./runtime.js";
 import { currentFake, FAKE_SCOPE, type FakeScope } from "./scope.js";
 import { MemoryStore } from "./store/memory.js";
@@ -143,6 +144,38 @@ export type { WebhookOptions } from "./gate/webhooks.js";
 class IdentityUnavailable extends Error {}
 
 /** Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything. */
+/**
+ * A redaction master key: at least 32 bytes after decoding. `base64:<...>` and `hex:<...>` are decoded; any other
+ * string is its UTF-8 bytes and must be at least 32 characters. Anything shorter is `hitl.config_invalid`.
+ */
+function decodeMasterKey(k: string | Uint8Array): Uint8Array {
+  let bytes: Uint8Array;
+  const invalid = () => new HitlError("hitl.config_invalid", "The redaction key is not valid base64: or hex:");
+  if (typeof k !== "string") bytes = k;
+  else if (k.startsWith("hex:")) {
+    // Strict: an even number of hex digits, nothing else.
+    const hex = k.slice(4);
+    if (!/^(?:[0-9a-fA-F]{2})+$/.test(hex)) throw invalid();
+    bytes = Uint8Array.from(hex.match(/../g) as string[], (b) => Number.parseInt(b, 16));
+  } else if (k.startsWith("base64:")) {
+    // Strict: canonical standard base64 with padding (it must re-encode to exactly the same text).
+    const text = k.slice(7);
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4 !== 0) throw invalid();
+    try {
+      bytes = fromBase64(text);
+    } catch {
+      throw invalid();
+    }
+    if (toBase64(bytes) !== text) throw invalid();
+  } else bytes = new TextEncoder().encode(k);
+  if (bytes.length < 32)
+    throw new HitlError(
+      "hitl.config_invalid",
+      "The redaction key must be at least 32 bytes (VIEWPORT_HITL_REDACT_KEY: 64 hex chars as hex:..., base64:..., or 32+ characters)",
+    );
+  return bytes;
+}
+
 const NO_POLICY = Policy.fromObject({ default: "deny" });
 
 export class Gate {
@@ -201,9 +234,7 @@ export class Gate {
     this.defaultTimeoutMs = parseDuration(options.defaultTimeout ?? DEFAULT_TIMEOUT);
     this.reservationTtlMs = parseDuration(options.reservationTtl ?? DEFAULT_RESERVATION_TTL);
     this.executionLeaseMs = parseDuration(options.executionLease ?? "5m");
-    const rk = options.redactKey ?? envVar("VIEWPORT_HITL_REDACT_KEY");
-    if (rk !== undefined && (typeof rk === "string" ? new TextEncoder().encode(rk) : rk).length < 16)
-      throw new HitlError("hitl.gate_options", "redactKey must be at least 16 bytes");
+    this.redactMode = this.decideRedactMode();
     this.receiptLog = this.makeReceipts(options.receipts);
     if (options.policyResolver && options.policy !== undefined)
       throw new HitlError("hitl.gate_options", "pass policy or policyResolver, not both");
@@ -315,58 +346,133 @@ export class Gate {
     );
   }
 
-  private readonly redactKeys = new Map<string, Uint8Array>();
+  /**
+   * Operator remedy for write-ahead history that stays pending (an execution whose settle never finalized it, or an
+   * orphan whose execution record was never written): finalize its entries as `ok: false, abandoned: true` and write
+   * an `operator_action` receipt (`history.clear_pending`). Until then pending entries stay conservative. Scopes come
+   * from the execution record, or `scopes` for an orphan. Returns how many entries changed.
+   */
+  async clearPendingHistory(
+    executionKey: string,
+    options: { by: string; tenant?: string | null; scopes?: readonly string[] },
+  ): Promise<number> {
+    const env = this.env();
+    const exec = await env.store.getExecution(executionKey);
+    if (exec && (exec.action.tenant ?? null) !== (options.tenant ?? null))
+      throw new HitlError("hitl.unknown_execution", `No execution ${executionKey}`);
+    const scopes = options.scopes ?? exec?.history?.scopes;
+    if (!scopes) throw new HitlError("hitl.unknown_execution", `No execution ${executionKey}; pass its scopes`);
+    if (!env.store.updateHistory)
+      throw new HitlError("hitl.store_unsupported", `store "${env.store.name}" cannot update history`);
+    let changed = 0;
+    for (const scope of scopes) {
+      const id = `wal:${executionKey}:${scope}`;
+      const entry = (await env.store.readHistory(scope)).find((e) => e.id === id);
+      if (entry?.event.pending !== true) continue;
+      const { pending: _p, ...event } = entry.event;
+      if (await env.store.updateHistory(id, { ...event, ok: false, abandoned: true })) changed++;
+    }
+    const tenant = options.tenant ?? exec?.action.tenant ?? undefined;
+    await env.receipts?.append(
+      operatorActionEntry({
+        action: "history.clear_pending",
+        target: executionKey,
+        by: options.by,
+        ...(tenant ? { tenant } : {}),
+      }),
+    );
+    return changed;
+  }
+
+  private readonly redactKeys = new Map<string, { key: Uint8Array; until: number }>();
   private processKey: Uint8Array | undefined;
+  private readonly redactMode: "custom" | "master" | "store" | "process";
 
   /**
-   * The key for redaction markers (R1), stable across processes. In order: the explicit `redactKey` option or
-   * `VIEWPORT_HITL_REDACT_KEY` (recommended for production, from a secret manager); a key kept in the store per tenant
-   * (`redact:<tenant or "">`, created once by put-if-absent); for a store without secret support (or read-only), a
-   * random key for this gate, with a warning. The key never appears in receipts, events, logs or deliveries.
+   * How the default redactor gets its key (R1, F2). An explicit master key (`redactKey` / VIEWPORT_HITL_REDACT_KEY)
+   * derives a key per tenant with no storage; `redactKey: "store"` opts into a key persisted per tenant in the store
+   * (development only: store readers could brute-force masked values); a memory store without a key uses a random key
+   * per gate. A shared store with no key and no opt-in is a configuration error: no silent fallback in production.
    */
+  private decideRedactMode(): "custom" | "master" | "store" | "process" {
+    if (this.options.redact !== undefined) return "custom";
+    const rk = this.explicitRedactKey();
+    if (this.options.redactKey === undefined && envVar("VIEWPORT_HITL_REDACT_KEY") === "store")
+      throw new HitlError(
+        "hitl.config_invalid",
+        'VIEWPORT_HITL_REDACT_KEY=store is refused: store mode must be chosen in code (redactKey: "store")',
+      );
+    if (rk === "store") {
+      this.log(
+        "warn",
+        "redactKey store: set VIEWPORT_HITL_REDACT_KEY in production; store readers can brute-force masked values",
+      );
+      return "store";
+    }
+    if (rk !== undefined) {
+      this.masterKey = decodeMasterKey(rk);
+      return "master";
+    }
+    if (this.store.getSecret && this.store.name !== "memory")
+      throw new HitlError(
+        "hitl.config_invalid",
+        `The default redactor needs a key with a shared store ("${this.store.name}"): set VIEWPORT_HITL_REDACT_KEY (from a secret manager) or redactKey, or pass redactKey: "store" for development`,
+      );
+    return "process";
+  }
+
+  /** The tenant tag in derived and stored key names: `t:<tenant>`, or `none` without a tenant. */
+  private static tenantTag(tenant: string | null | undefined): string {
+    return tenant === null || tenant === undefined ? "none" : `t:${tenant}`;
+  }
+
+  /** The redaction key for one tenant. Never logged, persisted (except in store mode), sent or recorded. */
   private async redactKeyFor(env: Env, tenant: string | undefined): Promise<Uint8Array | string> {
-    if (this.options.redact !== undefined) return "unused";
-    const explicit = this.explicitRedactKey();
-    if (explicit !== undefined) return explicit;
-    const name = `redact:${tenant ?? ""}`;
-    const cached = this.redactKeys.get(name);
-    if (cached) return cached;
+    const tag = Gate.tenantTag(tenant);
+    const now = Date.now();
+    const cached = this.redactKeys.get(tag);
+    if (cached && cached.until > now) return cached.key;
+    if (
+      this.redactMode === "master" ||
+      (this.redactMode === "custom" && this.explicitRedactKey() !== undefined && this.explicitRedactKey() !== "store")
+    ) {
+      this.masterKey ??= decodeMasterKey(this.explicitRedactKey() as string | Uint8Array);
+      const key = deriveRedactKey(this.masterKey, tenant);
+      this.redactKeys.set(tag, { key, until: Number.POSITIVE_INFINITY });
+      return key;
+    }
     const store = env.store;
-    if (store.getSecret && store.putSecretIfAbsent && (store as { readOnly?: boolean }).readOnly !== true) {
-      try {
-        const got = (await store.getSecret(name)) ?? (await store.putSecretIfAbsent(name, toBase64(randomBytes(32))));
-        const key = fromBase64(got);
-        this.redactKeys.set(name, key);
-        return key;
-      } catch (e) {
-        this.log("warn", "could not read or create the stored redaction key; using a key for this gate", {
-          error: errorType(e),
-        });
-      }
-    } else if (!this.processKey) {
-      this.log("warn", "the store keeps no redaction key: markers differ across processes; set redactKey");
+    if (this.redactMode === "store" && store.getSecret && store.putSecretIfAbsent) {
+      const name = `redact:${tag}`;
+      const got = (await store.getSecret(name)) ?? (await store.putSecretIfAbsent(name, toBase64(randomBytes(32))));
+      const key = fromBase64(got);
+      // Re-read after a minute so a rotation in another process reaches this one.
+      this.redactKeys.set(tag, { key, until: now + 60_000 });
+      return key;
     }
     this.processKey ??= randomBytes(32);
     return this.processKey;
   }
+
+  private masterKey: Uint8Array | undefined;
 
   private explicitRedactKey(): Uint8Array | string | undefined {
     return this.options.redactKey ?? envVar("VIEWPORT_HITL_REDACT_KEY");
   }
 
   /**
-   * Replace the stored redaction key for a tenant (explicit rotation only). Markers written before keep their old
-   * form. Not available with an explicit `redactKey` (rotate it in your secret manager).
+   * Replace the stored redaction key for a tenant (`redactKey: "store"` only; explicit rotation). Markers written
+   * before keep their old form; other processes pick the new key up within a minute.
    */
   async rotateRedactKey(tenant: string | null = null): Promise<void> {
-    if (this.explicitRedactKey() !== undefined)
-      throw new HitlError("hitl.redact_key", "The redaction key is explicit (redactKey or VIEWPORT_HITL_REDACT_KEY)");
+    if (this.redactMode !== "store")
+      throw new HitlError("hitl.redact_key", 'Only a stored redaction key (redactKey: "store") can be rotated here');
     const store = this.env().store;
     if (!store.putSecret) throw new HitlError("hitl.redact_key", `store "${store.name}" keeps no secrets`);
-    const name = `redact:${tenant ?? ""}`;
+    const tag = Gate.tenantTag(tenant);
     const key = randomBytes(32);
-    await store.putSecret(name, toBase64(key));
-    this.redactKeys.set(name, key);
+    await store.putSecret(`redact:${tag}`, toBase64(key));
+    this.redactKeys.set(tag, { key, until: Date.now() + 60_000 });
   }
 
   /** The approval timeout used when neither the rule nor the approver sets one (`defaultTimeout`), in ms. */
@@ -1071,7 +1177,13 @@ export class Gate {
     redactKey: Uint8Array | string,
   ): Approval {
     const now = env.clock.now();
-    const redacted = this.redactArgs(action, frozen.argsDigest, redactKey, options.inputSchema);
+    const redacted = this.redactArgs(
+      action,
+      frozen.argsDigest,
+      redactKey,
+      options.inputSchema,
+      env.policy.secretPaths(action.tool),
+    );
     return {
       id: this.ids.next("apr"),
       idempotency_key: key,
@@ -1122,18 +1234,22 @@ export class Gate {
     action: Action,
     argsDigest: string,
     redactKey: Uint8Array | string,
-    inputSchema?: Record<string, unknown>,
+    inputSchema: Record<string, unknown> | undefined,
+    secretPaths: readonly string[],
   ): { args: unknown; changed: boolean } {
-    // M3: secrets are masked by default; `redact: false` opts out and a function replaces the default.
-    const redact =
-      this.options.redact === false
-        ? undefined
-        : (this.options.redact ??
-          ((args: unknown) => redactSecrets(args, redactKey, inputSchema !== undefined ? { inputSchema } : {})));
-    if (!redact) return { args: action.args, changed: false };
+    // `redact: false` turns all redaction off explicitly.
+    if (this.options.redact === false) return { args: action.args, changed: false };
+    const mark = (v: string) => redactionMarker(v, redactKey);
+    const declared = { ...(inputSchema !== undefined ? { inputSchema } : {}), paths: secretPaths };
     let args: unknown;
     try {
-      args = redact(structuredClone(action.args), action);
+      // The guarantee first: declared secrets (schema annotations, policy secrets:) are masked in every shape.
+      const masked = maskDeclared(structuredClone(action.args), mark, declared);
+      const custom = this.options.redact;
+      args = custom
+        ? // A custom function sees the declared masking and cannot undo it: the gate re-applies it after.
+          maskDeclared(custom(masked, action), mark, declared)
+        : redactSecrets(masked, redactKey, inputSchema !== undefined ? { inputSchema } : {});
     } catch (e) {
       this.log("warn", "redact threw; args are withheld", { error: errorType(e) });
       return { args: "[redacted]", changed: true };
@@ -1732,6 +1848,35 @@ export class Gate {
       },
       history: historyFor(env.policy.invariants, action, toolCallId),
     };
+    // F3: write-ahead history while the store is up: a pending entry per scope, finalized at settle. Written before
+    // the execution record, which remembers whether it landed (wal); if not, settle appends instead (and a lost
+    // append taints the scope).
+    if (execution.history && env.policy.invariants.length > 0) {
+      const h = execution.history;
+      let landed = true;
+      for (const scope of h.scopes) {
+        try {
+          await env.store.appendHistory(
+            {
+              id: `wal:${execution.key}:${scope}`,
+              scope,
+              at: env.clock.now(),
+              event: { ...h.event, pending: true, execution_key: execution.key },
+            },
+            {
+              now: env.clock.now(),
+              maxEntries: this.options.invariants?.maxEntries ?? DEFAULT_HISTORY_MAX_ENTRIES,
+              retentionMs: this.options.invariants?.retention ? parseDuration(this.options.invariants.retention) : null,
+            },
+          );
+        } catch (e) {
+          landed = false;
+          this.log("warn", "write-ahead history failed; it is appended at settle", { error: errorType(e) });
+          break;
+        }
+      }
+      if (landed) execution.wal = true;
+    }
     let put: { execution: Execution; created: boolean };
     try {
       put = await env.store.putExecution(execution, { leaseMs: this.executionLeaseMs });
@@ -1950,13 +2095,26 @@ export class Gate {
           }
         }
         // R4: the scopes it was for are tainted, so their invariants deny until an operator clears them.
-        for (const scope of about.scopes) {
-          this.taintedScopes.add(scope);
-          try {
-            await env.store.taint?.(scope, "hitl.history_lost");
-          } catch (e) {
-            this.log("warn", "could not record a history taint in the store", { error: errorType(e) });
-          }
+        for (const scope of about.scopes) this.taintedScopes.add(scope);
+        // F3: the taint must reach the store for other processes; the same outage may block it, so retry with
+        // backoff on the clock (1 s doubling to 60 s, 12 attempts) until it lands.
+        if (env.store.taint) {
+          const taint = env.store.taint.bind(env.store);
+          this.track(
+            (async () => {
+              let wait = 1000;
+              for (let attempt = 0; attempt < 12; attempt++) {
+                try {
+                  for (const scope of about.scopes) await taint(scope, "hitl.history_lost");
+                  return;
+                } catch (e) {
+                  this.log("warn", "could not record a history taint in the store; retrying", { error: errorType(e) });
+                }
+                await sleepOn(env.clock, wait).catch(() => undefined);
+                wait = Math.min(wait * 2, 60_000);
+              }
+            })(),
+          );
         }
         this.reportError(
           new HitlError("hitl.history_lost", "Invariant history for an action was lost after retries", {
@@ -2017,6 +2175,26 @@ export class Gate {
     } catch (e) {
       this.log("warn", "could not renew an execution lease; retrying", { error: errorType(e) });
       return "error";
+    }
+  }
+
+  /**
+   * F3: finalize the execution's write-ahead entries in place. True when every scope's entry was finalized; false when
+   * any was missing (it is appended instead). A store error leaves them pending, which stays conservative.
+   */
+  private async finalizeHistory(env: Env, exec: Execution, ok: boolean): Promise<boolean> {
+    const h = exec.history;
+    if (!h || !env.store.updateHistory || exec.wal !== true) return false;
+    const event = { ...h.event, ok };
+    try {
+      for (const scope of h.scopes)
+        if (!(await env.store.updateHistory(`wal:${exec.key}:${scope}`, event))) return false;
+      return true;
+    } catch (e) {
+      this.log("warn", "could not finalize write-ahead history; it stays pending (conservative)", {
+        error: errorType(e),
+      });
+      return true;
     }
   }
 
@@ -2167,7 +2345,9 @@ export class Gate {
         this.log("warn", "limit reservation could not be settled; it expires on its own", { error: errorType(e) });
       }
     }
-    if (exec.history) {
+    if (exec.history && (await this.finalizeHistory(env, exec, outcome.ok))) {
+      // finalized in place
+    } else if (exec.history) {
       const h = exec.history;
       await this.remember(
         env,

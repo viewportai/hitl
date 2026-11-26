@@ -7,6 +7,7 @@
 
 import { newId } from "@viewportai/core";
 import { HitlError } from "../errors.js";
+import type { EventDoc } from "../invariants/schema.js";
 import type { Receipt } from "../receipts/chain.js";
 import type {
   ApprovalQuery,
@@ -468,6 +469,15 @@ export class PostgresStore implements HitlStore {
     return this.usageWith(await this.pool(), key, windowMs, now);
   }
 
+  async updateHistory(id: string, event: EventDoc): Promise<boolean> {
+    this.writable();
+    const r = await this.q(`UPDATE ${this.t.history} SET doc = jsonb_set(doc, '{event}', $2::jsonb) WHERE id = $1`, [
+      id,
+      JSON.stringify(event),
+    ]);
+    return (r.rowCount ?? 0) > 0;
+  }
+
   // ---------------------------------------------------------------- history taints (R4)
 
   async taint(scope: string, reason: string): Promise<void> {
@@ -492,6 +502,7 @@ export class PostgresStore implements HitlStore {
   // ---------------------------------------------------------------- secrets
 
   async getSecret(name: string): Promise<string | null> {
+    this.writable(); // F2: a read-only reader never sees a secret
     const r = await this.q(`SELECT value FROM ${this.t.secrets} WHERE name = $1`, [name]);
     return (r.rows[0]?.value as string | undefined) ?? null;
   }

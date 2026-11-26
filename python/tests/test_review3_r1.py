@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 from typing import TYPE_CHECKING, Any
@@ -42,58 +43,97 @@ async def test_a_pin_and_a_short_password_do_not_reveal_their_plain_sha256_prefi
         assert hashlib.sha256(v.encode()).hexdigest()[:12] not in m
 
 
-async def test_two_gates_over_one_sqlite_file_share_the_stored_key_and_tenants_differ(tmp_path: Path) -> None:
+async def test_an_explicit_master_key_gives_identical_markers_per_tenant_with_nothing_stored(tmp_path: Path) -> None:
+    """F2: per-tenant keys derived from the master key; nothing is stored."""
     path = tmp_path / "r1.sqlite"
+    master = "production-master-key-0001-at-least-32b"
 
     def mk() -> hitl.Gate:
-        return hitl.Gate(POLICY, store=hitl.sqlite(path), channels=[Inbox()], default_channel="inbox")
+        return hitl.Gate(
+            POLICY, store=hitl.sqlite(path), channels=[Inbox()], default_channel="inbox", redact_key=master
+        )
 
     a, b = mk(), mk()
     ma = await _marker(a, "hunter2", "acme", "c1")
-    mb = await _marker(b, "hunter2", "acme", "c2")
-    assert ma == mb
+    assert await _marker(b, "hunter2", "acme", "c2") == ma
+    assert ma == hitl.redaction_marker("hunter2", hitl.derive_redact_key(master, "acme"))
     assert await _marker(b, "hunter2", "beta", "c3") != ma
+    # None and "" never share a key.
+    assert hitl.derive_redact_key(master, None) != hitl.derive_redact_key(master, "")
     p = await a.authorize({"tool": "call", "args": {"password": "x"}, "call_id": "c4"}, wait=False)
     assert p.approval is not None
     await a.respond(p.approval.id, hitl.approve(by="inbox:dana"))
     run = await mk().authorize({"tool": "call", "args": {"password": "x"}, "call_id": "c4"}, wait=False)
     assert run.status == "approved"
     await run.succeeded()
+    assert await hitl.sqlite(path).get_secret("redact:t:acme") is None
 
 
-async def test_an_explicit_key_wins_rotation_is_explicit_and_without_secrets_each_gate_has_its_own_key(
-    caplog: pytest.LogCaptureFixture,
+async def test_a_shared_store_without_a_key_is_a_configuration_error_unless_store_mode_opts_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    store = hitl.MemoryStore()
-    k = "0123456789abcdef-production"
-    explicit = await _marker(
-        hitl.Gate(POLICY, store=store, channels=[Inbox()], default_channel="inbox", redact_key=k), "v"
-    )
-    assert explicit == f"[redacted hmac:{hitl.hmac_sha256_hex(k, 'v')[:12]}]"
-    with pytest.raises(hitl.HitlError, match="16 bytes"):
-        hitl.Gate(POLICY, redact_key="short")
-    g = hitl.Gate(POLICY, store=store, channels=[Inbox()], default_channel="inbox")
-    before = await _marker(g, "v", call="r1")
-    await g.rotate_redact_key()
-    assert await _marker(g, "v", call="r2") != before
+    """F2."""
+    monkeypatch.delenv("VIEWPORT_HITL_REDACT_KEY", raising=False)
+    path = tmp_path / "r1b.sqlite"
     with pytest.raises(hitl.HitlError) as err:
-        await hitl.Gate(POLICY, redact_key=k).rotate_redact_key()
-    assert err.value.code == "hitl.redact_key"
+        hitl.Gate(POLICY, store=hitl.sqlite(path))
+    assert err.value.code == "hitl.config_invalid" and "VIEWPORT_HITL_REDACT_KEY" in err.value.message
+    hitl.Gate(POLICY, store=hitl.sqlite(path), redact=False)
 
-    class Bare(hitl.MemoryStore):
-        get_secret = None  # type: ignore[assignment]
-        put_secret_if_absent = None  # type: ignore[assignment]
+    def mk() -> hitl.Gate:
+        return hitl.Gate(
+            POLICY, store=hitl.sqlite(path), channels=[Inbox()], default_channel="inbox", redact_key="store"
+        )
 
-    bare = Bare()
     with caplog.at_level(logging.WARNING, logger="viewportai.hitl"):
-        x = hitl.Gate(POLICY, store=bare, channels=[Inbox()], default_channel="inbox")
-        y = hitl.Gate(POLICY, store=bare, channels=[Inbox()], default_channel="inbox")
-        assert await _marker(x, "v", call="x1") != await _marker(y, "v", call="y1")
-    assert "redact_key" in caplog.text
+        a = mk()
+    assert "store readers can brute-force" in caplog.text
+    ma = await _marker(a, "v", "acme", "s1")
+    assert await _marker(mk(), "v", "acme", "s2") == ma
+    await a.rotate_redact_key("acme")
+    assert await _marker(a, "v", "acme", "s3") != ma
+    ro = hitl.sqlite(path, readonly=True)
+    with pytest.raises(hitl.HitlError) as ro_err:
+        await ro.get_secret("redact:t:acme")
+    assert ro_err.value.code == "hitl.read_only"
+    await ro.close()
+    # A memory store keeps a random key per gate: single process, no error.
+    x = hitl.Gate(POLICY, channels=[Inbox()], default_channel="inbox")
+    y = hitl.Gate(POLICY, channels=[Inbox()], default_channel="inbox")
+    assert await _marker(x, "v", call="x1") != await _marker(y, "v", call="y1")
+    with pytest.raises(hitl.HitlError) as rot:
+        await x.rotate_redact_key()
+    assert rot.value.code == "hitl.redact_key"
+    with pytest.raises(hitl.HitlError) as short:
+        hitl.Gate(POLICY, redact_key="short")
+    assert short.value.code == "hitl.config_invalid"
+    with pytest.raises(hitl.HitlError, match="32 bytes"):
+        hitl.Gate(POLICY, redact_key=f"hex:{'ab' * 31}")
+    hitl.Gate(POLICY, redact_key=f"hex:{'ab' * 32}")
+    hitl.Gate(POLICY, redact_key="base64:" + base64.b64encode(b"x" * 32).decode())
+    with pytest.raises(hitl.HitlError) as bad_hex:
+        hitl.Gate(POLICY, redact_key="hex:zz")
+    assert bad_hex.value.code == "hitl.config_invalid"
+    b64 = base64.b64encode(b"x" * 32).decode()
+    for bad in (
+        f"hex:0g{'ab' * 31}",
+        f"hex:{'ab' * 32}a",
+        f"hex:{'ab' * 16} {'ab' * 16}",
+        f"base64:{b64.rstrip('=')}",
+        f"base64:{b64}\n",
+        f"base64:{b64[:-2]}x=",
+    ):
+        with pytest.raises(hitl.HitlError) as strict:
+            hitl.Gate(POLICY, redact_key=bad)
+        assert strict.value.code == "hitl.config_invalid", bad
+    monkeypatch.setenv("VIEWPORT_HITL_REDACT_KEY", "store")
+    with pytest.raises(hitl.HitlError, match="chosen in code"):
+        hitl.Gate(POLICY)
+    monkeypatch.delenv("VIEWPORT_HITL_REDACT_KEY")
 
 
-async def test_the_environment_key_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
-    k = "env-redaction-key-0123456789"
+async def test_the_environment_key_is_the_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    k = "env-redaction-key-0123456789-at-least-32"
     monkeypatch.setenv("VIEWPORT_HITL_REDACT_KEY", k)
     gate = hitl.Gate(POLICY, channels=[Inbox()], default_channel="inbox")
-    assert await _marker(gate, "v") == hitl.redaction_marker("v", k)
+    assert await _marker(gate, "v") == hitl.redaction_marker("v", hitl.derive_redact_key(k, None))

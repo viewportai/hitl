@@ -301,6 +301,18 @@ class MemoryStore:
             items = items[max(0, len(items) - max_entries) :]
             self._history[entry.scope] = [json.dumps(e.to_json(), separators=(",", ":")) for e in items]
 
+    async def update_history(self, entry_id: str, event: dict[str, Any]) -> bool:
+        with self._lock:
+            for scope, raw in self._history.items():
+                for i, x in enumerate(raw):
+                    e = HistoryEntry.from_json(json.loads(x))
+                    if e.id == entry_id:
+                        nxt = HistoryEntry(id=e.id, scope=e.scope, at=e.at, event=dict(event))
+                        raw[i] = json.dumps(nxt.to_json(), separators=(",", ":"))
+                        self._history[scope] = raw
+                        return True
+        return False
+
     async def read_history(self, scope: str) -> builtins.list[HistoryEntry]:
         with self._lock:
             raw = list(self._history.get(scope, []))

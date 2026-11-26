@@ -1,4 +1,5 @@
 import { newId } from "@viewportai/core";
+import type { EventDoc } from "../invariants/schema.js";
 import type { Receipt } from "../receipts/chain.js";
 import type { Approval, Grant } from "../types.js";
 import type {
@@ -265,6 +266,17 @@ export class MemoryStore implements HitlStore {
       .map(clone);
   }
 
+  async updateHistory(id: string, event: EventDoc): Promise<boolean> {
+    for (const list of this.history.values()) {
+      const e = list.find((x) => x.id === id);
+      if (e) {
+        e.event = clone(event);
+        return true;
+      }
+    }
+    return false;
+  }
+
   private readonly taints = new Map<string, string>();
   async taint(scope: string, reason: string): Promise<void> {
     this.taints.set(scope, reason);
@@ -278,6 +290,7 @@ export class MemoryStore implements HitlStore {
 
   async appendHistory(entry: HistoryEntry, o: HistoryAppendOptions): Promise<void> {
     const list = this.history.get(entry.scope) ?? [];
+    if (list.some((e) => e.id === entry.id)) return;
     list.push(clone(entry));
     list.sort((a, b) => a.at - b.at);
     const fresh = o.retentionMs === null ? list : list.filter((e) => e.at > o.now - (o.retentionMs as number));

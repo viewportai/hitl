@@ -32,7 +32,8 @@ is pending: save `state.to_string()` / `state.toString()` anywhere.
 
 `resume(agent, saved, gate=...)` restores the state and decides every pending item again from the gate's store
 before the run continues. The SDK documents the serialized state as unauthenticated, so approvals written into it
-are ignored. Resuming the same saved state twice does not run the tool twice.
+are ignored, and an item with no approval in the store is refused rather than asked: a forged state cannot create
+new approval requests. Resuming the same saved state twice does not run the tool twice.
 
 <include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#resume</include>
 <include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#resume</include>

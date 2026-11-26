@@ -38,7 +38,8 @@ from viewportai.hitl.crypto import (
 from viewportai.hitl.invariants import HistoryOptions, parse_invariants, record_approval
 from viewportai.hitl.policy import Facts, Policy, normalize_document
 from viewportai.hitl.receipts import ChainHead, digest_receipt, seal, verify_receipts
-from viewportai.hitl.redact import SECRET_KEY_SUFFIXES, SECRET_KEYS, redact_secrets
+from viewportai.hitl.redact import SECRET_KEY_SUFFIXES, SECRET_KEYS, redact_secrets, redaction_marker
+from viewportai.hitl.redact_declared import mask_declared
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -348,7 +349,14 @@ def test_redact_key_list(file: str, doc: Doc) -> None:
 
 @pytest.mark.parametrize(("file", "doc", "case"), _cases("redact"))
 def test_redact(file: str, doc: Doc, case: Doc) -> None:
-    redacted = redact_secrets(case["args"], str(doc["key"]), input_schema=case.get("input_schema"))
+    key = str(doc["key"])
+    declared = mask_declared(
+        case["args"],
+        lambda v: redaction_marker(v, key),
+        input_schema=case.get("input_schema"),
+        paths=list(case.get("secret_paths") or []),
+    )
+    redacted = redact_secrets(declared, key, input_schema=case.get("input_schema"))
     _record(file, case["name"], {"redacted": redacted})
     assert redacted == case["expect"]
 
