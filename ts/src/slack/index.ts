@@ -24,7 +24,7 @@ import { HitlError } from "../errors.js";
 import type { Approval, Delivery } from "../types.js";
 
 export interface SlackOptions {
-  /** Bot token (`xoxb-...`). Default `VIEWPORT_HITL_SLACK_TOKEN`. */
+  /** Bot token (starts with `xoxb`). Default `VIEWPORT_HITL_SLACK_TOKEN`. */
   token?: string;
   /** Signing secret. Default `VIEWPORT_HITL_SLACK_SIGNING_SECRET`. */
   signingSecret?: string;

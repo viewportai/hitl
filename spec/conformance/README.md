@@ -9,6 +9,12 @@ diffs the TypeScript and Python arrays entry by entry. Runners: `ts/test/conform
 Where a vector pins an exact value (signatures, receipt digests), the value was computed independently with
 Python's standard library, not with either implementation.
 
+**String encoding.** Any string anywhere in a vector may be written as `{ "concat": ["part", "part", ...] }` (an
+object whose only key is `concat`, holding a list of strings); runners replace it with the parts joined before using
+the vector. Credential-shaped test values (AWS keys, `sk-...`, `Token <40 hex>`, JWTs, PEM private keys...) are always
+written this way, with no part matching a secret scanner, so no tracked file holds such a literal.
+`generators/redact_vectors.py` emits it for every value that matches its `SCAN` pattern.
+
 ## Suites
 
 | Suite | Vector shape | Result fields written |

@@ -27,3 +27,15 @@ export function testGate(policy: Record<string, unknown>, options: Omit<GateOpti
   const gate = new Gate(policy, { store, clock, ids: new SequentialIds(), pollMs: { min: 1, max: 5 }, ...options });
   return { gate, clock, store };
 }
+
+/**
+ * Wait on a real condition with a generous real-time deadline (default 10 s), then fail loudly. Never a fixed number of
+ * loop turns: those pass on a fast machine and flake under CI load.
+ */
+export async function waitFor(cond: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}

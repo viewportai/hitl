@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 from viewportai.core.testing import FakeClock
@@ -7,9 +9,23 @@ from viewportai.core.testing import FakeClock
 from viewportai import hitl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from viewportai.hitl import ApprovalRequest
 
 T0 = "2026-11-25T10:00:00.000Z"
+
+
+async def until(cond: Callable[[], object], what: str, timeout_s: float = 10.0) -> None:
+    """Wait until ``cond()`` holds: event loop turns first, then real time (worker threads take real time, more on a
+    loaded CI runner), with a generous deadline. Never assumes something lands within a fixed number of turns."""
+    deadline = time.monotonic() + timeout_s
+    turns = 0
+    while not cond():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        turns += 1
+        await asyncio.sleep(0 if turns < 100 else 0.001)
 
 
 class Inbox:

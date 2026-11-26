@@ -17,7 +17,7 @@ from viewportai.core import tool as core_tool
 from viewportai import hitl
 from viewportai.hitl import openai_agents as oa
 
-from .helpers import Inbox, gate_with
+from .helpers import Inbox, gate_with, until
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -106,11 +106,8 @@ class World:
         )
 
     async def until_asked(self, n: int = 1) -> str:
-        for _ in range(500):
-            if len(self.inbox.requests) >= n:
-                return self.inbox.requests[n - 1].approval_id
-            await asyncio.sleep(0)
-        raise AssertionError("no approval request was delivered")
+        await until(lambda: len(self.inbox.requests) >= n, "the approval request to be delivered")
+        return self.inbox.requests[n - 1].approval_id
 
 
 def outputs(result: RunResult) -> list[Any]:

@@ -19,9 +19,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypedDict, cast
+from typing import Any, Final, TypeAlias, TypedDict, cast
 
 from pydantic import SecretStr
+
+# Imported at runtime, not under TYPE_CHECKING: frameworks introspect the callables this module hands them
+# (typing.get_type_hints, inspect.signature), and Python 3.14 resolves their annotations lazily (PEP 649/749).
 from pydantic_ai import (
     AbstractToolset,
     ApprovalRequired,
@@ -32,23 +35,19 @@ from pydantic_ai import (
     ToolApproved,
     ToolDenied,
     ToolFailed,
+    ToolsetTool,
     WrapperToolset,
 )
 from pydantic_ai import Tool as PydanticTool
 from pydantic_core import to_jsonable_python
 from viewportai.core import Tool, ToolContext
 
+from ._authorization import Authorization
 from ._digest import freeze_args
 from ._errors import HitlError
-from ._gate import gated_by
+from ._gate import Gate, gated_by
 from ._pydantic_args import with_secrets
 from ._types import Actor
-
-if TYPE_CHECKING:
-    from pydantic_ai import ToolsetTool
-
-    from ._authorization import Authorization
-    from ._gate import Gate
 
 __all__ = [
     "ActionFields",

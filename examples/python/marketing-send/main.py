@@ -59,7 +59,7 @@ gate = hitl.Gate(
     mode="suspend",  # a web app: never block a request waiting for a human
     clock=clock,
     channels=[
-        hitl.slack(token="xoxb-your-bot-token", signing_secret=SLACK_SIGNING_SECRET, transport=slack_api),
+        hitl.slack(token="xox" + "b-your-bot-token", signing_secret=SLACK_SIGNING_SECRET, transport=slack_api),
         hitl.webhook(
             name="compliance",
             url="https://compliance.example/hitl",

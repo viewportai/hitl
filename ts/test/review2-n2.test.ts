@@ -5,10 +5,11 @@ import { approval } from "../src/ai-sdk/index.js";
 import { approve } from "../src/approvers/index.js";
 import type { HitlError } from "../src/errors.js";
 import { Gate } from "../src/gate.js";
+import { PostgresStore } from "../src/postgres/index.js";
 import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { HitlStore } from "../src/store/types.js";
-import { inbox } from "./helpers.js";
+import { inbox, waitFor } from "./helpers.js";
 
 const policy = {
   approvers: { finance: { channel: "inbox" } },
@@ -17,14 +18,16 @@ const policy = {
     cap: { deny: "issueRefund", limit: { max: 1, per: "24h" } },
   },
 };
-const flush = async () => {
-  for (let i = 0; i < 50; i++) await Promise.resolve();
-};
+const dsn = process.env.VIEWPORT_HITL_TEST_POSTGRES_DSN;
+let pgSeq = 0;
 
 describe("N2: leases are renewed while the effect runs; settle is owner-bound", () => {
   for (const [label, make] of [
     ["memory", () => new MemoryStore()],
     ["sqlite", () => new SqliteStore(":memory:", { driver: "better-sqlite3" })],
+    ...(dsn
+      ? ([["postgres", () => new PostgresStore(dsn, { prefix: `hitl_n2_${process.pid}_${++pgSeq}_` })]] as const)
+      : []),
   ] as const) {
     it(`${label}: a replay during a 10 minute effect is refused, the refund runs once (review b1)`, async () => {
       const clock = new FakeClock();
@@ -49,18 +52,19 @@ describe("N2: leases are renewed while the effect runs; settle is owner-bound", 
       const exec = (s.tools.issueRefund as { execute: (a: unknown, o: unknown) => Promise<unknown> }).execute;
       const opts = { toolCallId: "call_1", messages: [] };
       const first = exec({ amount: 900 }, opts);
+      // The keep-alive is the only clock timer: wait until it is scheduled again (its renewal landed) before each step.
       for (let i = 0; i < 6; i++) {
-        await flush();
-        await new Promise((r) => setTimeout(r, 2));
+        await waitFor(() => clock.pending > 0, "the next keep-alive renewal timer");
         clock.advance(100_000);
       }
-      await flush();
+      await waitFor(() => clock.pending > 0, "the last renewal to land");
       await expect(exec({ amount: 900 }, opts)).rejects.toThrow(/already executing/);
       release();
       expect(await first).toBe("ok");
       expect(refunds).toBe(1);
       await expect(exec({ amount: 900 }, opts)).rejects.toThrow(/already used/);
       await gate.idle();
+      if (store instanceof PostgresStore) await store.dropTables();
       await store.close?.();
     });
   }

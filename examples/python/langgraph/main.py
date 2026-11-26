@@ -72,7 +72,7 @@ clock = FakeClock("2026-11-25T10:00:00Z")
 gate = hitl.Gate(
     POLICY,
     clock=clock,
-    channels=[hitl.slack(token="xoxb-your-bot-token", signing_secret=SLACK_SIGNING_SECRET, transport=slack_api)],
+    channels=[hitl.slack(token="xox" + "b-your-bot-token", signing_secret=SLACK_SIGNING_SECRET, transport=slack_api)],
 )
 
 

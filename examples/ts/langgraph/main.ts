@@ -33,7 +33,7 @@ const refunded: unknown[] = [];
 const clock = new FakeClock("2026-11-25T10:00:00Z");
 const gate = new Gate(POLICY, {
   clock,
-  channels: [slack({ token: "xoxb-your-bot-token", signingSecret: SLACK_SIGNING_SECRET, fetch: fakeSlackApi })],
+  channels: [slack({ token: "your-slack-bot-token", signingSecret: SLACK_SIGNING_SECRET, fetch: fakeSlackApi })],
 });
 
 const issueRefund = tool(

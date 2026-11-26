@@ -230,7 +230,7 @@ denies that tenant's actions with ``hitl.policy_unavailable``."""
 
 _NO_POLICY = Policy.from_object({"default": "deny"})
 _SCOPE_KIND: Final = re.compile(r"(thread|session|actor|tenant):")
-MASK_PROBE_KEY: Final = "viewport-hitl-mask-probe-0000000000000000"
+MASK_PROBE_KEY: Final = "viewport-hitl-redaction-probe-00000000000"
 """A throwaway redaction key: H6-4 only compares which values the redaction changes."""
 """Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything."""
 
@@ -1618,7 +1618,7 @@ class Gate:
                 )
             approver, spec = resolved
             request = approval_request(current, name, spec)
-            # Signed links are bearer credentials: only an approver whose own channel issues them gets them (H2/Low),
+            # Signed links grant whoever holds them: only an approver whose own channel issues them gets them (H2/Low),
             # never a Slack or webhook delivery.
             link_name = (
                 spec.channel if spec is not None else (self._default_channel_name() if name == "default" else "")
@@ -3299,6 +3299,10 @@ class _GatedBase(Generic[P, R]):
         self.tool: Tool[Any] = gated
         """The gated core Tool: pass it to any adapter."""
         functools.update_wrapper(cast("Any", self), fn)
+        # Frameworks introspect the wrapper (LangChain, Pydantic): give it the function's own annotations and
+        # signature, so nothing resolves this class's annotations (Python 3.14 evaluates annotations lazily).
+        object.__setattr__(self, "__annotations__", dict(getattr(fn, "__annotations__", {}) or {}))
+        object.__setattr__(self, "__signature__", inspect.signature(fn))
         object.__setattr__(self, _MARK, gated_by(gated))
         self._gate = gate
 

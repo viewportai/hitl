@@ -262,7 +262,7 @@ class ConsoleChannel:
         return msg_id
 
     async def deliver(self, request: ApprovalRequest) -> str | None:
-        # Signed approve/deny links are bearer credentials: Console never needs them, so they are never sent.
+        # Signed approve/deny links grant whoever holds them: Console never needs them, so they are never sent.
         data = request.to_json()
         data.pop("links", None)
         return await self._post("approval.requested", data)

@@ -14,7 +14,7 @@ from viewportai.core.testing import FakeClock, SequentialIds
 from viewportai import hitl
 from viewportai.hitl.testing import sample_approval
 
-from .helpers import T0, Inbox
+from .helpers import T0, Inbox, until
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -151,10 +151,7 @@ async def test_a_failing_invalid_or_slow_resolver_denies_only_that_tenant() -> N
         r = await w.gate.authorize(refund(t, 900), wait=False)
         assert (r.status, r.code) == ("denied", "hitl.policy_unavailable")
     slow = asyncio.ensure_future(w.gate.authorize(refund("slow", 900), wait=False))
-    for _ in range(50):
-        if clock.pending:
-            break
-        await asyncio.sleep(0)
+    await until(lambda: clock.pending, "the policy resolver timeout on the clock")
     clock.advance(1000)
     assert (await slow).code == "hitl.policy_unavailable"
     assert (await w.gate.evaluate(refund("gone", 1))).effect == "deny"

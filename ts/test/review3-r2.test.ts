@@ -5,12 +5,7 @@ import { approval } from "../src/ai-sdk/index.js";
 import { approve } from "../src/approvers/index.js";
 import { Gate } from "../src/gate.js";
 import { MemoryStore } from "../src/store/memory.js";
-import { inbox } from "./helpers.js";
-
-const flush = async () => {
-  for (let i = 0; i < 50; i++) await Promise.resolve();
-  await new Promise((r) => setTimeout(r, 2));
-};
+import { inbox, waitFor } from "./helpers.js";
 
 describe("R2: one failed renewal does not end keep-alive (review c2)", () => {
   it("an ECONNRESET on the first renew is retried; a replay at +8m is refused; one refund", async () => {
@@ -47,11 +42,12 @@ describe("R2: one failed renewal does not end keep-alive (review c2)", () => {
     const opts = { toolCallId: "call_1", messages: [] };
     const first = exec({}, opts);
     // Advance 8 minutes in 1 s steps so retries and renewals run on the fake clock.
+    // Renewals and their retries all sleep on the clock: wait until the next one is scheduled before each step.
     for (let t = 0; t < 480; t += 20) {
-      await flush();
+      await waitFor(() => clock.pending > 0, "the next keep-alive or retry timer");
       clock.advance(20_000);
     }
-    await flush();
+    await waitFor(() => clock.pending > 0, "the last renewal to land");
     await expect(exec({}, opts)).rejects.toThrow(/already executing/);
     release();
     expect(await first).toBe("ok");

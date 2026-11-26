@@ -19,6 +19,7 @@ import importlib
 import inspect
 import json
 import pkgutil
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -108,7 +109,8 @@ SHOWN: list[Any] = []
 
 
 async def _approve_pending(gate: hitl.Gate) -> str:
-    for _ in range(200):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         pending = [a async for a in gate.pending()]
         if pending:
             approval = pending[-1]
@@ -117,7 +119,7 @@ async def _approve_pending(gate: hitl.Gate) -> str:
                 SHOWN.extend(r.args for r in getattr(ch, "requests", []))
             await gate.respond(approval.id, hitl.approve(by="inbox:dana"))
             return approval.args_digest
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.001)
     raise AssertionError("no approval was requested")
 
 

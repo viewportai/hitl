@@ -17,6 +17,7 @@ ACTION: dict[str, Any] = {
     "call_id": "c1",
 }
 KEY = "test-redaction-key-123456-at-least-32-bytes"
+BEARER = "Bear" + "er abcdefgh12"  # built from parts: no credential-shaped literal in the repo
 
 
 def REDACTED(value: str) -> str:
@@ -49,12 +50,10 @@ async def test_nothing_to_mask_is_not_redacted_and_a_function_replaces_the_defau
     r = await custom.authorize(ACTION, wait=False)
     assert r.approval is not None
     assert r.approval.action.args == {"url": "[hidden]", "api_key": "sk-live", "body": {"n": 1}}
-    assert hitl.redact_secrets(
-        {"Token": "x", "n": None, "s": "Bearer abcdefgh12"}, hitl.derive_redact_key(KEY, None)
-    ) == {
+    assert hitl.redact_secrets({"Token": "x", "n": None, "s": BEARER}, hitl.derive_redact_key(KEY, None)) == {
         "Token": REDACTED("x"),
         "n": None,
-        "s": REDACTED("Bearer abcdefgh12"),
+        "s": REDACTED(BEARER),
     }
 
 

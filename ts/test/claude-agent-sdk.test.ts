@@ -16,7 +16,7 @@ import type { ApprovalRequest } from "../src/channel/types.js";
 import { canUseTool, defaultHookTimeoutS, hooks, resumer, tools } from "../src/claude-agent-sdk/index.js";
 import { Gate } from "../src/gate.js";
 import type { Receipt } from "../src/receipts/chain.js";
-import { inbox, testGate } from "./helpers.js";
+import { inbox, testGate, waitFor } from "./helpers.js";
 
 const policy = {
   approvers: { finance: { channel: "inbox", timeout: "4h" } },
@@ -86,8 +86,7 @@ async function post(matchers: Partial<Record<string, HookCallbackMatcher[]>>, in
 }
 
 async function until(fn: () => boolean): Promise<void> {
-  for (let i = 0; i < 500 && !fn(); i++) await new Promise((r) => setTimeout(r, 2));
-  if (!fn()) throw new Error("condition not reached");
+  await waitFor(fn, "the condition");
 }
 
 async function receipts(store: { receipts: { read(): AsyncIterable<Receipt> } }): Promise<Receipt[]> {
@@ -404,7 +403,7 @@ describe("claude-agent-sdk hook timeout (review N8)", () => {
     const p = pre(h, preInput("Bash", { command: "ls" }, "t9"));
     await until(() => ch.requests.length === 1);
     clock.advance(49_000);
-    for (let i = 0; i < 50; i++) await Promise.resolve();
+    await waitFor(() => clock.pending > 0, "the hook's bounded wait timer");
     clock.advance(1_000);
     expect(await p).toMatchObject({
       permissionDecision: "deny",

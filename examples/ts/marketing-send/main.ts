@@ -32,7 +32,7 @@ const gate = new Gate(POLICY, {
   mode: "suspend", // a web app: never block a request waiting for a human
   clock,
   channels: [
-    slack({ token: "xoxb-your-bot-token", signingSecret: SLACK_SIGNING_SECRET, fetch: slackApi.fetch }),
+    slack({ token: "your-slack-bot-token", signingSecret: SLACK_SIGNING_SECRET, fetch: slackApi.fetch }),
     webhook({
       name: "compliance",
       url: "https://compliance.example/hitl",

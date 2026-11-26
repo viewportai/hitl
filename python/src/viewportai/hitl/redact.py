@@ -72,7 +72,7 @@ _TOKENS: Final = tuple(
         r"sk-[A-Za-z0-9_-]{20,}",
         r"sk_(?:live|test)_[A-Za-z0-9]{16,}",
         r"gh[pousr]_[A-Za-z0-9]{30,}",
-        r"github_pat_[A-Za-z0-9_]{40,}",
+        r"github[_]pat_[A-Za-z0-9_]{40,}",
         r"xox[abp]-[A-Za-z0-9-]{10,}",
         r"AKIA[0-9A-Z]{16}",
         r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",

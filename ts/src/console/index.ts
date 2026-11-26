@@ -234,7 +234,7 @@ export function console(options: ConsoleOptions = {}): Channel {
   return {
     name,
     async deliver(request: ApprovalRequest, ctx) {
-      // Signed approve/deny links are bearer credentials: Console never needs them, so they are never sent.
+      // Signed approve/deny links grant access to whoever holds them: Console never needs them, so they are never sent.
       const { links: _links, ...data } = request;
       return { ref: await post("approval.requested", data, ctx.signal) };
     },

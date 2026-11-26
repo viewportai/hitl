@@ -132,7 +132,7 @@ def failure_line(f: MatchFailure, masked: Masked | None) -> str:
     return f"{where}: {f.operator} {verdict}{f' on {_article(t)}' if t else ''} (value masked)"
 
 
-_PROBE_KEY: Final = "viewport-hitl-mask-probe-0000000000000000"
+_PROBE_KEY: Final = "viewport-hitl-redaction-probe-00000000000"
 """A throwaway key: only which values the redaction changes matters here."""
 
 

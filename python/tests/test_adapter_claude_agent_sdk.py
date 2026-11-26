@@ -28,7 +28,7 @@ from claude_agent_sdk.types import (
 from viewportai import hitl
 from viewportai.hitl import claude_agent_sdk as cas
 
-from .helpers import Inbox, gate_with
+from .helpers import Inbox, gate_with, until
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -123,11 +123,8 @@ class World:
         return await t.handler(args)
 
     async def until_asked(self, n: int = 1) -> str:
-        for _ in range(200):
-            if len(self.inbox.requests) >= n:
-                return self.inbox.requests[n - 1].approval_id
-            await asyncio.sleep(0)
-        raise AssertionError("no approval request was delivered")
+        await until(lambda: len(self.inbox.requests) >= n, "the approval request to be delivered")
+        return self.inbox.requests[n - 1].approval_id
 
 
 @pytest.fixture
@@ -511,8 +508,7 @@ async def test_resumer_background_errors_and_foreign_approvals() -> None:
 
     hook = cas.resumer(client=broken, on_error=lambda e, a: errors.append(str(e)))
     await hook(hitl.testing.sample_approval(resume={"adapter": "claude-agent-sdk", "session_id": "s-9"}))
-    for _ in range(5):
-        await asyncio.sleep(0)
+    await until(lambda: errors, "the resumer to report its error")
     assert errors == ["cli missing"]
     await hook(hitl.testing.sample_approval(resume={"adapter": "langgraph", "thread_id": "t"}))
     await hook(hitl.testing.sample_approval(resume=None))

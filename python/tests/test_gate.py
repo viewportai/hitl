@@ -17,7 +17,7 @@ from viewportai.core.testing import collect
 from viewportai import hitl
 from viewportai.hitl.testing import fake_gate
 
-from .helpers import REFUNDS, Inbox, gate_with
+from .helpers import REFUNDS, Inbox, gate_with, until
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -846,10 +846,9 @@ async def test_a_waiter_consumes_after_the_respond_receipts_land() -> None:
     inbox = Inbox()
     gate, _ = gate_with(REFUNDS, channels=[inbox], receipts=Slow())
     waiting = asyncio.ensure_future(gate.authorize(ACTION))
-    for _ in range(100):
-        if inbox.requests:
-            break
-        await asyncio.sleep(0)
+    # Each receipt write hops to a worker thread, which takes real time (more on a loaded CI runner): wait for the
+    # delivery itself, with a deadline, instead of a fixed number of event loop turns.
+    await until(lambda: inbox.requests, "the approval request to be delivered")
     await gate.respond(inbox.requests[0].approval_id, hitl.approve(by="inbox:dana"))
     auth = await waiting
     assert auth.status == "approved"

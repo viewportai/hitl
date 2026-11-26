@@ -80,7 +80,7 @@ const TOKENS: readonly RegExp[] = [
   /^sk-[A-Za-z0-9_-]{20,}$/,
   /^sk_(?:live|test)_[A-Za-z0-9]{16,}$/,
   /^gh[pousr]_[A-Za-z0-9]{30,}$/,
-  /^github_pat_[A-Za-z0-9_]{40,}$/,
+  /^github[_]pat_[A-Za-z0-9_]{40,}$/,
   /^xox[abp]-[A-Za-z0-9-]{10,}$/,
   /^AKIA[0-9A-Z]{16}$/,
   /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/,

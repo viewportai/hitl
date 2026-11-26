@@ -16,7 +16,7 @@ from viewportai.hitl.slack import slack
 from viewportai.hitl.testing import status_request
 from viewportai.hitl.webhook import webhook
 
-from .helpers import T0, Inbox
+from .helpers import T0, Inbox, until
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -122,10 +122,7 @@ async def test_the_wait_loop_pulls_on_the_clock_and_a_review_applies_once() -> N
         {"x": "ask"}, clock=clock, ids=SequentialIds(), channels=[ch], default_channel="remote", poll_ms=(1000, 1000)
     )
     p = asyncio.ensure_future(gate.authorize({"tool": "x", "call_id": "c1"}))
-    for _ in range(100):
-        if clock.pending:
-            break
-        await asyncio.sleep(0)
+    await until(lambda: clock.pending, "the waiter on the clock")
     a = await gate.get("apr_1")
     assert a is not None
     ch.held[a.id] = [
@@ -138,6 +135,7 @@ async def test_the_wait_loop_pulls_on_the_clock_and_a_review_applies_once() -> N
         clock.advance(1000)
         for _ in range(30):
             await asyncio.sleep(0)
+    assert p.done(), "the status pull never decided the approval"
     auth = await p
     assert auth.status == "approved"
     assert ch.queries[0].delivery.channel == "remote"

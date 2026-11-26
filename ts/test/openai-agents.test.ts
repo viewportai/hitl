@@ -16,7 +16,7 @@ import { z } from "zod";
 import { approve, deny } from "../src/approvers/index.js";
 import type { ApprovalRequest } from "../src/channel/types.js";
 import { isSuspended, onApproval, resume, run, type Suspended, tools } from "../src/openai-agents/index.js";
-import { inbox, testGate } from "./helpers.js";
+import { inbox, testGate, waitFor } from "./helpers.js";
 
 beforeAll(() => setTracingDisabled(true));
 
@@ -120,8 +120,7 @@ function toolOutput(model: ScriptedModel, callId: string): string | undefined {
 }
 
 async function until(fn: () => boolean): Promise<void> {
-  for (let i = 0; i < 500 && !fn(); i++) await new Promise((r) => setTimeout(r, 2));
-  if (!fn()) throw new Error("condition not reached");
+  await waitFor(fn, "the condition");
 }
 
 describe("openai-agents tools() with run()", () => {

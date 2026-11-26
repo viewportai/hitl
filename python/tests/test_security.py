@@ -286,7 +286,7 @@ async def test_link_tokens_answer_once() -> None:
     web._now = clock.now  # pyright: ignore[reportPrivateUsage]
     a = await gate.authorize(ACTION)
     assert a.approval is not None
-    # Signed links are bearer credentials: another channel's delivery never carries them (review H2/Low).
+    # Signed links grant whoever holds them: another channel's delivery never carries them (review H2/Low).
     assert inbox.requests[0].links is None
     links = await web.links(gate.request(a.approval, "finance"))
     assert set(links) == {"approve", "deny"}

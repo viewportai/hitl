@@ -9,7 +9,7 @@ from viewportai.core.testing import FakeClock, SequentialIds
 
 from viewportai import hitl
 
-from .helpers import T0, Inbox
+from .helpers import T0, Inbox, until
 
 POLICY: dict[str, Any] = {
     "approvers": {"finance": {"channel": "slack"}},
@@ -73,10 +73,7 @@ async def test_raises_returns_no_string_or_times_out_rejects() -> None:
 
     gate, aid, clock = await _answer(hangs)
     pending = asyncio.ensure_future(gate.respond(aid, hitl.approve(by="slack:UDANA")))
-    for _ in range(100):
-        if clock.pending:
-            break
-        await asyncio.sleep(0)
+    await until(lambda: clock.pending, "the identity resolver timeout on the clock")
     clock.advance(1000)
     r = await pending
     assert (r.status, r.code) == ("rejected", "hitl.identity_unavailable")

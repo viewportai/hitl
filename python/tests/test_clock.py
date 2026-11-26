@@ -10,7 +10,7 @@ from viewportai.core.testing import FakeClock
 from viewportai import hitl
 from viewportai.hitl._clock import ClockTimeout, sleep_on, within
 
-from .helpers import REFUNDS, T0, Inbox
+from .helpers import REFUNDS, T0, Inbox, until
 
 ACTION = {"tool": "issue_refund", "args": {"order_id": "A-1", "amount": 900}, "call_id": "toolu_1"}
 
@@ -30,11 +30,7 @@ class WallClock:
 
 
 async def _until_waiting(clock: SleepyClock) -> None:
-    for _ in range(1000):
-        if clock.pending:
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("nobody is waiting on the clock")
+    await until(lambda: clock.pending, "someone waiting on the clock")
 
 
 async def test_four_hour_expiry_fires_on_a_fake_clock_without_real_waiting() -> None:
@@ -45,9 +41,9 @@ async def test_four_hour_expiry_fires_on_a_fake_clock_without_real_waiting() -> 
     task = asyncio.ensure_future(gate.authorize(ACTION))
     await _until_waiting(clock)
     clock.advance(4 * 3_600_000)
-    auth = await asyncio.wait_for(task, 2)
+    auth = await asyncio.wait_for(task, 10)
     assert auth.status == "expired" and not auth.granted
-    assert time.monotonic() - started < 1, "no real waiting"
+    assert time.monotonic() - started < 5, "no real waiting (a 4 hour expiry; seconds allow a loaded runner)"
 
 
 async def test_scorer_timeout_runs_on_the_clock() -> None:
@@ -67,7 +63,7 @@ async def test_scorer_timeout_runs_on_the_clock() -> None:
     task = asyncio.ensure_future(gate.authorize({"tool": "x"}))
     await _until_waiting(clock)
     clock.advance(60_000)
-    auth = await asyncio.wait_for(task, 2)
+    auth = await asyncio.wait_for(task, 10)
     assert auth.status == "denied" and auth.decision.risk == 100
 
 
@@ -87,7 +83,7 @@ async def test_a_hanging_approver_never_outlives_the_approval() -> None:
     task = asyncio.ensure_future(gate.authorize({"tool": "x"}))
     await _until_waiting(clock)
     clock.advance(4 * 3_600_000)
-    auth = await asyncio.wait_for(task, 2)
+    auth = await asyncio.wait_for(task, 10)
     assert auth.status == "expired"
 
 

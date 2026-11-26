@@ -6,14 +6,10 @@ import { Gate } from "../src/gate.js";
 import { type Receipt, ReceiptLog, verifyReceipts } from "../src/receipts/chain.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { Conflict, ReceiptStore } from "../src/store/types.js";
-import { inbox } from "./helpers.js";
+import { inbox, waitFor } from "./helpers.js";
 
 const policy = { rules: { large: { ask: "issue_refund", when: { args: { amount: { gt: 50 } } } } }, default: "allow" };
 const refund = (amount: number, call = "c1") => ({ tool: "issue_refund", args: { amount }, call_id: call });
-
-async function settleMicrotasks(): Promise<void> {
-  for (let i = 0; i < 20; i++) await Promise.resolve();
-}
 
 describe("on_decided hooks are at-least-once", () => {
   it("a failing hook is retried with backoff on the injected clock, once per failure, until it succeeds", async () => {
@@ -32,15 +28,14 @@ describe("on_decided hooks are at-least-once", () => {
     const p = await gate.authorize(refund(900), { wait: false });
     await gate.respond(p.approval?.id as string, approve({ by: "inbox:dana" }));
     expect(calls).toHaveLength(1);
-    await settleMicrotasks();
+    await waitFor(() => clock.pending > 0, "the first retry timer");
     clock.advance(999);
-    await settleMicrotasks();
     expect(calls).toHaveLength(1);
     clock.advance(1);
-    await settleMicrotasks();
-    expect(calls).toHaveLength(2);
+    await waitFor(() => calls.length === 2, "the first retry");
+    await waitFor(() => clock.pending > 0, "the second retry timer");
     clock.advance(2000);
-    await settleMicrotasks();
+    await waitFor(() => calls.length === 3, "the second retry");
     await gate.idle();
     expect(calls).toEqual(["apr_1", "apr_1", "apr_1"]);
   });
@@ -66,9 +61,11 @@ describe("on_decided hooks are at-least-once", () => {
     });
     const p = await gate.authorize(refund(900), { wait: false });
     await gate.respond(p.approval?.id as string, approve({ by: "inbox:dana" }));
-    for (let i = 0; i < 5; i++) {
-      await settleMicrotasks();
+    // Each failed attempt schedules the next on the clock; after the last one nothing is pending.
+    while (bad < 3) {
+      await waitFor(() => clock.pending > 0 || bad >= 3, "the next hook retry timer");
       clock.advance(60_000);
+      await waitFor(() => clock.pending > 0 || bad >= 3 || errors.length > 0, "the retry to run");
     }
     await gate.idle();
     expect(bad).toBe(3);

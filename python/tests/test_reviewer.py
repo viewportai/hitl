@@ -13,7 +13,7 @@ import pytest
 
 from viewportai import hitl
 
-from .helpers import Inbox, gate_with
+from .helpers import Inbox, gate_with, until
 
 if TYPE_CHECKING:
     from viewportai.hitl import ApproverRef
@@ -92,12 +92,9 @@ async def test_reviewer_errors_and_timeouts_reject() -> None:
     gate2, clock = gate_with(policy({"permission": "p"}), channels=[Inbox()], reviewer=slow, reviewer_timeout_ms=1000)
     ap2 = await pending(gate2)
     task = asyncio.ensure_future(gate2.respond(ap2.id, hitl.approve(by="slack:UDANA")))
-    for _ in range(1000):
-        if clock.pending:
-            break
-        await asyncio.sleep(0)
+    await until(lambda: clock.pending, "the reviewer timeout on the clock")
     clock.advance(1000)
-    assert (await asyncio.wait_for(task, 2)).code == "hitl.not_a_member"
+    assert (await asyncio.wait_for(task, 10)).code == "hitl.not_a_member"
 
     gate3, _ = gate_with(policy({"permission": "p"}), channels=[Inbox()], reviewer=lambda *a: "yes")
     ap3 = await pending(gate3)

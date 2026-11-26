@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { approve } from "../src/approvers/index.js";
 import { Gate, type IdentityResolver } from "../src/gate.js";
 import { MemoryStore } from "../src/store/memory.js";
-import { inbox } from "./helpers.js";
+import { inbox, waitFor } from "./helpers.js";
 
 const policy = {
   approvers: { finance: { channel: "slack" } },
@@ -56,7 +56,7 @@ describe("H4: an identity resolver failure rejects, never falls back to raw ids"
       async (p) => (p.startsWith("slack:") ? new Promise<string>(() => {}) : dir[p]) as never,
     );
     const r = gate.respond(id, approve({ by: "slack:UDANA" }));
-    for (let i = 0; i < 50 && clock.pending === 0; i++) await Promise.resolve();
+    await waitFor(() => clock.pending > 0, "the identity lookup timer");
     clock.advance(1000);
     expect(await r).toMatchObject({ status: "rejected", code: "hitl.identity_unavailable" });
   });

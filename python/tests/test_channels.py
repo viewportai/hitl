@@ -111,12 +111,15 @@ def test_cli_default_identity_and_editor(monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def test_slack_deliver_update_and_card() -> None:
     rec = Recorder()
-    ch = hitl.slack(token="xoxb-1", signing_secret="s", channel="#fin", transport=rec)
+    ch_token = "test-bot-token"
+    ch = hitl.slack(token=ch_token, signing_secret="s", channel="#fin", transport=rec)
     ref = await ch.deliver(_request(links={"approve": "https://a", "deny": "https://d"}))
     assert ref == "C1:171.5"
     _method, url, headers, body = rec.calls[0]
     assert (
-        url.endswith("/chat.postMessage") and headers["authorization"] == "Bearer xoxb-1" and body["channel"] == "#fin"
+        url.endswith("/chat.postMessage")
+        and headers["authorization"] == f"Bearer {ch_token}"
+        and body["channel"] == "#fin"
     )
     text = json.dumps(body["blocks"])
     assert "<@U1>" not in text and "&lt;@U1&gt;" in text, "model-written text is escaped"

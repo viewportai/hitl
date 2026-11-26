@@ -40,7 +40,7 @@ function setup() {
     store: new MemoryStore(),
     clock,
     channels: [
-      slack({ token: "xoxb-test", signingSecret: "slack-secret", fetch: slackApi.fetch }),
+      slack({ token: "test-bot-token", signingSecret: "slack-secret", fetch: slackApi.fetch }),
       webhook({
         url: "https://ops.example/hook",
         secret: "whsec_c2VjcmV0LXNlY3JldA==",

@@ -9,7 +9,7 @@ import { PolicyError } from "../src/errors.js";
 import { Gate } from "../src/gate.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { HitlStore, ReceiptStore } from "../src/store/types.js";
-import { inbox, testGate } from "./helpers.js";
+import { inbox, testGate, waitFor } from "./helpers.js";
 
 const D = (c: string) => `sha256:${c.repeat(64)}`;
 const policy = {
@@ -428,7 +428,7 @@ describe("host reviewer (D3)", () => {
     });
     const p = await gate.authorize(refund(900), { wait: false });
     const pending = gate.respond(p.approval?.id as string, approve({ by: "inbox:dana" }));
-    for (let i = 0; i < 100 && clock.pending === 0; i++) await new Promise((r) => setImmediate(r));
+    await waitFor(() => clock.pending > 0, "the reviewer timeout");
     clock.advance(1000);
     expect(await pending).toMatchObject({ status: "rejected", code: "hitl.not_a_member" });
   });

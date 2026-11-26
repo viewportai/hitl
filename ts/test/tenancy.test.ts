@@ -15,7 +15,7 @@ import { FileReceipts } from "../src/receipts/file.js";
 import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { HitlStore, ReceiptStore } from "../src/store/types.js";
-import { inbox } from "./helpers.js";
+import { inbox, waitFor } from "./helpers.js";
 
 const dir = mkdtempSync(join(tmpdir(), "hitl-tenancy-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -154,7 +154,7 @@ describe("CR-HITL-6: two tenants on one gate", () => {
       expect(r.code).toBe("hitl.policy_unavailable");
     }
     const slow = gate.authorize(refund("slow", 900), { wait: false });
-    for (let i = 0; i < 20 && clock.pending === 0; i++) await Promise.resolve();
+    await waitFor(() => clock.pending > 0, "the policy resolver timeout");
     clock.advance(1000);
     expect((await slow).code).toBe("hitl.policy_unavailable");
     expect((await gate.evaluate(refund("gone", 1))).effect).toBe("deny");

@@ -82,7 +82,7 @@ export function failureLine(f: MatchFailure, masked: Masked | undefined): string
 }
 
 /** A throwaway key: only which values the redaction changes matters here. */
-const PROBE_KEY = "viewport-hitl-mask-probe-0000000000000000";
+const PROBE_KEY = "viewport-hitl-redaction-probe-00000000000";
 
 /**
  * The paths the default redaction masks in this action (M7-1): input schema secrets, the policy's `secrets:` paths

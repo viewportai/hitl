@@ -3,11 +3,9 @@ import { FakeClock } from "@viewportai/core/testing";
 import { describe, expect, it } from "vitest";
 import { Gate } from "../src/gate.js";
 import type { ReceiptStore } from "../src/store/types.js";
-import { inbox } from "./helpers.js";
+import { inbox, waitFor } from "./helpers.js";
 
-const until = async (cond: () => boolean) => {
-  for (let i = 0; i < 1000 && !cond(); i++) await new Promise((r) => setImmediate(r));
-};
+const until = (cond: () => boolean) => waitFor(cond, "the fake clock to have a pending timer");
 const riskPolicy = { risk: ["slow"], rules: { ok: { allow: "t" }, risky: { deny: "*", when: { risk: { gte: 80 } } } } };
 
 describe("waits use the injected clock", () => {

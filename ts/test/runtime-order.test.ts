@@ -9,7 +9,7 @@ import { Gate } from "../src/gate.js";
 import { FileReceipts } from "../src/receipts/file.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { ReceiptStore } from "../src/store/types.js";
-import { inbox } from "./helpers.js";
+import { inbox, waitFor } from "./helpers.js";
 
 describe("same: $.call_id at runtime (no framework call id)", () => {
   it("a plain gated function in a core trace: each call needs its own approval, matched by its tool_call event id", async () => {
@@ -86,8 +86,10 @@ describe("receipt order under a concurrent respond", () => {
           },
         );
         const waiting = gate.authorize({ tool: "x", call_id: "c1" });
-        for (let i = 0; i < 200 && ch.requests.length === 0; i++) await new Promise((r) => setTimeout(r, 1));
-        await gate.respond(ch.requests[0]?.approval_id as string, approve({ by: "inbox:dana" }));
+        await waitFor(() => ch.requests.length > 0, "the approval request");
+        const req = ch.requests[0];
+        expect(req).toBeDefined();
+        await gate.respond(req?.approval_id as string, approve({ by: "inbox:dana" }));
         expect((await waiting).status).toBe("approved");
         const kinds: string[] = [];
         for await (const r of file.read()) kinds.push(`${r.kind}${r.phase ? `:${r.phase}` : ""}`);

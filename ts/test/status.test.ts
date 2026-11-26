@@ -9,7 +9,7 @@ import { MemoryStore } from "../src/store/memory.js";
 import { statusRequest } from "../src/testing/index.js";
 import type { ReviewInput } from "../src/types.js";
 import { webhook } from "../src/webhook/index.js";
-import { inbox } from "./helpers.js";
+import { inbox, waitFor } from "./helpers.js";
 
 const policy = {
   approvers: { ops: { channel: "webhook" }, other: { channel: "inbox" } },
@@ -132,7 +132,7 @@ describe("Channel.status pulls missed answers (Console H7)", () => {
       { clock, ids: new SequentialIds(), channels: [ch], defaultChannel: "remote", pollMs: { min: 1000, max: 1000 } },
     );
     const p = gate.authorize({ tool: "x", call_id: "c1" });
-    for (let i = 0; i < 50 && clock.pending === 0; i++) await Promise.resolve();
+    await waitFor(() => clock.pending > 0, "the status poll timer");
     const a = (await gate.get("apr_1")) as NonNullable<Awaited<ReturnType<Gate["get"]>>>;
     ch.held.set(a.id, [
       { answer: "deny", by: "remote:x" } as ReviewInput,

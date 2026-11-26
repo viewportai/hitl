@@ -62,7 +62,7 @@ import {
   tools as oaTools,
 } from "../src/openai-agents/index.js";
 import type { Receipt } from "../src/receipts/chain.js";
-import { inbox, testGate } from "./helpers.js";
+import { inbox, testGate, waitFor } from "./helpers.js";
 
 const policy = {
   approvers: { finance: { channel: "inbox", timeout: "4h" } },
@@ -208,7 +208,7 @@ const DRIVERS: Record<string, MakeDriver> = {
         void hook.then((out) => {
           updated = (out as { hookSpecificOutput?: { updatedInput?: unknown } }).hookSpecificOutput?.updatedInput;
         });
-        for (let i = 0; i < 500 && fx.ch.requests.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
+        await waitFor(() => fx.ch.requests.length > 0, "the approval request");
         fx.hook = hook;
       },
       // The MCP server validates what it receives (the hook's updatedInput, or mutated args) before the handler.
@@ -241,7 +241,7 @@ const DRIVERS: Record<string, MakeDriver> = {
         void decided.then((r) => {
           updated = (r as { updatedInput?: unknown }).updatedInput;
         });
-        for (let i = 0; i < 500 && fx.ch.requests.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
+        await waitFor(() => fx.ch.requests.length > 0, "the approval request");
         fx.hook = decided;
       },
       // Without a ticket for these args the handler would ask again in wait mode: bounded here, it never runs.
@@ -513,7 +513,7 @@ describe("adapter conformance invariant: run loops, built-in tools, hosted MCP",
     };
     // A built-in tool runs with the hook's updatedInput: it must be exactly the approved args.
     const first = call("tu-1");
-    for (let i = 0; i < 500 && fx.ch.requests.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
+    await waitFor(() => fx.ch.requests.length > 0, "the approval request");
     const id = await expectMasked(fx);
     await fx.gate.respond(id, approve({ by: "inbox:dana" }));
     const out = await first;
@@ -558,7 +558,7 @@ describe("adapter conformance invariant: run loops, built-in tools, hosted MCP",
       "tu-2",
       { signal: new AbortController().signal },
     );
-    for (let i = 0; i < 500 && fx.ch.requests.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
+    await waitFor(() => fx.ch.requests.length > 0, "the approval request");
     await fx.gate.respond(await expectMasked(fx), approve({ by: "inbox:dana" }));
     await p;
     await post(
@@ -589,7 +589,7 @@ describe("adapter conformance invariant: run loops, built-in tools, hosted MCP",
         rawItem: { type: "hosted_tool_call", id: "m1", name: "pay" },
       }) as unknown as RunToolApprovalItem;
     const answer = fn({} as never, item(A));
-    for (let i = 0; i < 500 && fx.ch.requests.length === 0; i++) await new Promise((r) => setTimeout(r, 2));
+    await waitFor(() => fx.ch.requests.length > 0, "the approval request");
     const id = await expectMasked(fx);
     await fx.gate.respond(id, approve({ by: "inbox:dana" }));
     expect(await answer).toEqual({ approve: true });

@@ -24,7 +24,6 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import (
-    TYPE_CHECKING,
     Any,
     Final,
     Generic,
@@ -37,6 +36,8 @@ from typing import (
     overload,
 )
 
+# Imported at runtime, not under TYPE_CHECKING: frameworks introspect the callables this module hands them
+# (typing.get_type_hints, inspect.signature), and Python 3.14 resolves their annotations lazily (PEP 649/749).
 from agents import (
     Agent,
     FunctionTool,
@@ -44,29 +45,23 @@ from agents import (
     Runner,
     RunResult,
     RunState,
+    ToolApprovalItem,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
     function_tool,
     tool_input_guardrail,
 )
 from agents.function_schema import function_schema
+from agents.tool_context import ToolContext as AgentsToolContext
 from pydantic_core import to_jsonable_python
-from viewportai.core import Tool, ToolContext
+from viewportai.core import Event, Tool, ToolContext
 
+from ._authorization import Authorization
 from ._digest import freeze_args
 from ._errors import HitlError
-from ._gate import gated_by
+from ._gate import Gate, gated_by
 from ._pydantic_args import with_secrets
-from ._types import Actor
-
-if TYPE_CHECKING:
-    from agents import ToolApprovalItem
-    from agents.tool_context import ToolContext as AgentsToolContext
-    from viewportai.core import Event
-
-    from ._authorization import Authorization
-    from ._gate import Gate
-    from ._types import Approval
+from ._types import Actor, Approval
 
 __all__ = [
     "ActionFields",

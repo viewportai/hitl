@@ -51,7 +51,29 @@ const read = (dir: string, base = root): Vector[] =>
   readdirSync(join(base, dir))
     .filter((f) => f.endsWith(".yaml"))
     .sort()
-    .map((f) => ({ file: `${dir}/${f}`, doc: loadYaml(readFileSync(join(base, dir, f), "utf8")).value as Doc }));
+    .map((f) => ({
+      file: `${dir}/${f}`,
+      doc: decodeConcat(loadYaml(readFileSync(join(base, dir, f), "utf8")).value) as Doc,
+    }));
+
+/**
+ * Vector encoding (spec/conformance/README.md): any string may be written as `{ concat: [parts] }`, so no tracked file
+ * holds a credential-shaped literal. Decoded before use.
+ */
+function decodeConcat(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(decodeConcat);
+  if (typeof v !== "object" || v === null) return v;
+  const o = v as Record<string, unknown>;
+  const keys = Object.keys(o);
+  if (
+    keys.length === 1 &&
+    keys[0] === "concat" &&
+    Array.isArray(o.concat) &&
+    o.concat.every((x) => typeof x === "string")
+  )
+    return (o.concat as string[]).join("");
+  return Object.fromEntries(keys.map((k) => [k, decodeConcat(o[k])]));
+}
 
 const results: Doc[] = [];
 const record = (file: string, name: string, fields: Doc) => results.push({ file, case: name, ...fields });

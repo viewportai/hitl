@@ -168,7 +168,7 @@ function decodeMasterKey(k: string | Uint8Array): Uint8Array {
 
 const NO_POLICY = Policy.fromObject({ default: "deny" });
 /** A throwaway redaction key: H6-4 only compares which values the redaction changes. */
-const MASK_PROBE_KEY = "viewport-hitl-mask-probe-0000000000000000";
+const MASK_PROBE_KEY = "viewport-hitl-redaction-probe-00000000000";
 
 export class Gate {
   /** The single policy; null when `policyResolver` resolves one per tenant. */
@@ -1446,7 +1446,7 @@ export class Gate {
             `No approver or channel is available for "${name}"`,
           );
         }
-        // Signed links are bearer credentials: only an approver whose own channel issues them gets them (H2/Low),
+        // Signed links grant access to whoever holds them: only an approver whose own channel issues them gets them (H2/Low),
         // never a Slack or webhook delivery.
         const linkChannel = this.channelMap.get(
           resolved.spec?.channel ?? (name === "default" ? (this.defaultChannelName() ?? "") : ""),

@@ -114,6 +114,7 @@ runtime-evaluated-base-classes = ["pydantic.BaseModel", "viewportai.hitl._types.
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["ANN", "PLR", "S", "PLC0415", "PT011", "PT018", "ASYNC110"]  # composite asserts state one property; tests poll other tasks
 "src/viewportai/hitl/testing.py" = ["S101", "PT018"]
+"src/viewportai/hitl/{langgraph,openai_agents,claude_agent_sdk,pydantic_ai}.py" = ["TC001", "TC002", "TC003"]  # frameworks introspect our callables at runtime (Python 3.14 lazy annotations)
 "src/viewportai/hitl/{sqlite,postgres}.py" = ["S608"]  # only validated table names are interpolated; values are parameters  # store_contract is an assertion suite for users' tests
 
 [tool.pyright]

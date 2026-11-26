@@ -27,33 +27,35 @@ import math
 import re
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+
+# Imported at runtime, not under TYPE_CHECKING: frameworks introspect the callables this module hands them
+# (typing.get_type_hints, inspect.signature), and Python 3.14 resolves their annotations lazily (PEP 649/749).
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypedDict, TypeGuard, cast
+from typing import Any, Final, Literal, Protocol, TypeAlias, TypedDict, TypeGuard, cast
 
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    HookContext,
+    HookInput,
+    HookJSONOutput,
     HookMatcher,
+    Message,
     PermissionResultAllow,
     PermissionResultDeny,
     SdkMcpTool,
+    ToolPermissionContext,
 )
+from claude_agent_sdk.types import HookEvent, PermissionUpdate
 from viewportai.core import glob_to_regex, jcs_digest
 
+from ._authorization import Authorization
 from ._clock import ClockTimeout, within
 from ._digest import freeze_args
 from ._errors import HitlError
-from ._types import Actor
-
-if TYPE_CHECKING:
-    from contextlib import AbstractAsyncContextManager
-
-    from claude_agent_sdk import HookContext, HookInput, HookJSONOutput, Message, ToolPermissionContext
-    from claude_agent_sdk.types import HookEvent, PermissionUpdate
-
-    from ._authorization import Authorization
-    from ._gate import Gate
-    from ._types import Approval
+from ._gate import Gate
+from ._types import Actor, Approval
 
 __all__ = [
     "ActionFields",

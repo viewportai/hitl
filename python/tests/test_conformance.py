@@ -49,12 +49,26 @@ ROOT = Path(__file__).resolve().parents[2] / "spec" / "conformance"
 RESULTS: list[Doc] = []
 
 
+def _decode_concat(v: Any) -> Any:
+    """Vector encoding (spec/conformance/README.md): any string may be written as ``{concat: [parts]}``, so no tracked
+    file holds a credential-shaped literal. Decoded before use."""
+    if isinstance(v, list):
+        return [_decode_concat(x) for x in cast("list[Any]", v)]
+    if isinstance(v, dict):
+        d = cast("dict[str, Any]", v)
+        parts = d.get("concat")
+        if len(d) == 1 and isinstance(parts, list) and all(isinstance(x, str) for x in cast("list[Any]", parts)):
+            return "".join(cast("list[str]", parts))
+        return {k: _decode_concat(x) for k, x in d.items()}
+    return v
+
+
 def _vectors(suite: str, root: Path | None = None) -> list[tuple[str, Doc]]:
     folder = (root or ROOT) / suite
     if not folder.is_dir():
         return []
     return [
-        (f"{suite}/{f.name}", cast("Doc", load_yaml(f.read_text("utf-8")).value))
+        (f"{suite}/{f.name}", cast("Doc", _decode_concat(load_yaml(f.read_text("utf-8")).value)))
         for f in sorted(folder.iterdir(), key=lambda p: p.name)
         if f.name.endswith(".yaml")
     ]
