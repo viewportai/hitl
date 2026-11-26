@@ -1,13 +1,22 @@
 // Invariants are rules over the whole conversation, not one call: "one charge per booking" and "no text message
 // without consent". The gate enforces them before each side effect, from the history of what actually ran.
 import assert from "node:assert/strict";
-import { ActionDenied, type Authorization, Gate } from "@viewportai/hitl";
+import { ActionDenied, type ApprovalRequest, type Authorization, approve, type Channel, Gate } from "@viewportai/hitl";
 import { FakeClock } from "@viewportai/hitl/testing";
 
 const POLICY = `${import.meta.dirname}/policies/booking.yaml`;
 
+const asked: ApprovalRequest[] = [];
+const desk: Channel = {
+  name: "desk",
+  async deliver(request) {
+    asked.push(request);
+    return {};
+  },
+};
+
 // #region tools
-const gate = new Gate(POLICY, { clock: new FakeClock("2026-11-25T10:00:00Z") });
+const gate = new Gate(POLICY, { channels: [desk], clock: new FakeClock("2026-11-25T10:00:00Z") });
 
 const chargeCard = gate.tool({
   name: "charge_card",
@@ -65,6 +74,27 @@ const twice = await refusal(chargeCard({ booking_id: "B-9", amount: 120 }, turn(
 await chargeCard({ booking_id: "B-10", amount: 80 }, turn()); // another booking is fine
 // #endregion
 assert.deepEqual((twice.authorization as Authorization).decision.rules, ["invariant:one charge per booking"]);
+
+// #region correlation
+// `same: $.call_id`: an approval covers exactly the call it was given for.
+const refund = (callId: string) => ({
+  tool: "refund_booking",
+  args: { booking_id: "B-9" },
+  call_id: callId,
+  context: { thread_id: "booking-chat-42" },
+});
+const first = await gate.authorize(refund("call_r1"), { wait: false }); // "pending": no approval for call_r1 yet
+await gate.respond(first.approval?.id as string, approve({ by: "desk:dana" }));
+const ran = await gate.authorize(refund("call_r1"), { wait: false }); // "approved": the approval is for this call
+await ran.succeeded();
+
+const second = await gate.authorize(refund("call_r2"), { wait: false }); // a second refund call
+console.log(first.status, ran.status, second.status, second.decision.rules);
+// pending approved pending [ 'invariant:every refund approved by a person' ]
+// #endregion
+assert.deepEqual([first.status, ran.status, second.status], ["pending", "approved", "pending"]);
+assert.deepEqual(second.decision.rules, ["invariant:every refund approved by a person"]);
+assert.equal(asked.length, 2, "each refund call gets its own request");
 
 // A policy explains itself: the same trace `viewport-hitl explain` prints.
 const decision = await gate.evaluate({

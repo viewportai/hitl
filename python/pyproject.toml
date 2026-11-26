@@ -25,6 +25,8 @@ dependencies = ["viewport-core>=0.1.0", "pydantic>=2.7"]
 slack = ["httpx>=0.27"]
 postgres = ["psycopg[binary]>=3.2"]
 otel = ["opentelemetry-api>=1.27"]
+# Ed25519 verification for the Console channel (hitl.console).
+sign = ["cryptography>=42"]
 # Adapter extras, verified Nov 25: langchain 1.5.2, langgraph 1.2.24, claude-agent-sdk 0.2.189 (on_failure needs
 # >= 0.2.177), openai-agents 0.26.0, pydantic-ai-slim 2.75.0.
 langgraph = ["langchain>=1.5", "langgraph>=1.2"]
@@ -67,7 +69,7 @@ dev = [
   "mypy>=1.13",
   "httpx>=0.27",
   # The adapter tests run against the real SDKs (offline fakes, no keys).
-  "viewport-hitl[langgraph,claude-agent-sdk,openai-agents,pydantic-ai]",
+  "viewport-hitl[langgraph,claude-agent-sdk,openai-agents,pydantic-ai,sign]",
 ]
 
 [tool.pytest.ini_options]

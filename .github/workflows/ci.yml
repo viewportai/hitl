@@ -8,7 +8,8 @@ permissions:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
-# Until @viewportai/core is published, core is checked out next to this repo (../core), as in local development.
+# Until @viewportai/core is published, hitl and core are checked out side by side (CI layout convention), so
+# link:../../core/ts and ../../core/python resolve as in local development. CORE_DEPLOY_KEY reads viewportai/core.
 # The Postgres service backs the store contract tests (skipped when the DSN is unset).
 env:
   VIEWPORT_HITL_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/hitl_test
@@ -34,13 +35,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: hitl }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: viewportai/core, path: core }
+        with: { repository: viewportai/core, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}" }
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { package_json_file: hitl/package.json }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with: { node-version: "${{ matrix.node }}" }
-      - run: cd core && pnpm install && pnpm --filter @viewportai/core build
-      - run: cd hitl && make setup-ts lint-ts types-ts test-ts build-ts
+        with: { node-version: "${{ matrix.node }}", cache: pnpm, cache-dependency-path: hitl/pnpm-lock.yaml }
+      - run: make setup-ts build-ts
+        working-directory: core
+      - run: make setup-ts lint-ts types-ts test-ts build-ts
+        working-directory: hitl
   python:
     runs-on: ubuntu-latest
     strategy:
@@ -62,10 +65,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: hitl }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: viewportai/core, path: core }
+        with: { repository: viewportai/core, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}" }
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with: { python-version: "${{ matrix.python }}" }
-      - run: cd hitl && make setup-py lint-py types-py test-py build-py
+        with: { python-version: "${{ matrix.python }}", cache-dependency-glob: hitl/python/uv.lock }
+      - run: make setup-py lint-py types-py test-py build-py
+        working-directory: hitl
   conformance:
     needs: [ts, python]
     runs-on: ubuntu-latest
@@ -73,11 +77,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: hitl }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: viewportai/core, path: core }
+        with: { repository: viewportai/core, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}" }
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { package_json_file: hitl/package.json }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with: { node-version: 22 }
+        with: { node-version: 22, cache: pnpm, cache-dependency-path: hitl/pnpm-lock.yaml }
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - run: cd core && pnpm install && pnpm --filter @viewportai/core build
-      - run: cd hitl && make setup conformance examples docs
+        with: { cache-dependency-glob: hitl/python/uv.lock }
+      - run: make setup-ts build-ts
+        working-directory: core
+      - run: make setup build-ts conformance examples docs
+        working-directory: hitl

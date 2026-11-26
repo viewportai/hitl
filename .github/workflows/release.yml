@@ -1,8 +1,7 @@
 name: release
 # Written and committed, never run without the owner's yes (FOUNDATIONS 10.6).
 on:
-  push:
-    branches: [main]
+  workflow_dispatch: # manual only until the owner approves releases
 permissions:
   contents: read
 jobs:

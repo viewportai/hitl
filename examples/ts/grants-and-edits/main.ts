@@ -104,4 +104,25 @@ assert.equal("approval" in result && result.approval.status, "denied");
 const blocked = await gate.authorize(discount(20, "call_6", "t-7"), { wait: false });
 assert.equal(blocked.granted, false);
 
+// #region redeem
+// An execution wrapper (what adapters install) redeems right before the side effect. It never creates an approval.
+const fourth = await gate.authorize(discount(30, "call_7", "t-8"), { wait: false }); // "pending"
+await gate.respond(
+  fourth.approval?.id as string,
+  approve({ by: "sales:ana", edited_args: { order_id: "A-7", percent: 20 } }),
+);
+
+const tampered = await gate.redeem(discount(45, "call_7", "t-8")); // args changed after approval
+console.log(tampered.status, tampered.code); // denied hitl.not_approved: refused, nobody notified
+
+const redeemed = await gate.redeem(discount(30, "call_7", "t-8")); // the call that was approved
+console.log(redeemed.status, redeemed.args); // approved { order_id: 'A-7', percent: 20 }: the approver's edit
+// #endregion
+assert.deepEqual([tampered.status, tampered.code], ["denied", "hitl.not_approved"]);
+assert.equal(redeemed.status, "approved");
+assert.deepEqual(redeemed.args, { order_id: "A-7", percent: 20 });
+const asked = inbox.length;
+assert.equal((await gate.redeem(discount(45, "call_8", "t-8"))).code, "hitl.not_approved");
+assert.equal(inbox.length, asked, "redeem never creates or delivers an approval");
+
 console.log("grants-and-edits: ok");

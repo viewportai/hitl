@@ -16,9 +16,11 @@ A resolver that throws, returns something invalid or times out (`policy_resolver
 `hitl.policy_unavailable`. `gate.policy_for(tenant)` / `gate.policyFor(tenant)` returns the resolved policy.
 Approvers and membership come from the approval's own tenant policy.
 
-<include lang="ts" meta='title="main.ts"'>../../examples/ts/multi-tenant/main.ts#gate</include>
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/multi-tenant/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/multi-tenant/main.ts#gate</include>
 
-<include lang="ts" meta='title="main.ts"'>../../examples/ts/multi-tenant/main.ts#tenants</include>
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/multi-tenant/main.py#tenants</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/multi-tenant/main.ts#tenants</include>
 
 Channels see the tenant on every request, and `approval` events carry it.
 
@@ -27,11 +29,13 @@ Channels see the tenant on every request, and `approval` events carry it.
 With receipts in the store, each tenant has its own hash chain, with its own sequence and head. Tenants never wait on
 one another's appends, and each chain verifies alone. Actions without a tenant go on the default chain.
 
-<include lang="ts" meta='title="main.ts"'>../../examples/ts/multi-tenant/main.ts#chains</include>
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/multi-tenant/main.py#chains</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/multi-tenant/main.ts#chains</include>
 
 From a shell:
 
 ```sh
+viewport-hitl receipts verify .viewport/hitl.sqlite --chain acme
 npx @viewportai/hitl receipts verify .viewport/hitl.sqlite --chain acme
 ```
 
@@ -39,17 +43,6 @@ npx @viewportai/hitl receipts verify .viewport/hitl.sqlite --chain acme
 
 - `gate.pending(tenant=...)` and the store's `list({ tenant })` take one tenant, a list, or `null` for tenant-less
   approvals. The filter runs in the store query, never after fetching.
-- `sqlite(path, { readonly: true })` and `postgres(dsn, { readonly: true })` (TypeScript) open a store without migrations and
-  without writes (a write raises `hitl.read_only`). Receipt reads page with `read({ chain, fromSeq, limit })`.
-
-## Availability
-
-| | TypeScript | Python |
-|---|---|---|
-| `tenant` partitioning | yes | yes |
-| Policy resolver, `policy_unavailable` | yes | yes |
-| Tenant filters on `pending` and store `list` | yes | yes |
-| Per-tenant receipt chains, `--chain` | yes | not yet |
-| Read-only stores | yes | not yet |
-
-The runnable example is TypeScript only until the Python port has per-tenant chains and read-only stores.
+- `hitl.sqlite(path, readonly=True)` / `sqlite(path, { readonly: true })`, and the same for Postgres, open a store
+  without migrations and without writes (a write raises `hitl.read_only`). Receipt reads page with
+  `read(chain=, from_seq=, limit=)` / `read({ chain, fromSeq, limit })`.

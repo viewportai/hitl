@@ -8,6 +8,7 @@ from ._chain import (
     VerifyError,
     VerifyResult,
     digest_receipt,
+    operator_action_entry,
     seal,
     verify_receipts,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "VerifyResult",
     "digest_receipt",
     "file_receipts",
+    "operator_action_entry",
     "seal",
     "verify_receipts",
 ]

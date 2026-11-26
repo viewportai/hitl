@@ -1,0 +1,9 @@
+{
+  "name": "@viewportai/hitl-example-rbac-reviewer",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@viewportai/core": "^0.1.0",
+    "@viewportai/hitl": "workspace:*"
+  }
+}

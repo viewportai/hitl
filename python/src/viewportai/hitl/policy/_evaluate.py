@@ -89,6 +89,8 @@ class Decision:
     timeout_ms: int | None = None
     on_timeout: OnTimeout = "deny"
     trace: tuple[RuleTrace, ...] = field(default=(), repr=False)
+    edits_redacted: bool = False
+    """Every applied ask rule says ``edits: redacted``: edits stay allowed over redacted args (Console H6)."""
 
     @property
     def allowed(self) -> bool:
@@ -126,6 +128,7 @@ class Decision:
             "policy_digest": self.policy_digest,
             "limited": list(self.limited),
             "edits": self.edits,
+            **({"edits_redacted": True} if self.edits and self.edits_redacted else {}),
             "timeout_ms": self.timeout_ms,
             "on_timeout": self.on_timeout,
             "trace": [t.to_json() for t in self.trace],
@@ -289,6 +292,7 @@ def evaluate_policy(
     requirements: list[Requirement] = []
     limited: list[str] = []
     edits = False
+    edits_redacted = False
     timeout_ms: int | None = None
     on_timeout: OnTimeout = "deny"
     if effect == "ask":
@@ -318,6 +322,7 @@ def evaluate_policy(
                 timeouts.append(tm)
             on_timeouts.append((spec.on_timeout if spec else None) or "deny")
         edits = bool(asks) and all(r.edits for r in asks)
+        edits_redacted = edits and all(r.edits_redacted for r in asks)
         timeout_ms = min(timeouts) if timeouts else None
         on_timeout = "allow" if on_timeouts and all(o == "allow" for o in on_timeouts) else "deny"
 
@@ -358,6 +363,7 @@ def evaluate_policy(
         timeout_ms=timeout_ms,
         on_timeout=on_timeout,
         trace=trace,
+        edits_redacted=edits_redacted,
     )
 
 
@@ -412,6 +418,7 @@ def apply_invariants(
             reason=reason(denies[0]),
             requirements=(),
             edits=False,
+            edits_redacted=False,
             timeout_ms=None,
             on_timeout="deny",
             limited=(),
@@ -437,6 +444,7 @@ def apply_invariants(
             reason=reason(asks[0]) if from_allow else decision.reason,
             requirements=requirements if from_allow else (*decision.requirements, *requirements),
             edits=False if from_allow else decision.edits,
+            edits_redacted=False if from_allow else decision.edits_redacted,
             timeout_ms=timeout_ms,
             on_timeout="deny",
             trace=trace,

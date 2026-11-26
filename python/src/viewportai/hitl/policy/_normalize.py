@@ -31,6 +31,11 @@ if TYPE_CHECKING:
 POLICY_OPERATORS: Final[tuple[MatcherOperator, ...]] = tuple(o for o in MATCHER_OPERATORS if o != "judge")
 """Every core operator except ``judge``: policy evaluation is deterministic and offline."""
 
+POLICY_PARSE_JSON_STRINGS: Final = False
+"""HITL never reads a string as JSON (owner decision, core 38cd12d): a string arg is a string, so a model cannot pass
+``'{"amount": 5}'`` to satisfy an object condition. Fixed for every policy, so the policy digest (over the authored
+documents) does not need to carry it: changing it is a HITL release, not a policy edit."""
+
 EFFECTS: Final[tuple[Effect, ...]] = ("allow", "ask", "deny")
 _RANK: Final[Mapping[str, int]] = {"allow": 0, "ask": 1, "deny": 2}
 
@@ -144,6 +149,8 @@ class Rule:
     tenant: str | None
     source: Source | None
     doc: Mapping[str, object]
+    edits_redacted: bool = False
+    """``edits: redacted``: edits stay allowed even when the request's args were redacted (Console H6)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,7 +309,13 @@ def tool_pattern_matcher(patterns: Sequence[str]) -> object:
 
 def _compile_condition(issues: _Issues, spec: object, path: Path, file: str | None) -> CompiledMatcher | None:
     try:
-        return compile_matcher(spec, at=format_path(path), operators=POLICY_OPERATORS, file=file)
+        return compile_matcher(
+            spec,
+            at=format_path(path),
+            file=file,
+            operators=POLICY_OPERATORS,
+            parse_json_strings=POLICY_PARSE_JSON_STRINGS,
+        )
     except SpecError as e:
         pos = issues.source(path)
         for i in e.issues:
@@ -431,8 +444,8 @@ def _normalize_rule(issues: _Issues, rid: str, raw: object, file: str | None, te
     quorum = None if "quorum" not in r else _positive_int(issues, r["quorum"], [*path, "quorum"])
     timeout_ms = None if "timeout" not in r else _duration(issues, r["timeout"], [*path, "timeout"])
     ot = None if "on_timeout" not in r else _on_timeout(issues, r["on_timeout"], [*path, "on_timeout"])
-    if "edits" in r and not isinstance(r["edits"], bool):
-        issues.add([*path, "edits"], "type", "expected a boolean")
+    if "edits" in r and not isinstance(r["edits"], bool) and r["edits"] != "redacted":
+        issues.add([*path, "edits"], "type", "expected true, false or redacted")
     if tools is None:
         return None
     doc: dict[str, object] = {effect: tools[0] if len(tools) == 1 else list(tools)}
@@ -446,7 +459,9 @@ def _normalize_rule(issues: _Issues, rid: str, raw: object, file: str | None, te
         id=rid,
         effect=effect,
         tools=tools,
-        tool_matcher=compile_matcher(tool_pattern_matcher(tools), operators=POLICY_OPERATORS),
+        tool_matcher=compile_matcher(
+            tool_pattern_matcher(tools), operators=POLICY_OPERATORS, parse_json_strings=POLICY_PARSE_JSON_STRINGS
+        ),
         when=when,
         unless=unless,
         limit=limit,
@@ -455,7 +470,8 @@ def _normalize_rule(issues: _Issues, rid: str, raw: object, file: str | None, te
         quorum=quorum,
         timeout_ms=timeout_ms,
         on_timeout=ot,
-        edits=r.get("edits") is True,
+        edits=r.get("edits") is True or r.get("edits") == "redacted",
+        edits_redacted=r.get("edits") == "redacted",
         tenant=tenant,
         source=issues.source(path),
         doc=doc,

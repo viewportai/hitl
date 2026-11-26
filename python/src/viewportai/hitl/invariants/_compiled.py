@@ -86,7 +86,7 @@ def _glob_or_equals(patterns: Sequence[str]) -> CompiledMatcher:
         return {"glob": p} if any(c in p for c in "*?[") else {"equals": p}
 
     spec = one(patterns[0]) if len(patterns) == 1 else {"any_of": [one(p) for p in patterns]}
-    return compile_matcher(spec, operators=_OPERATORS)
+    return compile_matcher(spec, operators=_OPERATORS, parse_json_strings=False)
 
 
 def _names(v: object) -> list[str]:
@@ -98,7 +98,9 @@ def compile_selector(spec: Mapping[str, Any]) -> CompiledSelector:
     if "tool" in spec:
         ok: bool | None = spec["ok"] if isinstance(spec.get("ok"), bool) else None
         tm = _glob_or_equals(_names(spec["tool"]))
-        args_m = compile_matcher(spec["args"], operators=_OPERATORS) if "args" in spec else None
+        args_m = (
+            compile_matcher(spec["args"], operators=_OPERATORS, parse_json_strings=False) if "args" in spec else None
+        )
         raw_args = spec.get("args")
         arg_keys: tuple[str, ...] | None
         if "args" not in spec:
@@ -140,7 +142,7 @@ def compile_selector(spec: Mapping[str, Any]) -> CompiledSelector:
 
         return CompiledSelector(spec, test_approval, ())
     etype = spec["event"]
-    where = compile_matcher(spec["where"], operators=_OPERATORS) if "where" in spec else None
+    where = compile_matcher(spec["where"], operators=_OPERATORS, parse_json_strings=False) if "where" in spec else None
 
     def test_event(e: EventDoc) -> Tri:
         first: Tri = "pass" if e.get("type") == etype else "fail"
@@ -185,7 +187,10 @@ def parse_invariants(
         pos = locate(path) if locate is not None else None
         return SourcePosition(pos[0], pos[1]) if pos is not None else None
 
-    return [compile_invariant(p) for p in core_parse_invariants(raw, file=file, at=at, locate=core_locate)]
+    return [
+        compile_invariant(p)
+        for p in core_parse_invariants(raw, file=file, at=at, locate=core_locate, parse_json_strings=False)
+    ]
 
 
 __all__ = [

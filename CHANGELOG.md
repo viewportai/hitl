@@ -29,21 +29,23 @@ Nothing has been published yet. The 0.1.0 entries below describe what the first 
   already ran, such as one charge per booking, enforced at authorize and again at consume, with bounded history.
 - Durable execution: `execution_key` on consume, `gate.settle(key)` from any process, release of unsettled executions
   by `sweep()`, a durable contract suite for stores and gates, and at-least-once `on_decided` hooks.
-- Tenants: a policy resolver per tenant (`hitl.policy_unavailable` denies only that tenant) and tenant filters on
-  reads; in TypeScript also one receipt chain per tenant (`receipts verify --chain`) and read-only stores.
+- Tenants: a policy resolver per tenant (`hitl.policy_unavailable` denies only that tenant), one receipt chain per
+  tenant (`receipts verify --chain`), tenant filters on reads, and read-only stores.
 - Host-decided reviewers (`reviewer`, YAML `members: { permission }`), `pending` approval events, and a call's own
   approval taking precedence over grants.
 - Webhook reviews are recorded as `webhook:<channel>:<by>`, so a webhook secret can never answer as a Slack member;
   inbound and outbound webhook secrets can differ.
-- TypeScript: the Viewport Console channel (`@viewportai/hitl/console`, Ed25519-verified reviews), status pull in both
-  directions, `operator_action` receipts, and `edits: redacted` for edits over redacted requests.
+- `operator_action` receipts, so one chain holds gate decisions and operator actions.
+- The Viewport Console channel (`@viewportai/hitl/console`, `viewportai.hitl.console` with the `sign` extra):
+  Ed25519-verified reviews, status pull in both directions, and `edits: redacted` for edits over redacted requests.
 - Every timed wait sleeps on the injected clock, so a `FakeClock` drives long approvals with no real waiting.
 - Testing helpers (fake approvals, `FakeClock`, signed Slack and webhook requests, store contract suite) and the
   `viewport-hitl` CLI (`npx @viewportai/hitl` for TypeScript users).
 - Cross-language conformance vectors in `spec/`.
 - Examples in Python and TypeScript that run with no API keys and check their own outcome: quickstart,
-  refund-threshold, marketing-send, approval-expires, grants-and-edits, invariants, durable-settle, multi-tenant
-  (TypeScript), and an agent behind the gate for each supported framework. The docs pull every code sample from them.
+  refund-threshold, marketing-send, approval-expires, grants-and-edits, invariants, durable-settle, multi-tenant,
+  console-review, rbac-reviewer, and an agent behind the gate for each supported framework. The docs pull every
+  code sample from them.
 
 ### Notes
 

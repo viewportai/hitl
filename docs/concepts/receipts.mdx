@@ -20,11 +20,17 @@ One chain per receipt store. Each entry has a `kind`:
 | `approval_response` | A review arrived (accepted or not) |
 | `approval_decided` | The approval reached a terminal status |
 | `executed` | The tool ran, with the outcome (ok, or the error type) and its `execution_key`; `hitl.unsettled` when `sweep()` released an execution nobody settled |
-| `operator_action` | An operator did something outside the gate (`{ action, target, by }`), written with `ReceiptLog.operatorAction(...)` (TypeScript) so one chain holds gate decisions and operator actions |
+| `operator_action` | An operator did something outside the gate (`{ action, target, by }`), so one chain holds gate decisions and operator actions |
 
 The $20 and $900 refunds of the quickstart produce eight entries: `decision`, `executed` for the small one;
 `decision`, `approval_requested`, `approval_response`, `approval_decided`, then `decision`, `executed` at consume
 for the large one.
+
+People and control planes act outside the gate too. Append those as `operator_action` entries with a `ReceiptLog`
+over the same store; the example's lead flags the refunded order, the ninth entry:
+
+<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#operator</include>
+<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#operator</include>
 
 Entries carry digests, never raw arguments: the action's `args_digest` and `action_digest`, the policy digest, the
 rules, the effect, the risk, and who decided. Each entry's `entry_digest` is a SHA-256 over its canonical JSON plus

@@ -10,6 +10,11 @@ pip install viewport-hitl          # Python 3.11+
 npm install @viewportai/hitl       # Node 22+
 ```
 
+Python extras add optional pieces: `slack` (httpx), `postgres` (psycopg), `sign` (cryptography, for the Viewport
+Console channel's Ed25519 reviews), `otel`, and one per framework (`langgraph`, `claude-agent-sdk`, `openai-agents`,
+`pydantic-ai`): `pip install "viewport-hitl[slack,sign]"`. In TypeScript the same pieces are subpath imports
+(`@viewportai/hitl/slack`, `@viewportai/hitl/console`, ...) with the frameworks as optional peer dependencies.
+
 This page walks through [`examples/*/refund-threshold`](https://github.com/viewportai/hitl/tree/main/examples). Run
 it yourself with no keys, from a checkout after `make setup build`:
 
@@ -60,7 +65,8 @@ records the answer, the waiting call wakes, re-checks the policy, consumes the a
 ## 5. Verify the receipts
 
 Every decision, request, answer and execution was appended to the receipts file as a hash-chained entry.
-`verify_receipts` / `verifyReceipts` recomputes every digest and link.
+`verify_receipts` / `verifyReceipts` recomputes every digest and link. The count of 9 includes an `operator_action` entry the example appends
+before verifying (see [Receipts](./concepts/receipts)).
 
 <include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#verify</include>
 <include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#verify</include>

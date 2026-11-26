@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 
 POLICY = Path(__file__).parent / "policies" / "campaigns.yaml"
 SLACK_SIGNING_SECRET = "slack-signing-secret"  # from your Slack app settings
-WEBHOOK_SECRET = "whsec_Y29tcGxpYW5jZS1zaGFyZWQtc2VjcmV0"  # shared with the compliance service
+OUTBOUND_SECRET = "whsec_Y29tcGxpYW5jZS1zaGFyZWQtc2VjcmV0"  # signs what the gate sends to compliance
+INBOUND_SECRET = "whsec_Y29tcGxpYW5jZS1hbnN3ZXJzLW9ubHk="  # signs compliance's answers, nothing else
 
 
 @dataclass
@@ -62,7 +63,8 @@ gate = hitl.Gate(
         hitl.webhook(
             name="compliance",
             url="https://compliance.example/hitl",
-            secret=WEBHOOK_SECRET,
+            secret=OUTBOUND_SECRET,
+            inbound_secret=INBOUND_SECRET,  # a receiver of the requests cannot sign answers
             transport=compliance,
             now=clock.now,
         ),
@@ -101,7 +103,7 @@ async def main() -> None:
     # region compliance-receives
     # The compliance service verifies the request before trusting it (Standard Webhooks, over the raw body).
     _, headers, raw = compliance.calls[0]
-    check = verify_standard_webhook(WEBHOOK_SECRET, headers, raw, clock.now())
+    check = verify_standard_webhook(OUTBOUND_SECRET, headers, raw, clock.now())
     event = json.loads(raw)  # {"type": "approval.requested", "data": {"approval_id", "digest", "args", ...}}
     # endregion
     assert check.ok
@@ -145,8 +147,16 @@ async def main() -> None:
     assert still is not None
     assert still.status == "pending"
 
+    # region outbound-cannot-answer
+    # Anyone who sees the gate's requests (a log, a proxy) holds the outbound secret. It cannot sign an answer.
+    outbound = standard_webhook_headers(OUTBOUND_SECRET, "msg_outbound", int(clock.now() // 1000), forged_body)
+    replayed_secret = await webhooks.handle("POST", "/hitl/compliance", outbound, forged_body)
+    print(replayed_secret.status)  # 401
+    # endregion
+    assert replayed_secret.status == 401
+
     # region compliance-answers
-    # The compliance service approves: the same body, signed with the shared secret. webhook-id makes it idempotent.
+    # The compliance service approves: the same body, signed with the inbound secret. webhook-id makes it idempotent.
     answer = json.dumps(
         {
             "approval_id": event["data"]["approval_id"],
@@ -155,7 +165,7 @@ async def main() -> None:
             "digest": event["data"]["digest"],
         }
     )
-    signed = standard_webhook_headers(WEBHOOK_SECRET, "msg_compliance_1", int(clock.now() // 1000), answer)
+    signed = standard_webhook_headers(INBOUND_SECRET, "msg_compliance_1", int(clock.now() // 1000), answer)
     reply = await webhooks.handle("POST", "/hitl/compliance", signed, answer)
     print(reply.status, reply.body)  # 200 {"status": "accepted", "approval_status": "approved"}
     # endregion

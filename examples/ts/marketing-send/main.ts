@@ -10,7 +10,8 @@ import { webhook } from "@viewportai/hitl/webhook";
 
 const POLICY = `${import.meta.dirname}/policies/campaigns.yaml`;
 const SLACK_SIGNING_SECRET = "slack-signing-secret"; // from your Slack app settings
-const WEBHOOK_SECRET = "whsec_Y29tcGxpYW5jZS1zaGFyZWQtc2VjcmV0"; // shared with the compliance service
+const OUTBOUND_SECRET = "whsec_Y29tcGxpYW5jZS1zaGFyZWQtc2VjcmV0"; // signs what the gate sends to compliance
+const INBOUND_SECRET = "whsec_Y29tcGxpYW5jZS1hbnN3ZXJzLW9ubHk="; // signs compliance's answers, nothing else
 
 /** Records every outbound HTTP call. Slack's API answers `{ ok: true }`. */
 function recorder() {
@@ -35,7 +36,8 @@ const gate = new Gate(POLICY, {
     webhook({
       name: "compliance",
       url: "https://compliance.example/hitl",
-      secret: WEBHOOK_SECRET,
+      secret: OUTBOUND_SECRET,
+      inboundSecret: INBOUND_SECRET, // a receiver of the requests cannot sign answers
       fetch: compliance.fetch,
       now: () => clock.now(),
     }),
@@ -76,7 +78,7 @@ assert.deepEqual(
 // The compliance service verifies the request before trusting it (Standard Webhooks, over the raw body).
 const delivery = compliance.calls[0];
 assert.ok(delivery);
-const check = await verifyStandardWebhook(WEBHOOK_SECRET, new Headers(delivery.headers), delivery.body, clock.now());
+const check = await verifyStandardWebhook(OUTBOUND_SECRET, new Headers(delivery.headers), delivery.body, clock.now());
 const event = JSON.parse(delivery.body); // { type: "approval.requested", data: { approval_id, digest, args, ... } }
 // #endregion
 assert.equal(check.ok, true);
@@ -123,8 +125,22 @@ const forged = await handler(
 assert.equal(forged.status, 401);
 assert.equal((await gate.get(approval.id))?.status, "pending");
 
+// #region outbound-cannot-answer
+// Anyone who sees the gate's requests (a log, a proxy) holds the outbound secret. It cannot sign an answer.
+const replayedSecret = await handler(
+  new Request("https://app.example/hitl/compliance", {
+    method: "POST",
+    headers: await standardWebhookHeaders(OUTBOUND_SECRET, "msg_outbound", Math.floor(clock.now() / 1000), forgedBody),
+    body: forgedBody,
+  }),
+);
+console.log(replayedSecret.status); // 401
+// #endregion
+assert.equal(replayedSecret.status, 401);
+assert.equal((await gate.get(approval.id))?.status, "pending");
+
 // #region compliance-answers
-// The compliance service approves: the same body, signed with the shared secret. webhook-id makes it idempotent.
+// The compliance service approves: the same body, signed with the inbound secret. webhook-id makes it idempotent.
 const body = JSON.stringify({
   approval_id: event.data.approval_id,
   answer: "approve",
@@ -133,7 +149,7 @@ const body = JSON.stringify({
 });
 const signed = new Request("https://app.example/hitl/compliance", {
   method: "POST",
-  headers: await standardWebhookHeaders(WEBHOOK_SECRET, "msg_compliance_1", Math.floor(clock.now() / 1000), body),
+  headers: await standardWebhookHeaders(INBOUND_SECRET, "msg_compliance_1", Math.floor(clock.now() / 1000), body),
   body,
 });
 const reply = await handler(signed.clone());

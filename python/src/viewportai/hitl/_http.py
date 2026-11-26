@@ -9,7 +9,7 @@ import os
 import urllib.error
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
 from ._errors import HitlError
@@ -22,6 +22,8 @@ class HttpResponse:
 
     status: int
     text: str
+    headers: Mapping[str, str] = field(default_factory=dict[str, str])
+    """Response headers, names lowercased (the Console channel verifies signatures on them)."""
 
     @property
     def ok(self) -> bool:
@@ -41,12 +43,14 @@ Transport: TypeAlias = Callable[[str, str, Mapping[str, str], str], Awaitable[Ht
 def _urllib(method: str, url: str, headers: Mapping[str, str], body: str) -> HttpResponse:
     if not url.startswith(("https://", "http://")):
         raise HitlError("hitl.channel_config", f"unsupported URL {url!r}")
-    req = urllib.request.Request(url, data=body.encode(), headers=dict(headers), method=method)  # noqa: S310 - scheme checked
+    data = body.encode() if body or method not in ("GET", "HEAD") else None
+    req = urllib.request.Request(url, data=data, headers=dict(headers), method=method)  # noqa: S310 - scheme checked
     try:
         with urllib.request.urlopen(req, timeout=15) as res:  # noqa: S310 - scheme checked
-            return HttpResponse(res.status, res.read().decode("utf-8", "replace"))
+            heads = {k.lower(): v for k, v in res.headers.items()}
+            return HttpResponse(res.status, res.read().decode("utf-8", "replace"), heads)
     except urllib.error.HTTPError as e:
-        return HttpResponse(e.code, e.read().decode("utf-8", "replace"))
+        return HttpResponse(e.code, e.read().decode("utf-8", "replace"), {k.lower(): v for k, v in e.headers.items()})
 
 
 async def default_transport(method: str, url: str, headers: Mapping[str, str], body: str) -> HttpResponse:
@@ -55,8 +59,9 @@ async def default_transport(method: str, url: str, headers: Mapping[str, str], b
     except ImportError:
         return await asyncio.to_thread(_urllib, method, url, headers, body)
     async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.request(method, url, headers=dict(headers), content=body.encode())
-        return HttpResponse(r.status_code, r.text)
+        content = body.encode() if body or method not in ("GET", "HEAD") else None
+        r = await client.request(method, url, headers=dict(headers), content=content)
+        return HttpResponse(r.status_code, r.text, {k.lower(): v for k, v in r.headers.items()})
 
 
 def env(name: str) -> str | None:

@@ -2388,6 +2388,9 @@ postgres = [
 pydantic-ai = [
     { name = "pydantic-ai-slim" },
 ]
+sign = [
+    { name = "cryptography" },
+]
 slack = [
     { name = "httpx" },
 ]
@@ -2401,12 +2404,13 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "ruff" },
-    { name = "viewport-hitl", extra = ["claude-agent-sdk", "langgraph", "openai-agents", "pydantic-ai"] },
+    { name = "viewport-hitl", extra = ["claude-agent-sdk", "langgraph", "openai-agents", "pydantic-ai", "sign"] },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "claude-agent-sdk", marker = "extra == 'claude-agent-sdk'", specifier = ">=0.2.189" },
+    { name = "cryptography", marker = "extra == 'sign'", specifier = ">=42" },
     { name = "httpx", marker = "extra == 'slack'", specifier = ">=0.27" },
     { name = "langchain", marker = "extra == 'langgraph'", specifier = ">=1.5" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.2" },
@@ -2417,7 +2421,7 @@ requires-dist = [
     { name = "pydantic-ai-slim", marker = "extra == 'pydantic-ai'", specifier = ">=2.75" },
     { name = "viewport-core", editable = "../../core/python" },
 ]
-provides-extras = ["slack", "postgres", "otel", "langgraph", "claude-agent-sdk", "openai-agents", "pydantic-ai"]
+provides-extras = ["slack", "postgres", "otel", "sign", "langgraph", "claude-agent-sdk", "openai-agents", "pydantic-ai"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2428,7 +2432,7 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-cov", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.8" },
-    { name = "viewport-hitl", extras = ["langgraph", "claude-agent-sdk", "openai-agents", "pydantic-ai"] },
+    { name = "viewport-hitl", extras = ["langgraph", "claude-agent-sdk", "openai-agents", "pydantic-ai", "sign"] },
 ]
 
 [[package]]

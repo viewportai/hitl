@@ -9,6 +9,7 @@ from ._lifecycle import (
     cancel,
     eligible,
     expire_if_due,
+    identity_channel,
     satisfy,
     structurally_eligible,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "eligible",
     "expire_if_due",
     "grant_from",
+    "identity_channel",
     "resolve_to",
     "satisfy",
     "scope_key",

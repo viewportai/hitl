@@ -193,11 +193,11 @@ class LostAcks:
             raise ConnectionError("connection reset after write")
         return out
 
-    async def head(self) -> ChainHead | None:
-        return await self.inner.head()
+    async def head(self, chain: str | None = None) -> ChainHead | None:
+        return await self.inner.head(chain)
 
-    def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]:
-        return self.inner.read(from_seq)
+    def read(self, from_seq: int = 1, *, chain: str | None = None, limit: int | None = None) -> AsyncIterator[Receipt]:
+        return self.inner.read(from_seq, chain=chain, limit=limit)
 
 
 async def entries(store: Any) -> list[Receipt]:

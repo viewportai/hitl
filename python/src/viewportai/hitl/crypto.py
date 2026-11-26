@@ -1,5 +1,6 @@
 """Signing primitives (DESIGN 6, 10): HMAC-SHA256, constant-time comparison, Standard Webhooks signatures, Slack request
-signing and signed single-use link tokens. Standard library only. Pinned by ``spec/conformance/signatures``."""
+signing, signed single-use link tokens, and Ed25519 Standard Webhooks (``v1a``; needs the ``sign`` extra). Pinned by
+``spec/conformance/signatures``."""
 
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
 from viewportai.core import jcs
+
+from ._errors import HitlError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -123,7 +126,116 @@ def verify_standard_webhook(
     return _OK if matched else SignatureCheck(False, "hitl.signature_invalid", "no webhook-signature matches")
 
 
+# ---------------------------------------------------------------- Standard Webhooks, asymmetric (v1a, Ed25519)
+
+
+def _ed25519() -> Any:  # noqa: ANN401 - the cryptography module
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+    except ImportError as e:  # pragma: no cover - the extra is installed in development
+        raise HitlError(
+            "hitl.channel_config", "Ed25519 needs the cryptography package: pip install 'viewport-hitl[sign]'"
+        ) from e
+    return ed25519
+
+
+def _key_text(text: str) -> str:
+    t = text.strip().replace(" ", "+")
+    for prefix in ("whpk_", "whsk_"):
+        if t.startswith(prefix):
+            return t[len(prefix) :]
+    return t
+
+
+def ed25519_public_key(key: str | bytes | Any) -> Any:  # noqa: ANN401 - a cryptography Ed25519PublicKey
+    """An Ed25519 public key for verifying: a ``cryptography`` ``Ed25519PublicKey``, 32 raw bytes, or text
+    (``whpk_<base64>``, or bare base64 or base64url of the 32 raw bytes). Raises ``ValueError`` on anything else."""
+    ed = _ed25519()
+    if isinstance(key, ed.Ed25519PublicKey):
+        return key
+    if isinstance(key, str):
+        try:
+            raw = from_base64(_key_text(key))
+        except ValueError as e:
+            raise ValueError("the Ed25519 public key is not base64") from e
+    elif isinstance(key, bytes):
+        raw = key
+    else:
+        raise ValueError("expected an Ed25519 public key")
+    if len(raw) != 32:
+        raise ValueError(f"an Ed25519 public key is 32 bytes, got {len(raw)}")
+    return ed.Ed25519PublicKey.from_public_bytes(raw)
+
+
+def ed25519_public_key_text(key: Any) -> str:  # noqa: ANN401 - a cryptography Ed25519PublicKey
+    """``whpk_<base64>`` text for an Ed25519 public key (what Console prints and ``?k=`` carries, URL-encoded)."""
+    from cryptography.hazmat.primitives import serialization
+
+    raw = key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return "whpk_" + base64.b64encode(raw).decode()
+
+
+def sign_ed25519_webhook(private_key: Any, msg_id: str, timestamp_s: int, payload: str) -> str:  # noqa: ANN401
+    """``v1a,<base64 Ed25519 signature over "{id}.{timestamp}.{payload}">`` (Standard Webhooks asymmetric)."""
+    sig: bytes = private_key.sign(f"{msg_id}.{timestamp_s}.{payload}".encode())
+    return "v1a," + base64.b64encode(sig).decode()
+
+
+def ed25519_webhook_headers(private_key: Any, msg_id: str, timestamp_s: int, payload: str) -> dict[str, str]:  # noqa: ANN401
+    """Headers for an Ed25519-signed Standard Webhooks message."""
+    return {
+        "webhook-id": msg_id,
+        "webhook-timestamp": str(timestamp_s),
+        "webhook-signature": sign_ed25519_webhook(private_key, msg_id, timestamp_s, payload),
+    }
+
+
+def verify_ed25519_webhook(
+    public_key: Any,  # noqa: ANN401 - a cryptography Ed25519PublicKey
+    headers: Mapping[str, str],
+    payload: str,
+    now_ms: float,
+    tolerance_s: float = DEFAULT_TOLERANCE_S,
+) -> SignatureCheck:
+    """Verify Ed25519 (``v1a,``) Standard Webhooks headers over the raw payload: timestamp inside the window, then
+    any ``v1a,`` signature in the space-separated list verifying under ``public_key``. HMAC (``v1,``) entries never
+    count."""
+    msg_id = _header(headers, "webhook-id")
+    ts = _header(headers, "webhook-timestamp")
+    sig = _header(headers, "webhook-signature")
+    if not msg_id or not ts or not sig:
+        return SignatureCheck(
+            False, "hitl.signature_missing", "missing webhook-id, webhook-timestamp or webhook-signature"
+        )
+    if not _TIMESTAMP.fullmatch(ts):
+        return SignatureCheck(False, "hitl.signature_invalid", "webhook-timestamp is not a number")
+    if _stale(now_ms, ts, tolerance_s):
+        return SignatureCheck(False, "hitl.signature_stale", "webhook-timestamp is outside the tolerance window")
+    data = f"{msg_id}.{ts}.{payload}".encode()
+    for candidate in sig.split(" "):
+        if not candidate.startswith("v1a,"):
+            continue
+        try:
+            raw = from_base64(candidate[4:])
+        except ValueError:
+            continue
+        if len(raw) != 64:
+            continue
+        try:
+            public_key.verify(raw, data)
+        except Exception:  # noqa: S112 - a malformed or wrong signature is a mismatch
+            continue
+        return _OK
+    return SignatureCheck(False, "hitl.signature_invalid", "no v1a webhook-signature verifies")
+
+
 # ---------------------------------------------------------------- Slack request signing
+
+
+def status_request_payload(approval_id: str) -> str:
+    """What a status read signs instead of a body (Console H7): ``GET approvals/<approval_id>``. Binding the approval
+    id means a captured signature cannot read another approval."""
+    return f"GET approvals/{approval_id}"
 
 
 def sign_slack(signing_secret: str, timestamp_s: int | str, body: str) -> str:
@@ -219,13 +331,19 @@ __all__ = [
     "LinkClaims",
     "SignatureCheck",
     "b64url",
+    "ed25519_public_key",
+    "ed25519_public_key_text",
+    "ed25519_webhook_headers",
     "from_base64",
     "hmac_sha256",
+    "sign_ed25519_webhook",
     "sign_link_token",
     "sign_slack",
     "sign_standard_webhook",
     "standard_webhook_headers",
+    "status_request_payload",
     "timing_safe_equal",
+    "verify_ed25519_webhook",
     "verify_link_token",
     "verify_slack",
     "verify_standard_webhook",

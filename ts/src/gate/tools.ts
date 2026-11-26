@@ -27,7 +27,7 @@ export function validateArgs(schema: Record<string, unknown>, args: unknown): st
   let m = schemaCache.get(schema);
   if (m === undefined) {
     try {
-      m = compileMatcher({ json_schema: schema });
+      m = compileMatcher({ json_schema: schema }, { parseJsonStrings: false });
     } catch {
       m = null;
     }

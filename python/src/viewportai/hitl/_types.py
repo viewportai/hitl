@@ -217,6 +217,10 @@ class Approval(Wire):
     consumed_at: str | None = None
     message: str | None = None
     edits: bool = False
+    """Whether approvers may edit: the rule allows it and nothing was redacted, or the rule says ``edits: redacted``."""
+    redacted: bool | None = None
+    """The ``redact`` hook changed the stored args, so channels show redacted args (Console H6). Absent on records
+    written before it existed."""
     deliveries: tuple[Delivery, ...] = ()
     resume: dict[str, Any] | None = None
     trace: dict[str, Any] | None = None

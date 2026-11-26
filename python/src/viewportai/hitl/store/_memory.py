@@ -25,12 +25,14 @@ from ._types import (
     HistoryEntry,
     Page,
     ReserveResult,
-    TenantFilter,
+    tenant_matches,
 )
 
 if TYPE_CHECKING:
     import builtins
     from collections.abc import AsyncIterator
+
+    from ._types import TenantSelector
 
 
 def _dump(a: Approval | Grant) -> str:
@@ -48,34 +50,48 @@ class _Usage:
 
 
 class MemoryReceipts:
-    """Receipts in memory."""
+    """Receipts in memory: one chain per tenant."""
 
     def __init__(self) -> None:
-        self._items: list[str] = []
+        self._chains: dict[str | None, list[str]] = {}
         self._lock = threading.Lock()
 
     async def append(self, receipt: Receipt, expected_head: str | None) -> Receipt | Conflict:
+        chain = receipt.get("tenant")
         with self._lock:
-            head = json.loads(self._items[-1])["entry_digest"] if self._items else None
+            items = self._chains.setdefault(chain if isinstance(chain, str) else None, [])
+            head = json.loads(items[-1])["entry_digest"] if items else None
             if head != expected_head:
                 return Conflict()
-            self._items.append(json.dumps(receipt, separators=(",", ":")))
+            items.append(json.dumps(receipt, separators=(",", ":")))
             return receipt
 
-    async def head(self) -> ChainHead | None:
+    async def head(self, chain: str | None = None) -> ChainHead | None:
         with self._lock:
-            if not self._items:
+            items = self._chains.get(chain)
+            if not items:
                 return None
-            last = json.loads(self._items[-1])
+            last = json.loads(items[-1])
             return ChainHead(int(last["seq"]), str(last["entry_digest"]))
 
-    async def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]:
+    async def read(
+        self, from_seq: int = 1, *, chain: str | None = None, limit: int | None = None
+    ) -> AsyncIterator[Receipt]:
         with self._lock:
-            items = list(self._items)
+            items = list(self._chains.get(chain, ()))
+        n = 0
         for line in items:
+            if limit is not None and n >= limit:
+                return
             r: dict[str, Any] = json.loads(line)
             if int(r["seq"]) >= from_seq:
+                n += 1
                 yield r
+
+    async def chains(self) -> builtins.list[str]:
+        """Tenants that have a chain, sorted."""
+        with self._lock:
+            return sorted(k for k in self._chains if k is not None)
 
 
 class MemoryStore:
@@ -150,7 +166,7 @@ class MemoryStore:
         self,
         *,
         status: ApprovalStatus | None = None,
-        tenant: str | TenantFilter | None = ANY_TENANT,
+        tenant: TenantSelector = ANY_TENANT,
         tool: str | None = None,
         limit: int = 50,
         cursor: str | None = None,
@@ -161,7 +177,7 @@ class MemoryStore:
             a
             for a in records
             if (status is None or a.status == status)
-            and (tenant is ANY_TENANT or a.tenant == tenant)
+            and tenant_matches(tenant, a.tenant)
             and (tool is None or a.action.tool == tool)
         ]
         rows.sort(key=lambda a: (a.requested_at, a.id), reverse=True)

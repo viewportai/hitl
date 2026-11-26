@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from viewportai.core import new_id
 
 from ._conflict import Conflict
+from ._errors import HitlError
 from ._modules import callable_module
 from ._types import Approval, ApprovalStatus, Execution, Grant
 from .receipts import ChainHead, Receipt
@@ -31,13 +32,14 @@ from .store import (
     ReserveResult,
     decode_cursor,
     encode_cursor,
+    tenant_list,
 )
 
 if TYPE_CHECKING:
     import builtins
     from collections.abc import AsyncIterator, Callable
 
-    from .store._types import TenantFilter
+    from .store._types import TenantSelector
 
 T = TypeVar("T")
 
@@ -96,6 +98,13 @@ CREATE TABLE IF NOT EXISTS hitl_receipts (
   entry_digest TEXT NOT NULL,
   doc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hitl_tenant_receipts (
+  tenant TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  entry_digest TEXT NOT NULL,
+  doc TEXT NOT NULL,
+  PRIMARY KEY (tenant, seq)
+);
 """
 
 _Listener = tuple[asyncio.AbstractEventLoop, "asyncio.Queue[Approval]"]
@@ -108,48 +117,88 @@ def _dump(v: Approval | Grant | Receipt) -> str:
 
 
 class SqliteReceipts:
-    """Receipts in the same SQLite file."""
+    """Receipts in the same SQLite file: the default chain in ``hitl_receipts``, tenant chains in
+    ``hitl_tenant_receipts`` keyed by (tenant, seq)."""
 
     def __init__(self, store: SqliteStore) -> None:
         self._s = store
 
     async def append(self, receipt: Receipt, expected_head: str | None) -> Receipt | Conflict:
+        tenant = receipt.get("tenant")
+
         def run(db: sqlite3.Connection) -> Receipt | Conflict:
-            row = db.execute("SELECT entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1").fetchone()
+            if isinstance(tenant, str):
+                row = db.execute(
+                    "SELECT entry_digest FROM hitl_tenant_receipts WHERE tenant = ? ORDER BY seq DESC LIMIT 1",
+                    (tenant,),
+                ).fetchone()
+            else:
+                row = db.execute("SELECT entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1").fetchone()
             if (row[0] if row else None) != expected_head:
                 return Conflict()
-            db.execute(
-                "INSERT INTO hitl_receipts (seq, entry_digest, doc) VALUES (?, ?, ?)",
-                (receipt["seq"], receipt["entry_digest"], _dump(receipt)),
-            )
+            if isinstance(tenant, str):
+                db.execute(
+                    "INSERT INTO hitl_tenant_receipts (tenant, seq, entry_digest, doc) VALUES (?, ?, ?, ?)",
+                    (tenant, receipt["seq"], receipt["entry_digest"], _dump(receipt)),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO hitl_receipts (seq, entry_digest, doc) VALUES (?, ?, ?)",
+                    (receipt["seq"], receipt["entry_digest"], _dump(receipt)),
+                )
             return receipt
 
         return await self._s._tx(run)  # pyright: ignore[reportPrivateUsage]
 
-    async def head(self) -> ChainHead | None:
-        row = await self._s._one("SELECT seq, entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1", ())  # pyright: ignore[reportPrivateUsage]
+    async def head(self, chain: str | None = None) -> ChainHead | None:
+        if chain is None:
+            row = await self._s._one("SELECT seq, entry_digest FROM hitl_receipts ORDER BY seq DESC LIMIT 1", ())  # pyright: ignore[reportPrivateUsage]
+        else:
+            row = await self._s._one(  # pyright: ignore[reportPrivateUsage]
+                "SELECT seq, entry_digest FROM hitl_tenant_receipts WHERE tenant = ? ORDER BY seq DESC LIMIT 1",
+                (chain,),
+            )
         return ChainHead(int(row[0]), str(row[1])) if row else None
 
-    async def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]:
-        nxt = from_seq
-        while True:
-            rows = await self._s._all(  # pyright: ignore[reportPrivateUsage]
-                "SELECT doc FROM hitl_receipts WHERE seq >= ? ORDER BY seq LIMIT 500", (nxt,)
-            )
+    async def read(
+        self, from_seq: int = 1, *, chain: str | None = None, limit: int | None = None
+    ) -> AsyncIterator[Receipt]:
+        nxt = max(1, from_seq)
+        left = limit if limit is not None else math.inf
+        while left > 0:
+            page = int(min(500, left))
+            if chain is None:
+                rows = await self._s._all(  # pyright: ignore[reportPrivateUsage]
+                    "SELECT doc FROM hitl_receipts WHERE seq >= ? ORDER BY seq LIMIT ?", (nxt, page)
+                )
+            else:
+                rows = await self._s._all(  # pyright: ignore[reportPrivateUsage]
+                    "SELECT doc FROM hitl_tenant_receipts WHERE tenant = ? AND seq >= ? ORDER BY seq LIMIT ?",
+                    (chain, nxt, page),
+                )
             for (doc,) in rows:
                 r: Receipt = json.loads(doc)
                 yield r
-            if len(rows) < 500:
+            left -= len(rows)
+            if len(rows) < page:
                 return
             nxt = int(json.loads(rows[-1][0])["seq"]) + 1
+
+    async def chains(self) -> builtins.list[str]:
+        """Tenants that have a chain, sorted."""
+        rows = await self._s._all("SELECT DISTINCT tenant FROM hitl_tenant_receipts ORDER BY tenant", ())  # pyright: ignore[reportPrivateUsage]
+        return [str(r[0]) for r in rows]
 
 
 class SqliteStore:
     """SQLite store. Construct with ``hitl.sqlite(path)``; the connection opens lazily on first use."""
 
-    def __init__(self, path: str | Path = DEFAULT_PATH, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(self, path: str | Path = DEFAULT_PATH, *, busy_timeout_ms: int = 5000, readonly: bool = False) -> None:
         self.path = str(path)
         self._busy_timeout_ms = busy_timeout_ms
+        self.readonly = readonly
+        """Opened read-only (Console H2): the file must exist, no migrations, every write raises
+        ``HitlError("hitl.read_only")``."""
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="viewport-hitl-sqlite")
         self._db: sqlite3.Connection | None = None
         self._receipts = SqliteReceipts(self)
@@ -166,6 +215,21 @@ class SqliteStore:
 
     def _conn(self) -> sqlite3.Connection:
         if self._db is None:
+            if self.readonly:
+                try:
+                    db = sqlite3.connect(
+                        f"{Path(self.path).resolve().as_uri()}?mode=ro",
+                        uri=True,
+                        isolation_level=None,
+                        timeout=self._busy_timeout_ms / 1000,
+                    )
+                    db.execute(f"PRAGMA busy_timeout = {max(0, int(self._busy_timeout_ms))}")
+                    db.execute("PRAGMA query_only = ON")
+                    db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+                except sqlite3.Error as e:
+                    raise HitlError("hitl.store_unavailable", f"Could not open {self.path}") from e
+                self._db = db
+                return db
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             db = sqlite3.connect(self.path, isolation_level=None, timeout=self._busy_timeout_ms / 1000)
@@ -181,8 +245,17 @@ class SqliteStore:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, lambda: fn(self._conn()))
 
+    def _writable(self) -> None:
+        if self.readonly:
+            raise HitlError("hitl.read_only", f"The sqlite store {self.path} was opened read-only")
+
+    async def _write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        self._writable()
+        return await self._run(fn)
+
     async def _tx(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """``BEGIN IMMEDIATE``: the write lock is taken up front, so read-check-write is atomic across processes."""
+        self._writable()
 
         def run(db: sqlite3.Connection) -> T:
             db.execute("BEGIN IMMEDIATE")
@@ -296,7 +369,7 @@ class SqliteStore:
         self,
         *,
         status: ApprovalStatus | None = None,
-        tenant: str | TenantFilter | None = ANY_TENANT,
+        tenant: TenantSelector = ANY_TENANT,
         tool: str | None = None,
         limit: int = 50,
         cursor: str | None = None,
@@ -306,9 +379,14 @@ class SqliteStore:
         if status is not None:
             where.append("status = ?")
             params.append(status)
-        if tenant is not ANY_TENANT:
-            where.append("tenant IS ?")
-            params.append(tenant)
+        tenants = tenant_list(tenant)
+        if tenants is not None:
+            named = [t for t in tenants if t is not None]
+            parts = [f"tenant IN ({', '.join('?' for _ in named)})"] if named else []
+            if None in tenants:
+                parts.append("tenant IS NULL")
+            where.append(f"({' OR '.join(parts)})" if parts else "0")
+            params.extend(named)
         if tool is not None:
             where.append("tool = ?")
             params.append(tool)
@@ -377,12 +455,12 @@ class SqliteStore:
         return await self._tx(run)
 
     async def commit(self, reservation_id: str, now: float) -> None:
-        await self._run(
+        await self._write(
             lambda db: db.execute("UPDATE hitl_limits SET state = 'committed' WHERE id = ?", (reservation_id,))
         )
 
     async def release(self, reservation_id: str) -> None:
-        await self._run(
+        await self._write(
             lambda db: db.execute("DELETE FROM hitl_limits WHERE id = ? AND state = 'reserved'", (reservation_id,))
         )
 
@@ -455,7 +533,7 @@ class SqliteStore:
         return await self._tx(run)
 
     async def delete_execution(self, key: str) -> None:
-        await self._run(
+        await self._write(
             lambda db: db.execute("DELETE FROM hitl_executions WHERE key = ? AND status = 'consumed'", (key,))
         )
 
@@ -470,7 +548,7 @@ class SqliteStore:
     # ---------------------------------------------------------------- grants
 
     async def put_grant(self, grant: Grant) -> None:
-        await self._run(
+        await self._write(
             lambda db: db.execute(
                 "INSERT OR REPLACE INTO hitl_grants (id, tenant, scope_key, tool, expires_at, revoked_at, doc) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -509,9 +587,10 @@ class SqliteStore:
         return await self._tx(run)
 
 
-def sqlite(path: str | Path = DEFAULT_PATH, *, busy_timeout_ms: int = 5000) -> SqliteStore:
-    """``hitl.sqlite(".viewport/hitl.sqlite")``: approvals, limits, grants and receipts in one file."""
-    return SqliteStore(path, busy_timeout_ms=busy_timeout_ms)
+def sqlite(path: str | Path = DEFAULT_PATH, *, busy_timeout_ms: int = 5000, readonly: bool = False) -> SqliteStore:
+    """``hitl.sqlite(".viewport/hitl.sqlite")``: approvals, limits, grants and receipts in one file.
+    ``readonly=True`` (dashboards, auditors): the file must exist and every write raises ``hitl.read_only``."""
+    return SqliteStore(path, busy_timeout_ms=busy_timeout_ms, readonly=readonly)
 
 
 callable_module(__name__, sqlite)

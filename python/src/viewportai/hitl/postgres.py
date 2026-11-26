@@ -32,6 +32,7 @@ from .store import (
     ReserveResult,
     decode_cursor,
     encode_cursor,
+    tenant_list,
 )
 
 if TYPE_CHECKING:
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
 
     from psycopg import AsyncConnection
 
-    from .store._types import TenantFilter
+    from .store._types import TenantSelector
 
 T = TypeVar("T")
 CHANNEL = "viewport_hitl_approvals"
@@ -68,40 +69,82 @@ def _doc(v: object) -> Any:  # noqa: ANN401 - JSON
 
 
 class PostgresReceipts:
+    """The default chain in ``<prefix>receipts``; tenant chains in ``<prefix>tenant_receipts``. One advisory lock per
+    chain, so tenants never wait on each other."""
+
     def __init__(self, store: PostgresStore) -> None:
         self._s = store
 
     async def append(self, receipt: Receipt, expected_head: str | None) -> Receipt | Conflict:
         t = self._s.tables["receipts"]
+        tt = self._s.tables["tenant_receipts"]
+        tenant = receipt.get("tenant")
+        tenant = tenant if isinstance(tenant, str) else None
 
         async def run(c: AsyncConnection[Any]) -> Receipt | Conflict:
-            await c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"viewport_hitl_receipts:{t}",))
-            row = await (await c.execute(_sql(f"SELECT entry_digest FROM {t} ORDER BY seq DESC LIMIT 1"))).fetchone()
+            lock = f"viewport_hitl_receipts:{t}:{'' if tenant is None else f't:{tenant}'}"
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock,))
+            if tenant is None:
+                cur = await c.execute(_sql(f"SELECT entry_digest FROM {t} ORDER BY seq DESC LIMIT 1"))
+            else:
+                cur = await c.execute(
+                    _sql(f"SELECT entry_digest FROM {tt} WHERE tenant = %s ORDER BY seq DESC LIMIT 1"), (tenant,)
+                )
+            row = await cur.fetchone()
             if (row[0] if row else None) != expected_head:
                 return Conflict()
-            await c.execute(
-                _sql(f"INSERT INTO {t} (seq, entry_digest, doc) VALUES (%s, %s, %s::jsonb)"),
-                (receipt["seq"], receipt["entry_digest"], json.dumps(receipt)),
-            )
+            if tenant is None:
+                await c.execute(
+                    _sql(f"INSERT INTO {t} (seq, entry_digest, doc) VALUES (%s, %s, %s::jsonb)"),
+                    (receipt["seq"], receipt["entry_digest"], json.dumps(receipt)),
+                )
+            else:
+                await c.execute(
+                    _sql(f"INSERT INTO {tt} (tenant, seq, entry_digest, doc) VALUES (%s, %s, %s, %s::jsonb)"),
+                    (tenant, receipt["seq"], receipt["entry_digest"], json.dumps(receipt)),
+                )
             return receipt
 
         return await self._s._tx(run)  # pyright: ignore[reportPrivateUsage]
 
-    async def head(self) -> ChainHead | None:
-        t = self._s.tables["receipts"]
-        row = await self._s._one(f"SELECT seq, entry_digest FROM {t} ORDER BY seq DESC LIMIT 1", ())  # pyright: ignore[reportPrivateUsage]
+    async def head(self, chain: str | None = None) -> ChainHead | None:
+        if chain is None:
+            t = self._s.tables["receipts"]
+            row = await self._s._one(f"SELECT seq, entry_digest FROM {t} ORDER BY seq DESC LIMIT 1", ())  # pyright: ignore[reportPrivateUsage]
+        else:
+            tt = self._s.tables["tenant_receipts"]
+            row = await self._s._one(  # pyright: ignore[reportPrivateUsage]
+                f"SELECT seq, entry_digest FROM {tt} WHERE tenant = %s ORDER BY seq DESC LIMIT 1", (chain,)
+            )
         return ChainHead(int(row[0]), str(row[1])) if row else None
 
-    async def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]:
+    async def read(
+        self, from_seq: int = 1, *, chain: str | None = None, limit: int | None = None
+    ) -> AsyncIterator[Receipt]:
         t = self._s.tables["receipts"]
-        nxt = from_seq
-        while True:
-            rows = await self._s._all(f"SELECT doc FROM {t} WHERE seq >= %s ORDER BY seq LIMIT 500", (nxt,))  # pyright: ignore[reportPrivateUsage]
+        tt = self._s.tables["tenant_receipts"]
+        nxt = max(1, from_seq)
+        left = limit if limit is not None else math.inf
+        while left > 0:
+            page = int(min(500, left))
+            if chain is None:
+                rows = await self._s._all(f"SELECT doc FROM {t} WHERE seq >= %s ORDER BY seq LIMIT %s", (nxt, page))  # pyright: ignore[reportPrivateUsage]
+            else:
+                rows = await self._s._all(  # pyright: ignore[reportPrivateUsage]
+                    f"SELECT doc FROM {tt} WHERE tenant = %s AND seq >= %s ORDER BY seq LIMIT %s", (chain, nxt, page)
+                )
             for (doc,) in rows:
                 yield dict(_doc(doc))
-            if len(rows) < 500:
+            left -= len(rows)
+            if len(rows) < page:
                 return
             nxt = int(_doc(rows[-1][0])["seq"]) + 1
+
+    async def chains(self) -> builtins.list[str]:
+        """Tenants that have a chain, sorted."""
+        tt = self._s.tables["tenant_receipts"]
+        rows = await self._s._all(f"SELECT DISTINCT tenant FROM {tt} ORDER BY tenant", ())  # pyright: ignore[reportPrivateUsage]
+        return [str(r[0]) for r in rows]
 
 
 class PostgresStore:
@@ -115,13 +158,18 @@ class PostgresStore:
         prefix: str = "hitl_",
         max_connections: int = 10,
         connect: Callable[[], Awaitable[AsyncConnection[Any]]] | None = None,
+        readonly: bool = False,
     ) -> None:
         if not _PREFIX.fullmatch(prefix):
             raise HitlError("hitl.store_invalid", "postgres prefix must be letters, digits and _")
         self.dsn = dsn
         self.tables = {
-            k: f"{prefix}{k}" for k in ("approvals", "limits", "grants", "receipts", "history", "executions")
+            k: f"{prefix}{k}"
+            for k in ("approvals", "limits", "grants", "receipts", "tenant_receipts", "history", "executions")
         }
+        self.readonly = readonly
+        """Opened read-only (Console H2): no migrations, every write raises ``HitlError("hitl.read_only")``, and
+        connections the store opens run with ``default_transaction_read_only``. Pair it with a read-only role."""
         self._max = max_connections
         self._connect_fn = connect
         self._idle: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[AsyncConnection[Any]]] = (
@@ -143,6 +191,11 @@ class PostgresStore:
     async def _new_conn(self) -> AsyncConnection[Any]:
         if self._connect_fn is not None:
             return await self._connect_fn()
+        if self.readonly:
+            ro: AsyncConnection[Any] = await _psycopg().AsyncConnection.connect(
+                self.dsn, autocommit=True, options="-c default_transaction_read_only=on"
+            )
+            return ro
         conn: AsyncConnection[Any] = await _psycopg().AsyncConnection.connect(self.dsn, autocommit=True)
         return conn
 
@@ -151,7 +204,7 @@ class PostgresStore:
         loop = asyncio.get_running_loop()
         idle = self._idle.setdefault(loop, [])
         conn = idle.pop() if idle else await self._new_conn()
-        if not self._migrated:
+        if not self._migrated and not self.readonly:
             await self._migrate(conn)
         ok = False
         try:
@@ -188,11 +241,22 @@ class PostgresStore:
                 f"CREATE INDEX IF NOT EXISTS {x}_due ON {x} (status, consumed_at)",
                 f"CREATE TABLE IF NOT EXISTS {r} (seq BIGINT PRIMARY KEY, entry_digest TEXT NOT NULL, "
                 "doc JSONB NOT NULL)",
+                f"CREATE TABLE IF NOT EXISTS {self.tables['tenant_receipts']} (tenant TEXT NOT NULL, "
+                "seq BIGINT NOT NULL, entry_digest TEXT NOT NULL, doc JSONB NOT NULL, PRIMARY KEY (tenant, seq))",
             ):
                 await conn.execute(_sql(sql))
         self._migrated = True
 
+    def _writable(self) -> None:
+        if self.readonly:
+            raise HitlError("hitl.read_only", "The postgres store was opened read-only")
+
+    async def _wone(self, sql: str, params: tuple[Any, ...]) -> Any:  # noqa: ANN401 - a row
+        self._writable()
+        return await self._one(sql, params)
+
     async def _tx(self, fn: Callable[[AsyncConnection[Any]], Awaitable[T]]) -> T:
+        self._writable()
         async with self._conn() as c, c.transaction():
             return await fn(c)
 
@@ -205,6 +269,7 @@ class PostgresStore:
             return await (await c.execute(_sql(sql), params)).fetchall()
 
     async def _exec(self, sql: str, params: tuple[Any, ...]) -> int:
+        self._writable()
         async with self._conn() as c:
             return (await c.execute(_sql(sql), params)).rowcount
 
@@ -222,7 +287,7 @@ class PostgresStore:
 
     async def create_or_get(self, approval: Approval) -> Created:
         t = self.tables["approvals"]
-        row = await self._one(
+        row = await self._wone(
             f"INSERT INTO {t} (id, idempotency_key, status, tenant, tool, requested_at, expires_at, version, doc) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) ON CONFLICT (idempotency_key) DO NOTHING RETURNING doc",
             (
@@ -264,7 +329,7 @@ class PostgresStore:
     async def update(self, approval: Approval, expected_version: int) -> Approval | Conflict:
         t = self.tables["approvals"]
         if approval.version > expected_version:
-            row = await self._one(
+            row = await self._wone(
                 f"UPDATE {t} SET status = %s, tenant = %s, expires_at = %s, version = %s, doc = %s::jsonb "
                 "WHERE id = %s AND version = %s RETURNING doc",
                 (
@@ -286,7 +351,7 @@ class PostgresStore:
         self,
         *,
         status: ApprovalStatus | None = None,
-        tenant: str | TenantFilter | None = ANY_TENANT,
+        tenant: TenantSelector = ANY_TENANT,
         tool: str | None = None,
         limit: int = 50,
         cursor: str | None = None,
@@ -296,9 +361,15 @@ class PostgresStore:
         if status is not None:
             where.append("status = %s")
             params.append(status)
-        if tenant is not ANY_TENANT:
-            where.append("tenant IS NOT DISTINCT FROM %s")
-            params.append(tenant)
+        tenants = tenant_list(tenant)
+        if tenants is not None:
+            named = [t for t in tenants if t is not None]
+            parts = ["tenant = ANY(%s::text[])"] if named else []
+            if None in tenants:
+                parts.append("tenant IS NULL")
+            where.append(f"({' OR '.join(parts)})" if parts else "FALSE")
+            if named:
+                params.append(named)
         if tool is not None:
             where.append("tool = %s")
             params.append(tool)
@@ -421,7 +492,7 @@ class PostgresStore:
 
     async def put_execution(self, execution: Execution) -> ExecutionPut:
         x = self.tables["executions"]
-        row = await self._one(
+        row = await self._wone(
             f"INSERT INTO {x} (key, status, consumed_at, doc) VALUES (%s, %s, %s, %s::jsonb) "
             "ON CONFLICT (key) DO NOTHING RETURNING doc",
             (execution.key, execution.status, execution.consumed_at, execution.model_dump_json()),
@@ -443,7 +514,7 @@ class PostgresStore:
         patch: dict[str, Any] = {"status": "settled", "ok": ok, "settled_at": settled_at}
         if error_type is not None:
             patch["error_type"] = error_type
-        row = await self._one(
+        row = await self._wone(
             f"UPDATE {self.tables['executions']} SET status = 'settled', doc = doc || %s::jsonb "
             "WHERE key = %s AND status = 'consumed' RETURNING doc",
             (json.dumps(patch), key),
@@ -508,9 +579,10 @@ def postgres(
     prefix: str = "hitl_",
     max_connections: int = 10,
     connect: Callable[[], Awaitable[AsyncConnection[Any]]] | None = None,
+    readonly: bool = False,
 ) -> PostgresStore:
-    """``hitl.postgres(os.environ["DATABASE_URL"])``."""
-    return PostgresStore(dsn, prefix=prefix, max_connections=max_connections, connect=connect)
+    """``hitl.postgres(os.environ["DATABASE_URL"])``. ``readonly=True`` for dashboards and auditors."""
+    return PostgresStore(dsn, prefix=prefix, max_connections=max_connections, connect=connect, readonly=readonly)
 
 
 callable_module(__name__, postgres)

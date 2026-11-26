@@ -106,7 +106,7 @@
     "attw": "attw --pack . --profile esm-only"
   },
   "dependencies": {
-    "@viewportai/core": "link:../../core/ts"
+    "@viewportai/core": "^0.1.0"
   },
   "peerDependencies": {
     "@anthropic-ai/claude-agent-sdk": ">=0.3.300",

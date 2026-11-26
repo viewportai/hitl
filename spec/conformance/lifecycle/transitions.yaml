@@ -166,3 +166,38 @@ cases:
     approval: { status: denied }
     reason: late
     expect: { changed: false }
+  - name: "default approver: a webhook reviewer counts for the default webhook channel"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: ops-hook }
+    review: { id: r1, answer: approve, by: "webhook:ops-hook:dana", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved, decided_by: "webhook:ops-hook:dana" }
+  - name: "default approver: a console reviewer counts for the default console channel"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: console }
+    review: { id: r1, answer: approve, by: "console:token:ci", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved }
+  - name: "default approver: another webhook channel's reviewer is rejected"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: ops-hook }
+    review: { id: r1, answer: approve, by: "webhook:other-hook:dana", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.not_a_member, status: pending }
+  - name: "named approver: a slack identity forwarded through a webhook is not a slack member"
+    op: review
+    approval: { requirements: [{ rule: r, approver: ops, quorum: 1, satisfied: false }] }
+    review: { id: r1, answer: approve, by: "webhook:ops-hook:slack:UDANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.not_a_member, status: pending }
+  - name: "named approver: a webhook channel's reviewers count for an approver on that channel"
+    op: review
+    approval: { requirements: [{ rule: r, approver: hooked, quorum: 1, satisfied: false }] }
+    context: { approvers: { hooked: { channel: ops-hook } } }
+    review: { id: r1, answer: approve, by: "webhook:ops-hook:dana", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: accepted, decided: true, status: approved }
+  - name: "an unnamespaced id never counts by channel"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: ops-hook }
+    review: { id: r1, answer: approve, by: "dana", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.not_a_member, status: pending }

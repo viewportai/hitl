@@ -125,6 +125,25 @@ async def main() -> None:
     blocked = await gate.authorize(discount(20, "call_6", "t-7"), wait=False)
     assert not blocked.granted
 
+    # region redeem
+    # An execution wrapper (what adapters install) redeems right before the side effect. It never creates an approval.
+    fourth = await gate.authorize(discount(30, "call_7", "t-8"), wait=False)  # "pending"
+    assert fourth.approval is not None
+    await gate.respond(fourth.approval.id, hitl.approve(by="sales:ana", edited_args={"order_id": "A-7", "percent": 20}))
+
+    tampered = await gate.redeem(discount(45, "call_7", "t-8"))  # args changed after approval
+    print(tampered.status, tampered.code)  # denied hitl.not_approved: refused, nobody notified
+
+    redeemed = await gate.redeem(discount(30, "call_7", "t-8"))  # the call that was approved
+    print(redeemed.status, redeemed.args)  # approved {'order_id': 'A-7', 'percent': 20}: the approver's edit
+    # endregion
+    assert (tampered.status, tampered.code) == ("denied", "hitl.not_approved")
+    assert redeemed.status == "approved"
+    assert redeemed.args == {"order_id": "A-7", "percent": 20}
+    asked = len(inbox.requests)
+    assert (await gate.redeem(discount(45, "call_8", "t-8"))).code == "hitl.not_approved"
+    assert len(inbox.requests) == asked, "redeem never creates or delivers an approval"
+
     print("grants-and-edits: ok")
 
 

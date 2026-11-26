@@ -15,6 +15,9 @@ pip install viewport-hitl          # Python 3.11+, import: from viewportai impor
 npm install @viewportai/hitl       # Node 22+
 ```
 
+Python extras: `slack`, `postgres`, `sign` (Ed25519 for the Viewport Console channel), `otel`, and one per
+framework (`langgraph`, `claude-agent-sdk`, `openai-agents`, `pydantic-ai`), e.g. `pip install "viewport-hitl[sign]"`.
+
 ## 30-second quickstart
 
 ```yaml
@@ -116,7 +119,9 @@ outcome:
 | [grants-and-edits](./examples/python/grants-and-edits/main.py) | An approver edits the args and grants "always allow"; a deny rule still wins |
 | [invariants](./examples/python/invariants/main.py) | One charge per booking, no text without consent |
 | [durable-settle](./examples/python/durable-settle/main.py) | A step crashes and recovers in another process; settled once, counted once |
-| [multi-tenant](./examples/ts/multi-tenant/main.ts) (TS) | Two tenants, two policies, two receipt chains that verify alone |
+| [multi-tenant](./examples/python/multi-tenant/main.py) | Two tenants, two policies, two receipt chains that verify alone |
+| [console-review](./examples/python/console-review/main.py) | Viewport Console: Ed25519-signed reviews, a forged one refused, redacted edits, status pulled both ways |
+| [rbac-reviewer](./examples/python/rbac-reviewer/main.py) | Your app decides who may approve (`members: { permission }`); self-approval refused; events in a trace |
 | [langgraph](./examples/python/langgraph/main.py), [claude-agent-sdk](./examples/python/claude-agent-sdk/main.py), [openai-agents](./examples/python/openai-agents/main.py), [pydantic-ai](./examples/python/pydantic-ai/main.py), [ai-sdk](./examples/ts/ai-sdk/main.ts) | An agent behind the gate |
 
 TypeScript versions live under [`examples/ts`](./examples/ts).

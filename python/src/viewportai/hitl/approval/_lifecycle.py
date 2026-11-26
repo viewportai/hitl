@@ -61,6 +61,23 @@ class ReviewOutcome:
     message: str | None = None
 
 
+def identity_channel(by: str) -> str:
+    """The channel a reviewer identity was authenticated by. Receivers namespace who answered: ``slack:U01``,
+    ``console:dana``, ``cli:dana@host``, and ``webhook:<channel name>:<sender's by>`` (a shared secret authenticates
+    the channel, never a person on another channel). For a webhook id the channel is its second segment; otherwise
+    the namespace. Empty when the id has no namespace."""
+    i = by.find(":")
+    if i <= 0:
+        return ""
+    namespace = by[:i]
+    if namespace == "webhook":
+        j = by.find(":", i + 1)
+        # ``webhook:<channel>:<by>``: the channel that authenticated it. A bare ``webhook:<x>`` (from code) stays.
+        if j > i + 1 and j < len(by) - 1:
+            return by[i + 1 : j]
+    return namespace
+
+
 def structurally_eligible(
     by: str,
     approver_name: str,
@@ -69,19 +86,20 @@ def structurally_eligible(
     default_channel: str | None = None,
     code_approvers: Set[str] = frozenset(),
 ) -> bool:
-    """Membership as declared: code approver identity, ``members`` list, else the approver's channel namespace."""
+    """Membership as declared: code approver identity, ``members`` list, else the channel the identity came
+    through (``identity_channel``)."""
     if approver_name in code_approvers:
         return by == f"auto:{approver_name}"
     spec = approvers.get(approver_name)
-    namespace = by[: by.index(":")] if ":" in by else ""
+    channel = identity_channel(by)
     if spec is not None:
         if spec.permission is not None:
             return True  # the host reviewer decides
         if spec.members:
             return by in spec.members
-        return namespace == spec.channel or by.startswith(f"webhook:{spec.channel}:")
+        return channel != "" and channel == spec.channel
     if approver_name == "default" and default_channel is not None:
-        return namespace == default_channel
+        return channel != "" and channel == default_channel
     return False
 
 
@@ -315,5 +333,6 @@ __all__ = [
     "cancel",
     "eligible",
     "expire_if_due",
+    "identity_channel",
     "satisfy",
 ]

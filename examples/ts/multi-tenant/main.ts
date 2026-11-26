@@ -1,7 +1,6 @@
 // One worker serves two tenants. Each tenant has its own policy (resolved per call), its own approvers, and its own
 // receipt chain in the shared store, so tenants never serialize on one chain head and each chain verifies alone.
-// A read-only view of the store (what a dashboard opens) filters by tenant in the query. (TypeScript only for now:
-// the Python port has policy_resolver but not yet per-tenant receipt chains or read-only stores.)
+// A read-only view of the store (what a dashboard opens) filters by tenant in the query.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";

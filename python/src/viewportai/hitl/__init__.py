@@ -45,6 +45,7 @@ from ._types import (
     DecisionRecord,
     Delivery,
     Effect,
+    Execution,
     Grant,
     GrantSpec,
     Requirement,
@@ -58,7 +59,7 @@ from .approvers import Approver, ApproverContext, Deferred, approve, auto, chain
 from .channel import Channel, InboundRequest, InboundResponse, RespondResult
 from .policy import Decision, Facts, Policy, PolicyInput, lint_policy, run_policy_tests
 from .receipts import FileReceipts, ReceiptLog, file_receipts, verify_receipts
-from .store import HistoryEntry, HistoryStore, HitlStore, MemoryStore, memory
+from .store import ExecutionStore, HistoryEntry, HistoryStore, HitlStore, MemoryStore, memory
 
 if TYPE_CHECKING:
     from . import claude_agent_sdk as claude_agent_sdk
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from . import pydantic_ai as pydantic_ai
     from . import testing as testing
     from .cli import cli as cli
+    from .console import console as console
     from .postgres import postgres as postgres
     from .slack import slack as slack
     from .sqlite import sqlite as sqlite
@@ -82,6 +84,7 @@ _LAZY = frozenset(
         "cli",
         "slack",
         "webhook",
+        "console",
         "web",
         "testing",
         "langgraph",
@@ -124,6 +127,8 @@ __all__ = [
     "Deferred",
     "Delivery",
     "Effect",
+    "Execution",
+    "ExecutionStore",
     "Facts",
     "FileReceipts",
     "Gate",

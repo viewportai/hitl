@@ -1396,10 +1396,10 @@ TS core `ts/` (minus adapters) and `spec/`; Python `python/` (minus adapters); i
 - [x] Adapters Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai (85 tests)
 - [x] Durable execution D1-D4: TS + Python, durable vectors 0 divergence; Harrison acceptance: CR-HITL-1 recovery and CR-HITL-3 pass at HEAD (settle needs gate.sync.settle + Harrison settle step)
 - [x] CR-HITL-4 (TS): explain --usage, facts in tests
-- [x] CR-HITL-4 (both), CR-HITL-6 tenancy (TS; Python in progress)
+- [x] CR-HITL-4 and CR-HITL-6 tenancy, both languages
 - [ ] CR-HITL-7 previewer, CR-HITL-9 benchmark (v0.1 if time)
-- [x] Console H1-H8 in TS (414 tests, 91.8%); Python port in progress. Note: TS `ReceiptAction | string` widening for `operator_action`
+- [x] Console H1-H8 in TS (414 tests, 91.8%); Python ported (141/141 conformance, 0 divergence). Note: TS `ReceiptAction | string` widening for `operator_action`
 - [x] Examples (no keys) both languages: 20 examples (`make examples` green)
 - [ ] README quickstarts, docs/ (index, quickstart, 8 concepts, 5 guides, 4 reference; `make docs` green); still to document: durable execution, tenancy, Console channel
-- [ ] Adversarial review (security focus) clean, re-reviewed
+- [ ] Adversarial review (security focus) clean, re-reviewed: running at a3c29fa
 - [ ] `make check` green

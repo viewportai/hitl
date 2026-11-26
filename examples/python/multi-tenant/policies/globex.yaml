@@ -1,0 +1,5 @@
+# Globex: the agent never refunds.
+rules:
+  no-refunds:
+    deny: issue_refund
+    reason: Globex refunds go through billing, not the agent

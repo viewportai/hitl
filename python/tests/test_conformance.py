@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from viewportai.core import SpecError, parse_duration
-from viewportai.core.testing import FakeClock, SequentialIds
+from viewportai.core.testing import FakeClock, SequentialIds, run_crash_scenarios
 from viewportai.core.yaml import load_yaml
 
 from viewportai import hitl
@@ -25,9 +25,12 @@ from viewportai.hitl._types import Action, Approval, Requirement, Review
 from viewportai.hitl.approval import EditCheck, ReviewContext, apply_review, cancel, expire_if_due
 from viewportai.hitl.crypto import (
     LinkClaims,
+    ed25519_public_key,
     sign_link_token,
     sign_slack,
     sign_standard_webhook,
+    status_request_payload,
+    verify_ed25519_webhook,
     verify_link_token,
     verify_slack,
     verify_standard_webhook,
@@ -37,7 +40,7 @@ from viewportai.hitl.policy import Facts, Policy, normalize_document
 from viewportai.hitl.receipts import ChainHead, digest_receipt, seal, verify_receipts
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator, Mapping
 
 Doc = dict[str, Any]
 ROOT = Path(__file__).resolve().parents[2] / "spec" / "conformance"
@@ -193,6 +196,7 @@ def test_lifecycle(file: str, doc: Doc, case: Doc) -> None:
                 trusted=cx.get("trusted") is True,
                 reviewer_identity=cx.get("reviewer_identity"),
                 actor_identity=cx.get("actor_identity"),
+                default_channel=cx["default_channel"] if isinstance(cx.get("default_channel"), str) else None,
                 edit=edit,
             ),
         )
@@ -296,6 +300,23 @@ def test_signatures(file: str, doc: Doc) -> None:
             r = verify_standard_webhook(str(s["secret"]), headers, str(s["body"]), float(v["now"]))
             _record(file, f"standard webhooks: {s['name']} / {v['name']}", {"result": _code(r.ok, r.code)})
             assert _code(r.ok, r.code) == v["expect"], v["name"]
+    for s in doc.get("status_requests") or []:
+        payload = status_request_payload(str(s["approval_id"]))
+        sig = sign_standard_webhook(str(s["secret"]), str(s["id"]), int(s["timestamp"]), payload)
+        _record(file, f"status requests: {s['name']}", {"payload": payload, "signature": sig})
+        assert payload == s["expect_payload"]
+        assert sig == s["expect_signature"]
+    for s in doc.get("ed25519_webhooks") or []:
+        key = ed25519_public_key(str(s["public_key"]))
+        for v in s.get("verify") or []:
+            headers = {
+                "webhook-id": str(s["id"]),
+                "webhook-timestamp": str(s["timestamp"]),
+                "webhook-signature": str(v["signature"]),
+            }
+            r = verify_ed25519_webhook(key, headers, str(s["payload"]), float(v["now"]))
+            _record(file, f"ed25519 webhooks: {s['name']} / {v['name']}", {"result": _code(r.ok, r.code)})
+            assert _code(r.ok, r.code) == v["expect"], v["name"]
     for s in doc.get("link_tokens") or []:
         token = sign_link_token(str(s["secret"]), cast("LinkClaims", s["claims"]))
         _record(file, f"link tokens: {s['name']}", {"token": token})
@@ -397,68 +418,103 @@ class _Durable:
         return None
 
 
+class _DurableAdapter:
+    """Durable vectors through core's crash harness. The vectors name processes ``gate``; the harness calls them
+    ``process``, and a new name is a crash of the previous one: a fresh Gate over the shared store and clock."""
+
+    def __init__(self, policy: Doc) -> None:
+        self._policy = policy
+        self.clock = FakeClock("2026-11-25T10:00:00.000Z")
+        self.store = hitl.MemoryStore()
+        self.outcomes: list[Doc] = []
+        self.final_doc: Doc = {}
+
+    def reset(self) -> None:
+        self.clock = FakeClock("2026-11-25T10:00:00.000Z")
+        self.store = hitl.MemoryStore()
+        self.outcomes = []
+
+    def _gate(self) -> hitl.Gate:
+        return hitl.Gate(self._policy, store=self.store, clock=self.clock, receipts=True, channels=[_Durable()])
+
+    def process(self, name: str) -> hitl.Gate:
+        return self._gate()
+
+    def _done(self, out: Doc) -> Doc:
+        self.outcomes.append(out)
+        return out
+
+    async def _advance(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
+        self.clock.advance(parse_duration(str(step["by"])))
+        return self._done({})
+
+    async def _authorize(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
+        key = step.get("key")
+        a = await g.authorize(step["action"], wait=False, execution_key=key if isinstance(key, str) else None)
+        out: Doc = {"status": a.status, "consumed": a.consumed}
+        if a.code:
+            out["code"] = a.code
+        if a.approval is not None:
+            out["approval_id"] = a.approval.id
+        return self._done(out)
+
+    async def _respond(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
+        aid = str(self.outcomes[step["approval_from"]].get("approval_id"))
+        return self._done({"status": (await g.respond(aid, step["review"])).status})
+
+    async def _settle(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
+        try:
+            s = await g.settle(
+                str(step["key"]),
+                ok=step.get("ok") is True,
+                error_type=step["error_type"] if isinstance(step.get("error_type"), str) else None,
+            )
+            return self._done({"changed": s.changed})
+        except hitl.HitlError as e:
+            return self._done({"error": e.code})
+
+    async def _sweep(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
+        return self._done({"count": await g.sweep()})
+
+    @property
+    def ops(self) -> Mapping[str, Callable[[Any, Mapping[str, Any]], object]]:
+        return {
+            "advance": self._advance,
+            "authorize": self._authorize,
+            "respond": self._respond,
+            "settle": self._settle,
+            "sweep": self._sweep,
+        }
+
+    async def final(self) -> Doc:
+        policy = self._gate().policy
+        usage: Doc = {}
+        for r in policy.rules:
+            if r.limit is not None:
+                usage[r.id] = await self.store.usage(f"-|{r.id}|*", r.limit.per_ms, self.clock.now())
+        executed: list[Doc] = []
+        async for rc in self.store.receipts.read():
+            if rc["kind"] == "executed":
+                entry: Doc = {"ok": rc["ok"], "execution_key": rc.get("execution_key")}
+                if rc.get("error_type"):
+                    entry["error_type"] = rc["error_type"]
+                executed.append(entry)
+        self.final_doc = {"usage": usage, "executed": executed}
+        return self.final_doc
+
+
 @pytest.mark.parametrize(("file", "doc", "case"), _cases("durable"))
 async def test_durable(file: str, doc: Doc, case: Doc) -> None:
-    clock = FakeClock("2026-11-25T10:00:00.000Z")
-    store = hitl.MemoryStore()
-    gates: dict[str, hitl.Gate] = {}
-
-    def gate(name: str) -> hitl.Gate:
-        if name not in gates:
-            gates[name] = hitl.Gate(doc["policy"], store=store, clock=clock, receipts=True, channels=[_Durable()])
-        return gates[name]
-
-    outcomes: list[Doc] = []
-    for step in case["steps"]:
-        out: Doc = {}
-        if step["do"] == "advance":
-            clock.advance(parse_duration(str(step["by"])))
-        elif step["do"] == "authorize":
-            key = step.get("key")
-            a = await gate(step["gate"]).authorize(
-                step["action"], wait=False, execution_key=key if isinstance(key, str) else None
-            )
-            out = {"status": a.status, "consumed": a.consumed}
-            if a.code:
-                out["code"] = a.code
-            if a.approval is not None:
-                out["approval_id"] = a.approval.id
-        elif step["do"] == "respond":
-            aid = str(outcomes[step["approval_from"]].get("approval_id"))
-            r = await gate(step["gate"]).respond(aid, step["review"])
-            out = {"status": r.status}
-        elif step["do"] == "settle":
-            try:
-                s = await gate(step["gate"]).settle(
-                    str(step["key"]),
-                    ok=step.get("ok") is True,
-                    error_type=step["error_type"] if isinstance(step.get("error_type"), str) else None,
-                )
-                out = {"changed": s.changed}
-            except hitl.HitlError as e:
-                out = {"error": e.code}
-        elif step["do"] == "sweep":
-            out = {"count": await gate(step["gate"]).sweep()}
-        outcomes.append(out)
-        visible = {k: v for k, v in out.items() if k != "approval_id"}
-        for k, v in (step.get("expect") or {}).items():
-            assert visible.get(k) == v, f"{case['name']} step {len(outcomes) - 1} {k}"
-    policy = gate("A").policy
-    usage: Doc = {}
-    for r in policy.rules:
-        if r.limit is not None:
-            usage[r.id] = await store.usage(f"-|{r.id}|*", r.limit.per_ms, clock.now())
-    executed: list[Doc] = []
-    async for rc in store.receipts.read():
-        if rc["kind"] == "executed":
-            entry: Doc = {"ok": rc["ok"], "execution_key": rc.get("execution_key")}
-            if rc.get("error_type"):
-                entry["error_type"] = rc["error_type"]
-            executed.append(entry)
-    steps = [{k: v for k, v in o.items() if k != "approval_id"} for o in outcomes]
-    _record(file, case["name"], {"steps": steps, "usage": usage, "executed": executed})
-    want: Doc = case["expect"]
-    assert usage == want["usage"]
-    assert len(executed) == len(want["executed"])
-    for got, w in zip(executed, want["executed"], strict=True):
-        assert {k: got.get(k) for k in w} == w
+    scenario: Doc = {
+        "name": case["name"],
+        "steps": [
+            {**({"process": str(st["gate"])} if "gate" in st else {}), **{k: v for k, v in st.items() if k != "gate"}}
+            for st in case["steps"]
+        ],
+        "expect": case["expect"],
+    }
+    adapter = _DurableAdapter(doc["policy"])
+    (result,) = await run_crash_scenarios({"cases": [scenario]}, adapter)
+    steps = [{k: v for k, v in o.items() if k != "approval_id"} for o in adapter.outcomes]
+    _record(file, case["name"], {"steps": steps, **adapter.final_doc})
+    assert result.failures == ()

@@ -1,0 +1,17 @@
+# Refunds and card changes are answered in Viewport Console by Dana. Card numbers are redacted before anyone sees
+# them: refunds may be edited only when nothing was hidden; card updates opt in to edits over redacted args.
+approvers:
+  ops:
+    channel: console
+    members: ["console:dana"]
+rules:
+  refunds:
+    ask: issue_refund
+    approver: ops
+    edits: true
+    reason: Refunds need ops
+  card-updates:
+    ask: update_card
+    approver: ops
+    edits: redacted
+    reason: Card changes need ops

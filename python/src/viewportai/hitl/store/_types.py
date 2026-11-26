@@ -8,7 +8,7 @@ import base64
 import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, TypeAlias, runtime_checkable
 
 from .._conflict import Conflict
 from .._errors import HitlError
@@ -29,6 +29,28 @@ class TenantFilter(Enum):
 
 ANY_TENANT: Final = TenantFilter.ANY
 """``list(tenant=ANY_TENANT)`` (the default) does not filter by tenant; ``tenant=None`` lists untenanted approvals."""
+
+TenantSelector: TypeAlias = "str | Sequence[str | None] | TenantFilter | None"
+"""``ApprovalStore.list(tenant=...)``: one tenant, a list (``None`` is the tenant-less partition; an empty list
+matches nothing), or ``ANY_TENANT``. Stores filter in the query itself, never after fetching."""
+
+
+def tenant_matches(selector: TenantSelector, tenant: str | None) -> bool:
+    """Does ``tenant`` pass a ``list(tenant=...)`` selector? (For in-memory stores; SQL stores filter in SQL.)"""
+    if selector is ANY_TENANT:
+        return True
+    if selector is None or isinstance(selector, str):
+        return selector == tenant
+    return tenant in tuple(selector)
+
+
+def tenant_list(selector: TenantSelector) -> tuple[str | None, ...] | None:
+    """The selector as a tuple of tenants, or ``None`` for ``ANY_TENANT``."""
+    if selector is ANY_TENANT:
+        return None
+    if selector is None or isinstance(selector, str):
+        return (selector,)
+    return tuple(selector)
 
 
 class Created(NamedTuple):
@@ -75,7 +97,7 @@ class ApprovalStore(Protocol):
         self,
         *,
         status: ApprovalStatus | None = None,
-        tenant: str | TenantFilter | None = ANY_TENANT,
+        tenant: TenantSelector = ANY_TENANT,
         tool: str | None = None,
         limit: int = 50,
         cursor: str | None = None,
@@ -189,11 +211,18 @@ class ExecutionStore(Protocol):
 
 
 class ReceiptStore(Protocol):
-    """An append-only hash chain. ``append`` is compare-and-set on the chain head."""
+    """Append-only hash chains, one per tenant (FOUNDATIONS 12.2): a receipt with ``tenant`` goes on that tenant's
+    chain, one without on the default chain, so tenants never contend on one head. ``append`` is compare-and-set on
+    the head of the receipt's chain. ``chains()`` (tenants with a chain, sorted) is optional."""
 
     async def append(self, receipt: Receipt, expected_head: str | None) -> Receipt | Conflict: ...
-    async def head(self) -> ChainHead | None: ...
-    def read(self, from_seq: int = 1) -> AsyncIterator[Receipt]: ...
+    async def head(self, chain: str | None = None) -> ChainHead | None:
+        """The head of one chain (default: the tenant-less chain)."""
+        ...
+
+    def read(self, from_seq: int = 1, *, chain: str | None = None, limit: int | None = None) -> AsyncIterator[Receipt]:
+        """One chain from ``from_seq``, at most ``limit`` entries (a page; the next starts at the last ``seq + 1``)."""
+        ...
 
 
 class HitlStore(ApprovalStore, LimitStore, GrantStore, HistoryStore, ExecutionStore, Protocol):
@@ -241,7 +270,10 @@ __all__ = [
     "ReceiptStore",
     "ReserveResult",
     "TenantFilter",
+    "TenantSelector",
     "WatchableStore",
     "decode_cursor",
     "encode_cursor",
+    "tenant_list",
+    "tenant_matches",
 ]

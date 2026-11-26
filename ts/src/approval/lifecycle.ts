@@ -31,8 +31,25 @@ export type ReviewOutcome =
   | { kind: "conflict"; approval: Approval; code: string; message: string }
   | { kind: "rejected"; approval: Approval; code: string; message: string };
 
-/** Does a reviewer identity count for an approver? Members when listed, else the approver's channel namespace. */
-/** Membership as declared: code approver identity, `members` list, else the approver's channel namespace. */
+/**
+ * The channel a reviewer identity was authenticated by. Receivers namespace who answered: `slack:U01`,
+ * `console:dana`, `cli:dana@host`, and `webhook:<channel name>:<sender's by>` (a shared secret authenticates the
+ * channel, never a person on another channel). For a webhook id the channel is its second segment; otherwise the
+ * namespace. Empty when the id has no namespace.
+ */
+export function identityChannel(by: string): string {
+  const i = by.indexOf(":");
+  if (i <= 0) return "";
+  const namespace = by.slice(0, i);
+  if (namespace === "webhook") {
+    const j = by.indexOf(":", i + 1);
+    // `webhook:<channel>:<by>`: the channel that authenticated it. A bare `webhook:<x>` (from code) stays `webhook`.
+    if (j > i + 1 && j < by.length - 1) return by.slice(i + 1, j);
+  }
+  return namespace;
+}
+
+/** Membership as declared: code approver identity, `members` list, else the channel the identity came through. */
 export function structurallyEligible(
   by: string,
   approverName: string,
@@ -40,13 +57,14 @@ export function structurallyEligible(
 ): boolean {
   if (ctx.codeApprovers?.has(approverName)) return by === `auto:${approverName}`;
   const spec = ctx.approvers.get(approverName);
-  const namespace = by.includes(":") ? by.slice(0, by.indexOf(":")) : "";
+  const channel = identityChannel(by);
   if (spec) {
     if (spec.permission !== undefined) return true; // the host reviewer decides
     if (spec.members && spec.members.length > 0) return spec.members.includes(by);
-    return namespace === spec.channel || by.startsWith(`webhook:${spec.channel}:`);
+    return channel !== "" && channel === spec.channel;
   }
-  if (approverName === "default" && ctx.defaultChannel !== undefined) return namespace === ctx.defaultChannel;
+  if (approverName === "default" && ctx.defaultChannel !== undefined)
+    return channel !== "" && channel === ctx.defaultChannel;
   return false;
 }
 

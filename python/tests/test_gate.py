@@ -834,12 +834,12 @@ async def test_a_waiter_consumes_after_the_respond_receipts_land() -> None:
             await asyncio.to_thread(lambda: None)  # a file or network write yields to other tasks
             return await inner.append(receipt, expected_head)
 
-        async def head(self) -> Any:
+        async def head(self, chain: str | None = None) -> Any:
             await asyncio.to_thread(lambda: None)
-            return await inner.head()
+            return await inner.head(chain)
 
-        def read(self, from_seq: int = 1) -> Any:
-            return inner.read(from_seq)
+        def read(self, from_seq: int = 1, *, chain: str | None = None, limit: int | None = None) -> Any:
+            return inner.read(from_seq, chain=chain, limit=limit)
 
     inbox = Inbox()
     gate, _ = gate_with(REFUNDS, channels=[inbox], receipts=Slow())

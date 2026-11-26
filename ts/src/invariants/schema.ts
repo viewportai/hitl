@@ -25,6 +25,8 @@ import {
 export { APPROVAL_STATUSES, INVARIANT_SCOPES, type InvariantKind, type InvariantScope, type ParseInvariantsOptions };
 
 const OPERATORS: readonly MatcherOperator[] = MATCHER_OPERATORS.filter((o) => o !== "judge");
+/** Selectors never read strings as JSON, like policy conditions (see `POLICY_MATCHER_OPTIONS`). */
+const SELECTOR_OPTIONS = { operators: OPERATORS, parseJsonStrings: false } as const;
 
 /** `invariant/v1` selectors, as authored. */
 export type Selector =
@@ -87,9 +89,10 @@ export interface CompiledInvariant {
 
 const globOrEquals = (patterns: readonly string[]) => {
   const one = (p: string) => (/[*?[]/.test(p) ? { glob: p } : { equals: p });
-  return compileMatcher(patterns.length === 1 ? one(patterns[0] as string) : { any_of: patterns.map(one) }, {
-    operators: OPERATORS,
-  });
+  return compileMatcher(
+    patterns.length === 1 ? one(patterns[0] as string) : { any_of: patterns.map(one) },
+    SELECTOR_OPTIONS,
+  );
 };
 
 const and = (a: "pass" | "fail" | "unknown", b: "pass" | "fail" | "unknown") =>
@@ -104,7 +107,7 @@ export function compileSelector(spec: Selector): CompiledSelector {
     const tm = globOrEquals(strings(v.tool));
     const ok = typeof v.ok === "boolean" ? v.ok : undefined;
     const args: CompiledMatcher | undefined =
-      v.args === undefined ? undefined : compileMatcher(v.args, { operators: OPERATORS });
+      v.args === undefined ? undefined : compileMatcher(v.args, SELECTOR_OPTIONS);
     const argKeys =
       v.args === undefined
         ? []
@@ -138,7 +141,7 @@ export function compileSelector(spec: Selector): CompiledSelector {
     };
   }
   const type = v.event as string;
-  const where = v.where === undefined ? undefined : compileMatcher(v.where, { operators: OPERATORS });
+  const where = v.where === undefined ? undefined : compileMatcher(v.where, SELECTOR_OPTIONS);
   return {
     spec,
     argKeys: null,
@@ -151,7 +154,7 @@ export function compileSelector(spec: Selector): CompiledSelector {
  * is valid invariant/v1; the policy loader rejects it for HITL.
  */
 export function parseInvariants(raw: unknown, options: ParseInvariantsOptions = {}): CompiledInvariant[] {
-  return parseCore(raw, options).map((p: ParsedInvariant) => {
+  return parseCore(raw, { ...options, parseJsonStrings: false }).map((p: ParsedInvariant) => {
     const per = p.doc.limit?.per;
     return {
       name: p.name,

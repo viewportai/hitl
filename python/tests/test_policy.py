@@ -228,3 +228,41 @@ def test_suggestions_render_once() -> None:
         with pytest.raises(hitl.PolicyError) as e:
             hitl.Gate(policy)
         assert str(e.value).count("Did you mean") == 1 and str(e.value).endswith(hint)
+
+
+async def test_strings_are_never_read_as_json() -> None:
+    """Owner decision (core 38cd12d): a string arg is a string, so a model cannot pass ``'{"amount": 5}'`` to satisfy
+    a ``json_schema`` or ``jsonpath`` condition on an object. Policy conditions and invariant selectors compile that
+    way."""
+    object_payload = {"json_schema": {"type": "object", "properties": {"amount": {"type": "integer", "maximum": 100}}}}
+    policy = hitl.Policy.from_object(
+        {"rules": {"small": {"allow": "pay", "when": {"args": {"payload": object_payload}}}}}
+    )
+    as_object = policy.evaluate({"tool": "pay", "args": {"payload": {"amount": 10}}}, hitl.Facts())
+    as_string = policy.evaluate({"tool": "pay", "args": {"payload": '{"amount": 10}'}}, hitl.Facts())
+    assert as_object.effect == "allow"
+    assert as_string.effect == "deny", "a JSON string never satisfies an object condition"
+    by_path = hitl.Policy.from_object(
+        {"rules": {"small": {"allow": "pay", "when": {"args": {"payload": {"jsonpath": {"$.amount": {"lt": 100}}}}}}}}
+    )
+    assert by_path.evaluate({"tool": "pay", "args": {"payload": '{"amount": 10}'}}, hitl.Facts()).effect == "deny"
+
+    gate = hitl.Gate(
+        {
+            "rules": {"all": {"allow": "*"}},
+            "invariants": [
+                {
+                    "name": "only objects",
+                    "each": {"tool": "pay"},
+                    "after": {"tool": "ok", "args": {"p": object_payload}},
+                }
+            ],
+        }
+    )
+    ok = await gate.authorize({"tool": "ok", "args": {"p": {"amount": 10}}, "context": {"thread_id": "t"}})
+    await ok.succeeded()
+    assert (await gate.authorize({"tool": "pay", "context": {"thread_id": "t"}})).granted, "an object satisfies it"
+    other = await gate.authorize({"tool": "ok", "args": {"p": '{"amount": 10}'}, "context": {"thread_id": "u"}})
+    await other.succeeded()
+    # The earlier call carried a JSON string, which never satisfies the object selector.
+    assert not (await gate.authorize({"tool": "pay", "context": {"thread_id": "u"}})).granted

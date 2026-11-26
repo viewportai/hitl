@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, ParamSpec, TypeAlias, TypeVar, cast, overload
+from urllib.parse import unquote
 
 from viewportai.core import (
     SYSTEM_CLOCK,
@@ -102,7 +104,12 @@ from .channel import (
     Rejected,
     Replies,
     RespondResult,
+    Statuses,
+    StatusQuery,
+    StatusReplies,
     Updates,
+    VerifiesStatus,
+    status_doc,
 )
 from .invariants import (
     DEFAULT_HISTORY_MAX_ENTRIES,
@@ -132,7 +139,7 @@ if TYPE_CHECKING:
     import builtins
 
     from ._webhooks import WebhookApp
-    from .store._types import TenantFilter
+    from .store._types import TenantSelector
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -329,6 +336,7 @@ class Gate:
         deny_message: Callable[[Authorization], str] | None = None,
         on_decided: Callable[[Approval], object] | None = None,
         hook_retry: HookRetry | None = None,
+        status_interval: str = "30s",
         on_error: Callable[[HitlError], object] | None = None,
         logger: logging.Logger | None = None,
         sink: SinkLike | None = None,
@@ -372,9 +380,11 @@ class Gate:
         self._fake = _fake
         self._decided_hooks: list[Callable[[Approval], object]] = [on_decided] if on_decided else []
         self._hook_retry = hook_retry or HookRetry()
+        self._status_every_ms = parse_duration(status_interval)
         parse_duration(self._hook_retry.backoff)  # fail at construction, not at the first retry
         self._background: set[asyncio.Task[None]] = set()
         self._recording: dict[str, list[asyncio.Future[None]]] = {}
+        self._implicit_console: Channel | None = None
         self._warned: set[str] = set()
         self._observed: dict[tuple[str, ...], None] = {}
         self._terminal: Channel | bool | None = False
@@ -1101,13 +1111,14 @@ class Gate:
     ) -> Approval:
         now = env.clock.now()
         tp = opts.span.traceparent()
+        shown, redacted = self._redact_args(action, frozen.args.digest)
         return Approval(
             id=self._ids.next("apr"),
             idempotency_key=key,
             status="pending",
             version=1,
             tenant=action.tenant,
-            action=action.model_copy(update={"args": self._redact_args(action)}),
+            action=action.model_copy(update={"args": shown}),
             args_digest=frozen.args.digest,
             action_digest=frozen.digest,
             decision=DecisionRecord(
@@ -1123,21 +1134,29 @@ class Gate:
                 now + (decision.timeout_ms if decision.timeout_ms is not None else self._default_timeout_ms)
             ),
             on_timeout=decision.on_timeout,
-            edits=decision.edits,
+            # Edits replace the whole args: over redacted args they would overwrite values the approver never saw.
+            edits=decision.edits and (not redacted or decision.edits_redacted),
+            redacted=redacted,
             resume=opts.resume,
             trace=opts.trace if opts.trace is not None else ({"traceparent": tp} if tp else None),
             bound_paths=frozen.bound_paths,
             nonce=frozen.nonce,
         )
 
-    def _redact_args(self, action: Action) -> Any:  # noqa: ANN401 - args are any JSON
+    def _redact_args(self, action: Action, args_digest: str) -> tuple[Any, bool]:
+        """The args to store and show, and whether the redact hook changed them (compared by JCS digest)."""
         if self._redact is None:
-            return action.args
+            return action.args, False
         try:
-            return self._redact(freeze_args(action.args).args, action)
+            args = self._redact(freeze_args(action.args).args, action)
         except Exception:
             self._logger.warning("redact raised; args are withheld", exc_info=True)
-            return "[redacted]"
+            return "[redacted]", True
+        try:
+            changed = freeze_args(args).digest != args_digest
+        except ViewportError:
+            changed = True
+        return args, changed
 
     @staticmethod
     def _use_by_ms(a: Approval) -> float:
@@ -1171,12 +1190,47 @@ class Gate:
                 self._terminal = cli()
         return self._terminal if isinstance(self._terminal, Channel) else None  # pyright: ignore[reportUnnecessaryIsInstance]
 
+    def _console_from_env(self) -> Channel | None:
+        """The Console channel from ``VIEWPORT_HITL_CONSOLE_URL``, only for a gate configured with no channels in code
+        (an env var never overrides code, FOUNDATIONS 7). A broken setting is reported and yields none (fail closed)."""
+        if self._channels or not os.environ.get("VIEWPORT_HITL_CONSOLE_URL"):
+            return None
+        if self._implicit_console is None:
+            try:
+                from .console import console
+
+                self._implicit_console = console()
+            except Exception as e:
+                err = e if isinstance(e, HitlError) else HitlError("hitl.channel_config", "console channel")
+                if err is not e:
+                    err.__cause__ = e
+                self._report(err)
+                return None
+        return self._implicit_console
+
+    def _channel_named(self, name: str) -> Channel | None:
+        """A channel by name: configured ones, then the implicit Console channel."""
+        ch = self._channels.get(name)
+        if ch is None and self._implicit_console is not None and self._implicit_console.name == name:
+            return self._implicit_console
+        return ch
+
+    def _inbound_channels(self) -> Mapping[str, Channel]:
+        """What ``gate.webhooks()`` routes to: the configured channels, or the implicit Console channel."""
+        implicit = self._console_from_env()
+        return {implicit.name: implicit} if implicit is not None else self._channels
+
     def _default_channel_obj(self) -> Channel | None:
         if self._default_channel is not None:
             ch = self._channels.get(self._default_channel)
             if ch is None and self._default_channel == "cli":
                 return self._terminal_channel()
+            if ch is None and self._default_channel == "console":
+                return self._console_from_env()
             return ch
+        # No channels in code: Console from the environment, then the terminal on a TTY, else none (hitl.no_approver).
+        if not self._channels:
+            return self._console_from_env() or self._terminal_channel()
         cli_ch = self._channels.get("cli") or self._terminal_channel()
         if cli_ch is not None:
             return cli_ch
@@ -1191,7 +1245,11 @@ class Gate:
         if coded is not None:
             return coded, spec
         if spec is not None:
-            ch = self._channels.get(spec.channel) or (self._terminal_channel() if spec.channel == "cli" else None)
+            ch = (
+                self._channels.get(spec.channel)
+                or (self._terminal_channel() if spec.channel == "cli" else None)
+                or (self._console_from_env() if spec.channel == "console" else None)
+            )
             return (human(ch, name=name), spec) if ch is not None else None
         if name == "default":
             ch = self._default_channel_obj()
@@ -1321,6 +1379,7 @@ class Gate:
             env.store.watch(approval_id) if isinstance(env.store, WatchableStore) else None
         )
         pending_next: asyncio.Future[Approval] | None = None
+        last_pull = env.clock.now()
         with span("viewport.hitl.approval.wait", {"viewport.hitl.approval_id": approval_id}):
             try:
                 while True:
@@ -1331,6 +1390,9 @@ class Gate:
                     a = await self._load(env, approval_id)
                     if a is None:
                         raise _StoreFailure(HitlError("hitl.not_found", f"approval {approval_id} disappeared"))
+                    if not is_terminal(a.status) and env.clock.now() - last_pull >= self._status_every_ms:
+                        last_pull = env.clock.now()
+                        a = await self._pull_status(env, a)
                     if is_terminal(a.status):
                         return a
                     until_expiry = parse_iso(a.expires_at) - env.clock.now()
@@ -1404,6 +1466,41 @@ class Gate:
             timeout_ms=max(0, round(parse_iso(a.expires_at) - parse_iso(a.requested_at))),
             on_timeout=a.on_timeout,
         )
+
+    async def _pull_status(self, env: _Env, approval: Approval) -> Approval:
+        """Status pull (Console H7): ask each delivery's channel (when it has ``status``) for answers it holds, and
+        apply them through ``respond`` (idempotent by review id). Failures are logged; nothing is assumed."""
+        if env.fake is not None:
+            return approval
+        changed = False
+        for d in approval.deliveries:
+            ch = self._channel_named(d.channel)
+            if not isinstance(ch, Statuses):
+                continue
+            query = StatusQuery(approval.id, approval.granted_digest or approval.action_digest, d)
+            try:
+                reviews = await ch.status(query)
+            except Exception:
+                self._logger.warning("status pull from %s failed (approval %s)", d.channel, approval.id, exc_info=True)
+                continue
+            for review in reviews:
+                rid: object = getattr(review, "id", None)
+                if not isinstance(rid, str) or not rid:
+                    self._logger.warning("%s returned a review without an id; ignored", d.channel)
+                    continue
+                try:
+                    out = await self._respond_in(env, approval.id, review, trusted=False, via="channel")
+                except _StoreFailure:
+                    raise
+                except Exception:
+                    self._logger.warning("a review pulled from %s was invalid", d.channel, exc_info=True)
+                    continue
+                if out.status == "accepted":
+                    changed = True
+        if not changed:
+            return approval
+        latest = await self._load(env, approval.id)
+        return latest if latest is not None else approval
 
     async def _consume(
         self, env: _Env, approval: Approval, action: Action, frozen: _Frozen, opts: _Opts, depth: int
@@ -1868,7 +1965,7 @@ class Gate:
         for d in a.deliveries:
             by_channel.setdefault(d.channel, []).append(d)
         for name, deliveries in by_channel.items():
-            ch = self._channels.get(name)
+            ch = self._channel_named(name)
             if not isinstance(ch, Updates):
                 continue
             try:
@@ -1988,6 +2085,14 @@ class Gate:
                 fields["decided_via"] = "resume_payload"
             review = Review.model_validate(fields)
             edit: EditCheck | None = None
+            if review.answer == "approve" and review.edited_args is not None and a.redacted is True and not a.edits:
+                await self._receipt(env, self._response_entry(a, review, "hitl.edits_redacted"), required=False)
+                return RespondResult(
+                    "rejected",
+                    a,
+                    code="hitl.edits_redacted",
+                    message="Edits are refused: the approver saw redacted args (a rule allows it with edits: redacted)",
+                )
             if review.answer == "approve" and review.edited_args is not None and a.edits:
                 try:
                     f = freeze_args(review.edited_args)
@@ -2103,8 +2208,12 @@ class Gate:
         except ClockTimeout:
             self._logger.warning("the reviewer timed out; the review is rejected (approver %s)", name)
             return False
-        except Exception:
-            self._logger.warning("the reviewer raised; the review is rejected (approver %s)", name, exc_info=True)
+        except Exception as e:
+            # One line at the default level; the traceback only at debug.
+            self._logger.warning(
+                "the reviewer raised; the review is rejected (approver %s, error %s)", name, _error_type(e)
+            )
+            self._logger.debug("reviewer traceback (approver %s)", name, exc_info=True)
             return False
         return v is True
 
@@ -2162,7 +2271,7 @@ class Gate:
             raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e.__cause__
 
     async def pending(
-        self, *, tenant: str | TenantFilter | None = ANY_TENANT, tool: str | None = None, limit: int = 50
+        self, *, tenant: TenantSelector = ANY_TENANT, tool: str | None = None, limit: int = 50
     ) -> AsyncIterator[Approval]:
         """Pending approvals, newest first, across pages."""
         env = self._env()
@@ -2186,6 +2295,19 @@ class Gate:
             after = await self.get(a.id)
             if after is not None and after.status != "pending":
                 n += 1
+        # H7: pending approvals delivered to channels with status pull get their missed answers.
+        if any(isinstance(c, Statuses) for c in self._channels.values()) or isinstance(
+            self._console_from_env(), Statuses
+        ):
+            page = await env.store.list(status="pending", limit=limit)
+            for a in page.items:
+                try:
+                    after = await self._pull_status(env, a)
+                except Exception:
+                    self._logger.warning("status pull during sweep failed (approval %s)", a.id, exc_info=True)
+                    continue
+                if after.status != "pending":
+                    n += 1
         # D1: executions never settled within the reservation TTL are released and recorded as unsettled.
         stale = await env.store.due_executions(iso_timestamp(env.clock.now() - self._reservation_ttl_ms), limit)
         for e in stale:
@@ -2307,6 +2429,9 @@ class Gate:
         receiver = channel.receiver()
         try:
             env = self._env()
+            status_path = re.fullmatch(r"/approvals/([^/]+)", request.path)
+            if request.method == "GET" and status_path is not None:
+                return await self._status_read(channel, receiver, request, unquote(status_path.group(1)), env)
             verified = await receiver.verify(request, env.clock.now())
             if isinstance(verified, Rejected):
                 self._logger.warning("rejected a %s callback: %s (%s)", channel.name, verified.code, verified.reason)
@@ -2334,6 +2459,25 @@ class Gate:
             err.__cause__ = e
             self._report(err)
             return _json(500, {"error": "internal"})
+
+    async def _status_read(
+        self, channel: Channel, receiver: object, request: InboundRequest, approval_id: str, env: _Env
+    ) -> InboundResponse:
+        """``GET <channel>/approvals/<id>`` (Console H7): authenticated, and only approvals this channel was asked
+        about; the document carries lifecycle fields, never args."""
+        if not isinstance(receiver, VerifiesStatus):
+            return _json(404, {"error": "not_found"})
+        verified = await receiver.verify_status(request, approval_id, env.clock.now())
+        if isinstance(verified, Rejected):
+            self._logger.warning("rejected a %s status read: %s (%s)", channel.name, verified.code, verified.reason)
+            return _json(verified.status, {"error": verified.code})
+        a = await self.get(approval_id)
+        if a is None or not any(d.channel == channel.name for d in a.deliveries):
+            return _json(404, {"error": "not_found"})
+        doc = status_doc(a)
+        if isinstance(receiver, StatusReplies):
+            return await receiver.status_reply(doc, verified)
+        return _json(200, {"type": "approval.status", "data": doc})
 
     def __repr__(self) -> str:
         policy = self._policy if self._policy is not None else "<per tenant>"
@@ -2384,7 +2528,7 @@ def _validate_args(schema: Mapping[str, Any], args: object) -> str | None:
     key = json.dumps(schema, sort_keys=True, default=str)
     if key not in _schema_cache:
         try:
-            _schema_cache[key] = compile_matcher({"json_schema": dict(schema)})
+            _schema_cache[key] = compile_matcher({"json_schema": dict(schema)}, parse_json_strings=False)
         except SpecError:
             _schema_cache[key] = None
     m = _schema_cache[key]
@@ -2610,7 +2754,7 @@ class SyncGate:
         return run_sync(self._gate.get(approval_id))
 
     def pending(
-        self, *, tenant: str | TenantFilter | None = ANY_TENANT, tool: str | None = None, limit: int = 50
+        self, *, tenant: TenantSelector = ANY_TENANT, tool: str | None = None, limit: int = 50
     ) -> builtins.list[Approval]:
         """Every pending approval, newest first (``limit`` is the page size)."""
 

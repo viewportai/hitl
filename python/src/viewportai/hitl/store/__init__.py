@@ -20,9 +20,12 @@ from ._types import (
     ReceiptStore,
     ReserveResult,
     TenantFilter,
+    TenantSelector,
     WatchableStore,
     decode_cursor,
     encode_cursor,
+    tenant_list,
+    tenant_matches,
 )
 
 __all__ = [
@@ -45,8 +48,11 @@ __all__ = [
     "ReceiptStore",
     "ReserveResult",
     "TenantFilter",
+    "TenantSelector",
     "WatchableStore",
     "decode_cursor",
     "encode_cursor",
     "memory",
+    "tenant_list",
+    "tenant_matches",
 ]

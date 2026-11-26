@@ -124,6 +124,60 @@ class Receiver(Protocol):
     async def parse(self, verified: Verified) -> InboundReview | InboundResponse: ...
 
 
+@dataclass(frozen=True, slots=True)
+class StatusQuery:
+    """What ``Channel.status`` is asked about (Console H7)."""
+
+    approval_id: str
+    digest: str
+    """The digest reviews must bind to."""
+    delivery: Delivery
+
+
+@runtime_checkable
+class Statuses(Protocol):
+    """Status pull (Console H7): ask the far side for answers it holds for one delivery, in case a callback was lost.
+    Returns authenticated reviews, each with a stable ``id`` (the same id its callback would carry, so a review that
+    arrives both ways counts once); reviews without an id are ignored. Used by the wait loop and ``sweep()``."""
+
+    async def status(self, query: StatusQuery) -> Sequence[ReviewInput]: ...
+
+
+@runtime_checkable
+class VerifiesStatus(Protocol):
+    """Receivers that serve status reads, ``GET <channel>/approvals/<id>`` (Console H7). Unauthenticated requests get
+    401 and never any data."""
+
+    async def verify_status(self, request: InboundRequest, approval_id: str, now: float) -> Verified | Rejected: ...
+
+
+@runtime_checkable
+class StatusReplies(Protocol):
+    """Receivers that render (and sign) the status document. Default: JSON ``{"type": "approval.status", "data"}``."""
+
+    async def status_reply(self, status: Mapping[str, Any], verified: Verified) -> InboundResponse: ...
+
+
+def status_doc(a: Approval) -> dict[str, Any]:
+    """The status document for one approval (Console H7): lifecycle fields only, never args."""
+    return {
+        "approval_id": a.id,
+        "status": a.status,
+        "version": a.version,
+        "tenant": a.tenant,
+        "tool": a.action.tool,
+        "digest": a.granted_digest or a.action_digest,
+        "requested_at": a.requested_at,
+        "expires_at": a.expires_at,
+        "decided_at": a.decided_at,
+        "decided_by": a.decided_by,
+        "message": a.message,
+        "requirements": [
+            {"approver": r.approver, "quorum": r.quorum, "satisfied": r.satisfied is True} for r in a.requirements
+        ],
+    }
+
+
 @runtime_checkable
 class Replies(Protocol):
     """Receivers that render the outcome themselves (default: JSON ``{ status }``)."""
@@ -146,7 +200,12 @@ __all__ = [
     "Rejected",
     "Replies",
     "RespondResult",
+    "StatusQuery",
+    "StatusReplies",
+    "Statuses",
     "Transport",
     "Updates",
     "Verified",
+    "VerifiesStatus",
+    "status_doc",
 ]

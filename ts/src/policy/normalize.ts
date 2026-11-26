@@ -18,6 +18,13 @@ import { isPlainObject } from "../util.js";
 /** Every core operator except `judge`: policy evaluation is deterministic and offline. */
 export const POLICY_OPERATORS: readonly MatcherOperator[] = MATCHER_OPERATORS.filter((o) => o !== "judge");
 
+/**
+ * HITL never reads a string as JSON (owner decision, core 38cd12d): a string arg is a string, so a model cannot pass
+ * `"{\"amount\": 5}"` to satisfy an object condition. Fixed for every policy, so the policy digest (over the authored
+ * documents) does not need to carry it: changing it is a HITL release, not a policy edit.
+ */
+export const POLICY_MATCHER_OPTIONS = { operators: POLICY_OPERATORS, parseJsonStrings: false } as const;
+
 const EFFECTS: readonly Effect[] = ["allow", "ask", "deny"];
 const RANK: Readonly<Record<Effect, number>> = { allow: 0, ask: 1, deny: 2 };
 export const mostRestrictive = (a: Effect, b: Effect): Effect => (RANK[a] >= RANK[b] ? a : b);
@@ -230,7 +237,7 @@ function compileCondition(
   try {
     return compileMatcher(spec, {
       at: formatIssuePath(path),
-      operators: POLICY_OPERATORS,
+      ...POLICY_MATCHER_OPTIONS,
       ...(file !== undefined ? { file } : {}),
     });
   } catch (e) {
@@ -393,7 +400,7 @@ function normalizeRule(
     id,
     effect,
     tools,
-    toolMatcher: compileMatcher(toolPatternMatcher(tools), { operators: POLICY_OPERATORS }),
+    toolMatcher: compileMatcher(toolPatternMatcher(tools), POLICY_MATCHER_OPTIONS),
     ...(when ? { when } : {}),
     ...(unless ? { unless } : {}),
     ...(limit ? { limit } : {}),

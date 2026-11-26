@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from viewportai.core import did_you_mean, format_issue
 from viewportai.core.yaml import load_yaml
 
-from ._errors import PolicyError
+from ._errors import HitlError, PolicyError
 from ._gate import Gate
 from .approvers import approve, deny
 from .policy import Policy, PolicyTest, ToolSpec, lint_policy, normalize_document, run_policy_tests
@@ -35,7 +35,7 @@ HELP = """viewport-hitl <command>
   check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
   explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]...
   test [paths]                                               run tests: blocks and *.test.yaml
-  receipts verify <file.jsonl|store.sqlite|postgres://...> [--anchor sha256:...]
+  receipts verify <file.jsonl|store.sqlite|postgres://...> [--chain TENANT] [--anchor sha256:...]
   pending --store <path|dsn> [paths]
   approve <approval_id> --store <path|dsn> [--by ID] [--reason TEXT] [paths...]
   deny <approval_id> --store <path|dsn> [--by ID] [--message TEXT] [paths...]
@@ -209,43 +209,50 @@ def test(paths: Sequence[str], *, io: Io = CONSOLE) -> int:  # noqa: PT028 - a C
     return 1 if failed else 0
 
 
-def open_store(spec: str) -> HitlStore:
+def open_store(spec: str, *, readonly: bool = False) -> HitlStore:
     """A ``.sqlite`` / ``.db`` path, or a ``postgres://`` DSN."""
     if re.match(r"postgres(ql)?://", spec):
         from .postgres import postgres
 
-        return postgres(spec)
+        return postgres(spec, readonly=readonly)
     from .sqlite import sqlite
 
-    return sqlite(spec)
+    return sqlite(spec, readonly=readonly)
 
 
-async def receipts_verify(source: str, *, anchor: str | None = None, io: Io = CONSOLE) -> int:
-    """Recompute every digest; exit 1 with the first bad seq."""
+async def receipts_verify(source: str, *, anchor: str | None = None, chain: str | None = None, io: Io = CONSOLE) -> int:
+    """Recompute every digest; exit 1 with the first bad seq. Each tenant has its own chain: ``chain`` verifies
+    one; without it the default (tenant-less) chain is verified. Stores open read-only."""
     store: HitlStore | None = None
     receipts: AsyncIterator[Receipt]
     if re.search(r"\.jsonl?$", source):
-        if not await asyncio.to_thread(Path(source).exists):
+        if chain is None and not await asyncio.to_thread(Path(source).exists):
             io.err(f"no receipts at {source}")
             return 1
-        receipts = FileReceipts(source).read()
+        receipts = FileReceipts(source).read(chain=chain)
     else:
-        store = open_store(source)
+        store = open_store(source, readonly=True)
         if store.receipts is None:  # pragma: no cover - every built-in store has receipts
+            await store.close()
             io.err(f"{source} has no receipts")
             return 1
-        receipts = store.receipts.read()
+        receipts = store.receipts.read(chain=chain)
+    label = "" if chain is None else f" (chain {chain})"
     try:
         r = await verify_receipts(receipts, anchor=anchor)
         if not r.ok:
-            io.err(f"BROKEN at seq {r.error.seq if r.error else '?'}: {r.error.reason if r.error else ''}")
+            io.err(f"BROKEN{label} at seq {r.error.seq if r.error else '?'}: {r.error.reason if r.error else ''}")
+            return 1
+        if chain is not None and r.count == 0:
+            io.err(f"no receipts on chain {chain}")
             return 1
         io.out(
-            f"ok: {r.count} receipts, head seq {r.head.seq if r.head else 0} {r.head.digest if r.head else '(empty)'}"
+            f"ok{label}: {r.count} receipts, head seq {r.head.seq if r.head else 0} "
+            f"{r.head.digest if r.head else '(empty)'}"
         )
         return 0
-    except (ValueError, KeyError) as e:
-        io.err(f"BROKEN: {e}")
+    except (ValueError, KeyError, HitlError) as e:
+        io.err(f"BROKEN{label}: {e}")
         return 1
     finally:
         if store is not None:
@@ -356,6 +363,7 @@ def _parser() -> argparse.ArgumentParser:
         "--actor",
         "--tenant",
         "--anchor",
+        "--chain",
         "--store",
         "--by",
         "--reason",
@@ -401,7 +409,7 @@ def run(argv: Sequence[str], io: Io = CONSOLE) -> int:
     if cmd == "receipts":
         if len(pos) < 2 or pos[0] != "verify":
             raise ValueError("usage: receipts verify <file|store>")
-        return asyncio.run(receipts_verify(pos[1], anchor=ns.anchor, io=io))
+        return asyncio.run(receipts_verify(pos[1], anchor=ns.anchor, chain=ns.chain, io=io))
     if cmd == "pending":
         return asyncio.run(pending(need(ns.store, "--store"), pos, io=io))
     if cmd in ("approve", "deny"):

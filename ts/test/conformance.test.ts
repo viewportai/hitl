@@ -6,7 +6,13 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDuration, SpecError } from "@viewportai/core";
-import { FakeClock, SequentialIds } from "@viewportai/core/testing";
+import {
+  type CrashAdapter,
+  type CrashScenarios,
+  FakeClock,
+  runCrashScenarios,
+  SequentialIds,
+} from "@viewportai/core/testing";
 import { loadYaml } from "@viewportai/core/yaml";
 import { afterAll, describe, expect, it } from "vitest";
 import { applyReview, cancel, expireIfDue, type ReviewContext } from "../src/approval/lifecycle.js";
@@ -169,6 +175,7 @@ describe("lifecycle vectors", () => {
             trusted: cx.trusted === true,
             reviewerIdentity: (cx.reviewer_identity as string | undefined) ?? null,
             actorIdentity: (cx.actor_identity as string | undefined) ?? null,
+            ...(typeof cx.default_channel === "string" ? { defaultChannel: cx.default_channel } : {}),
             ...(edit ? { edit } : {}),
           });
           out = {
@@ -415,83 +422,99 @@ describe("invariants vectors", () => {
   }
 });
 
-describe("durable vectors", () => {
+describe("durable vectors (core crash harness)", async () => {
+  // The vectors name processes `gate`; core's harness calls them `process`. A new name is a crash of the previous one.
   for (const { file, doc } of read("durable")) {
-    for (const c of list(doc.cases)) {
-      it(String(c.name), async () => {
-        const clock = new FakeClock(Date.UTC(2026, 10, 25, 10));
-        const store = new MemoryStore();
-        const gates = new Map<string, Gate>();
-        const gate = (name: string) => {
-          let g = gates.get(name);
-          if (!g) {
-            g = new Gate(doc.policy as Record<string, unknown>, {
-              store,
-              clock,
-              receipts: true,
-              channels: [{ name: "durable", deliver: async () => undefined }],
+    const scenarios: CrashScenarios = {
+      cases: list(doc.cases).map((c) => ({
+        name: String(c.name),
+        steps: list(c.steps).map(({ gate, ...step }) => ({
+          ...(gate !== undefined ? { process: String(gate) } : {}),
+          ...(step as Doc),
+          do: String(step.do),
+        })),
+        expect: c.expect,
+      })),
+    };
+    let clock = new FakeClock(Date.UTC(2026, 10, 25, 10));
+    let store = new MemoryStore();
+    let outcomes: Doc[] = [];
+    let caseIndex = -1;
+    const cases = list(doc.cases);
+    const makeGate = () =>
+      new Gate(doc.policy as Record<string, unknown>, {
+        store,
+        clock,
+        receipts: true,
+        channels: [{ name: "durable", deliver: async () => undefined }],
+      });
+    const done = (out: Doc) => {
+      outcomes.push(out);
+      return out;
+    };
+    const adapter: CrashAdapter<Gate> = {
+      reset() {
+        clock = new FakeClock(Date.UTC(2026, 10, 25, 10));
+        store = new MemoryStore();
+        outcomes = [];
+        caseIndex++;
+      },
+      process: () => makeGate(),
+      ops: {
+        advance: (_g, step) => {
+          clock.advance(parseDuration(String(step.by)));
+          return done({});
+        },
+        authorize: async (g, step) => {
+          const a = await g.authorize(step.action as Action, {
+            wait: false,
+            ...(typeof step.key === "string" ? { executionKey: step.key } : {}),
+          });
+          return done({
+            status: a.status,
+            consumed: a.consumed,
+            ...(a.code ? { code: a.code } : {}),
+            ...(a.approval ? { approval_id: a.approval.id } : {}),
+          });
+        },
+        respond: async (g, step) => {
+          const id = String(outcomes[step.approval_from as number]?.approval_id);
+          return done({ status: (await g.respond(id, step.review as Review)).status });
+        },
+        settle: async (g, step) => {
+          try {
+            const r = await g.settle(String(step.key), {
+              ok: step.ok === true,
+              ...(typeof step.error_type === "string" ? { errorType: step.error_type } : {}),
             });
-            gates.set(name, g);
+            return done({ changed: r.changed });
+          } catch (e) {
+            return done({ error: (e as { code?: string }).code });
           }
-          return g;
-        };
-        const outcomes: Doc[] = [];
-        for (const step of list(c.steps)) {
-          let out: Doc = {};
-          if (step.do === "advance") clock.advance(parseDuration(String(step.by)));
-          else if (step.do === "authorize") {
-            const a = await gate(String(step.gate)).authorize(step.action as Action, {
-              wait: false,
-              ...(typeof step.key === "string" ? { executionKey: step.key } : {}),
-            });
-            out = {
-              status: a.status,
-              consumed: a.consumed,
-              ...(a.code ? { code: a.code } : {}),
-              ...(a.approval ? { approval_id: a.approval.id } : {}),
-            };
-          } else if (step.do === "respond") {
-            const id = String(outcomes[step.approval_from as number]?.approval_id);
-            const r = await gate(String(step.gate)).respond(id, step.review as Review);
-            out = { status: r.status };
-          } else if (step.do === "settle") {
-            try {
-              const r = await gate(String(step.gate)).settle(String(step.key), {
-                ok: step.ok === true,
-                ...(typeof step.error_type === "string" ? { errorType: step.error_type } : {}),
-              });
-              out = { changed: r.changed };
-            } catch (e) {
-              out = { error: (e as { code?: string }).code };
-            }
-          } else if (step.do === "sweep") out = { count: await gate(String(step.gate)).sweep() };
-          outcomes.push(out);
-          const { approval_id: _a, ...visible } = out;
-          for (const [k, v] of Object.entries((step.expect ?? {}) as Doc))
-            expect(visible[k], `${c.name} step ${outcomes.length - 1} ${k}`).toEqual(v);
-        }
-        const policy = gate("A").policy;
+        },
+        sweep: async (g) => done({ count: await g.sweep() }),
+      },
+      async final() {
+        const policy = makeGate().policy;
         const usage: Doc = {};
         for (const r of policy.rules)
           if (r.limit) usage[r.id] = await store.usage(`-|${r.id}|*`, r.limit.perMs, clock.now());
         const executed: Doc[] = [];
         for await (const r of store.receipts.read()) {
-          if (r.kind === "executed") {
+          if (r.kind === "executed")
             executed.push({
               ok: r.ok,
               execution_key: r.execution_key,
               ...(r.error_type ? { error_type: r.error_type } : {}),
             });
-          }
         }
         const steps = outcomes.map(({ approval_id: _a, ...o }) => o);
-        record(file, String(c.name), { steps, usage, executed });
-        const want = c.expect as { usage: Doc; executed: Doc[] };
-        expect(usage).toEqual(want.usage);
-        expect(executed).toHaveLength(want.executed.length);
-        for (const [i, w] of want.executed.entries()) expect(executed[i]).toMatchObject(w);
-      });
-    }
+        record(file, String(cases[caseIndex]?.name), { steps, usage, executed });
+        return { usage, executed };
+      },
+    };
+    const results = await runCrashScenarios(scenarios, adapter);
+    for (const r of results) it(r.name, () => expect(r.failures).toEqual([]));
   }
 });
 

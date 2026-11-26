@@ -18,8 +18,20 @@ if TYPE_CHECKING:
 
 POLICY = Path(__file__).parent / "policies" / "booking.yaml"
 
+class Desk:
+    name = "desk"
+
+    def __init__(self) -> None:
+        self.requests: list[hitl.ApprovalRequest] = []
+
+    async def deliver(self, request: hitl.ApprovalRequest) -> None:
+        self.requests.append(request)
+
+
+desk = Desk()
+
 # region tools
-gate = hitl.Gate(POLICY, clock=FakeClock("2026-11-25T10:00:00Z"))
+gate = hitl.Gate(POLICY, channels=[desk], clock=FakeClock("2026-11-25T10:00:00Z"))
 
 
 @gate
@@ -74,6 +86,30 @@ async def main() -> None:
     await charge_card.tool.execute({"booking_id": "B-10", "amount": 80}, turn())  # another booking is fine
     # endregion
     assert twice.authorization.decision.rules == ("invariant:one charge per booking",)
+
+    # region correlation
+    # `same: $.call_id`: an approval covers exactly the call it was given for.
+    def refund(call_id: str) -> dict[str, Any]:
+        return {
+            "tool": "refund_booking",
+            "args": {"booking_id": "B-9"},
+            "call_id": call_id,
+            "context": {"thread_id": "booking-chat-42"},
+        }
+
+    first = await gate.authorize(refund("call_r1"), wait=False)  # "pending": no approval for call_r1 yet
+    assert first.approval is not None
+    await gate.respond(first.approval.id, hitl.approve(by="desk:dana"))
+    ran = await gate.authorize(refund("call_r1"), wait=False)  # "approved": the approval is for this call
+    await ran.succeeded()
+
+    second = await gate.authorize(refund("call_r2"), wait=False)  # a second refund call
+    print(first.status, ran.status, second.status, second.decision.rules)
+    # pending approved pending ('invariant:every refund approved by a person',)
+    # endregion
+    assert (first.status, ran.status, second.status) == ("pending", "approved", "pending")
+    assert second.decision.rules == ("invariant:every refund approved by a person",)
+    assert len(desk.requests) == 2, "each refund call gets its own request"
 
     # A policy explains itself: the same trace `viewport-hitl explain` prints.
     decision = await gate.evaluate(

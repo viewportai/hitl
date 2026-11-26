@@ -19,7 +19,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias, cast
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from viewportai.core import MatchResult, iso_timestamp, match, parse_duration
 from viewportai.core.testing import FakeClock, SequentialIds
@@ -31,7 +31,7 @@ from ._scope import CURRENT_FAKE, FakeRecord
 from ._types import Action, Approval, Execution, Grant, ReviewInput
 from .approvers import ApproverContext, Deferred
 from .channel import InboundRequest
-from .crypto import sign_slack, standard_webhook_headers
+from .crypto import sign_slack, standard_webhook_headers, status_request_payload
 from .policy import Decision, Facts, Policy, PolicyInput
 from .receipts import seal
 from .store import GrantQuery, HistoryEntry, HitlStore, MemoryStore
@@ -302,6 +302,25 @@ def webhook_request(
     return InboundRequest(method="POST", path=path, headers={"content-type": "application/json", **headers}, body=text)
 
 
+def status_request(
+    *,
+    secret: str,
+    approval_id: str,
+    id: str | None = None,
+    now: float | None = None,
+    path: str = "/hitl/webhook",
+) -> InboundRequest:
+    """A signed status read, ``GET <path>/approvals/<id>`` (Console H7), for ``gate.webhooks()`` with a ``webhook``
+    channel. ``secret`` is the channel's inbound secret."""
+    at = now if now is not None else time.time() * 1000
+    headers = standard_webhook_headers(
+        secret, id or f"msg_test_{next(_msg)}", math.floor(at / 1000), status_request_payload(approval_id)
+    )
+    return InboundRequest(
+        method="GET", path=f"{path}/approvals/{quote(approval_id, safe='')}", headers=headers, body=""
+    )
+
+
 # ---------------------------------------------------------------- store contract
 
 T0 = 1795600800000.0  # 2026-11-25T10:00:00.000Z, written out so the suite is deterministic
@@ -518,6 +537,42 @@ async def _receipts(store: HitlStore, writers: int) -> None:
     assert [r async for r in receipts.read(r1["seq"])] == [r1]
 
 
+async def _tenant_chains(store: HitlStore, writers: int) -> None:
+    receipts = store.receipts
+    if receipts is None:
+        return
+    tag = f"{time.time_ns():x}"
+    a, b = f"acme-{tag}", f"beta.{tag}/x"
+
+    async def write(tenant: str, n: int) -> None:
+        for i in range(n):
+            head = await receipts.head(tenant)
+            r = seal({"kind": "checkpoint", "tenant": tenant}, head, f"rcp_{tenant}_{i}", iso_timestamp(T0))
+            assert not isinstance(await receipts.append(r, head.digest if head else None), Conflict)
+
+    default_head = await receipts.head()
+    await asyncio.gather(write(a, 3), write(b, 2))
+    ha, hb = await receipts.head(a), await receipts.head(b)
+    assert ha is not None and ha.seq == 3, "each tenant has its own sequence"
+    assert hb is not None and hb.seq == 2
+    assert await receipts.head() == default_head, "tenant appends never move the default chain"
+    wrong = seal({"kind": "checkpoint", "tenant": a}, hb, "rcp_wrong", iso_timestamp(T0))
+    assert isinstance(await receipts.append(wrong, hb.digest), Conflict), "a head from another chain conflicts"
+
+    async def collect(**o: Any) -> list[str]:  # noqa: ANN401
+        return [f"{r.get('tenant')}:{r['seq']}" async for r in receipts.read(**o)]
+
+    assert await collect(chain=a) == [f"{a}:1", f"{a}:2", f"{a}:3"]
+    assert await collect(from_seq=2, chain=a, limit=1) == [f"{a}:2"], "paged reads"
+    assert await collect(chain=b, limit=10) == [f"{b}:1", f"{b}:2"]
+    assert await collect(chain=f"nobody-{tag}") == []
+    assert all(r.startswith("None:") for r in await collect()), "the default chain holds no tenant entries"
+    chains = getattr(receipts, "chains", None)
+    if chains is not None:
+        listed = cast("list[str]", await chains())
+        assert a in listed and b in listed
+
+
 async def _history(store: HitlStore, writers: int) -> None:
     scope = f"-|thread:{time.time_ns()}"
     other = f"{scope}-other"
@@ -614,6 +669,7 @@ _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("reserves limits atomically under contention", _limits),
     ("stores, finds and revokes grants by scope, tool and tenant", _grants),
     ("appends receipts with compare-and-set on the chain head", _receipts),
+    ("keeps one receipt chain per tenant: own heads, own sequence, paged reads", _tenant_chains),
     ("keeps per-scope history ordered and bounded by retention and count", _history),
     ("puts executions if absent, settles once under races, lists due and deletes only unsettled", _executions),
     ("pushes new versions to watchers when it supports watch", _watch),
@@ -815,6 +871,7 @@ __all__ = [
     "fake_gate",
     "sample_approval",
     "slack_request",
+    "status_request",
     "store_contract",
     "webhook_request",
 ]

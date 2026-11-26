@@ -20,10 +20,10 @@ from ._http import Transport, default_transport, env, required
 from ._modules import callable_module
 from ._types import Approval, Delivery, ReviewInput
 from .channel import InboundRequest, InboundResponse, InboundReview, Rejected, Verified
-from .crypto import DEFAULT_TOLERANCE_S, standard_webhook_headers, verify_standard_webhook
+from .crypto import DEFAULT_TOLERANCE_S, standard_webhook_headers, status_request_payload, verify_standard_webhook
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from .approval import ApprovalRequest
 
@@ -41,6 +41,24 @@ class WebhookReceiver:
         if not check.ok:
             return Rejected(401, check.code or "hitl.signature_invalid", check.reason or "")
         return Verified(request)
+
+    # Status reads (Console H7): signed like reviews (inbound secret) over ``GET approvals/<id>``; the answer is signed
+    # with the outbound secret, so the reader knows it came from this gate.
+    async def verify_status(self, request: InboundRequest, approval_id: str, now: float) -> Verified | Rejected:
+        check = verify_standard_webhook(
+            self._c.inbound_secret(), request.headers, status_request_payload(approval_id), now, self._c.tolerance_s
+        )
+        if not check.ok:
+            return Rejected(401, check.code or "hitl.signature_invalid", check.reason or "")
+        return Verified(request)
+
+    async def status_reply(self, status: Mapping[str, Any], verified: Verified) -> InboundResponse:
+        now = self._c.now()
+        body = json.dumps(
+            {"type": "approval.status", "timestamp": iso_timestamp(now), "data": dict(status)}, separators=(",", ":")
+        )
+        headers = standard_webhook_headers(self._c.secret(), new_id("msg"), math.floor(now / 1000), body)
+        return InboundResponse(200, body, {"content-type": "application/json", **headers})
 
     async def parse(self, verified: Verified) -> InboundReview | InboundResponse:
         try:
@@ -127,6 +145,9 @@ class WebhookChannel:
 
     def receiver(self) -> WebhookReceiver:
         return self._receiver
+
+    def now(self) -> float:
+        return self._now()
 
 
 class WebhookSender(WebhookChannel):

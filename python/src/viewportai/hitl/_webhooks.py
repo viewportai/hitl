@@ -37,7 +37,7 @@ class WebhookApp:
         if self._base and path.startswith(self._base):
             path = path[len(self._base) :]
         segments = [s for s in path.split("/") if s]
-        channels = self._gate.channels
+        channels = self._gate._inbound_channels()  # pyright: ignore[reportPrivateUsage]
         idx = next((i for i, s in enumerate(segments) if isinstance(channels.get(s), Receives)), -1)
         if idx < 0:
             return _json(404, {"error": "not_found"})

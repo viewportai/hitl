@@ -73,16 +73,23 @@ async def main() -> None:
     assert approval.decided_by == "desk:dana"
     assert approval.consumed_at, "the approval was used exactly once"
 
+    # region operator
+    # Things people do outside the gate go on the same chain: here a lead flags the refunded order for a follow-up.
+    audit = hitl.ReceiptLog(hitl.FileReceipts(RECEIPTS))
+    await audit.operator_action(action="order.flagged", target="A-1002", by="desk:omar")
+    # endregion
+
     # region verify
     result = await hitl.verify_receipts(hitl.FileReceipts(RECEIPTS).read())
-    print(result.ok, result.count)  # True 8
+    print(result.ok, result.count)  # True 9
     # endregion
-    assert (result.ok, result.count) == (True, 8)
+    assert (result.ok, result.count) == (True, 9)
     kinds = [json.loads(line)["kind"] for line in RECEIPTS.read_text().splitlines()]
     assert kinds == [
         *["decision", "executed"],  # $20: allowed by policy, then run
         *["decision", "approval_requested", "approval_response", "approval_decided"],  # $900: asked, answered
         *["decision", "executed"],  # re-checked at consume, then run
+        "operator_action",  # the lead's flag
     ], kinds
 
     # The CLI checks the same file: exit 0 when the chain is intact.

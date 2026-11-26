@@ -39,6 +39,8 @@ class ApprovalRequest(BaseModel):
     to: str | None
     """Its resolved destination (``to:``)."""
     edits: bool
+    redacted: bool = False
+    """The ``redact`` hook changed the args shown here (Console H6). Never offer edits unless ``edits``."""
     answers: tuple[Literal["approve", "deny"], ...] = ("approve", "deny")
     links: Mapping[str, str] | None = None
     """Signed response links by answer, when a ``web`` channel is configured."""
@@ -80,6 +82,7 @@ def approval_request(approval: Approval, approver: str, spec: ApproverSpec | Non
         approver=approver,
         to=resolve_to(spec, approval),
         edits=approval.edits,
+        redacted=approval.redacted is True,
     )
 
 

@@ -1,0 +1,13 @@
+# Who may approve a large refund is your app's decision, not a list in YAML: the gate asks your reviewer whether a
+# person holds the `refunds.approve` permission.
+approvers:
+  finance:
+    channel: desk
+    members: { permission: refunds.approve }
+rules:
+  refunds: { allow: issue_refund }
+  large-refunds:
+    ask: issue_refund
+    when: { args: { amount: { gt: 50 } } }
+    approver: finance
+    reason: Refunds over $50 need finance

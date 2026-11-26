@@ -1,7 +1,7 @@
-# A booking agent may charge cards, record consent and send texts. Two invariants hold across the whole
+# A booking agent may charge cards, record consent, send texts and refund. Three invariants hold across the whole
 # conversation, whatever order the model calls tools in.
 rules:
-  booking-tools: { allow: [charge_card, record_consent, send_sms] }
+  booking-tools: { allow: [charge_card, record_consent, send_sms, refund_booking] }
 
 invariants:
   - name: one charge per booking
@@ -12,3 +12,9 @@ invariants:
     each: { tool: send_sms }
     after: { tool: record_consent }
     same: { $.args.customer_id: $.args.customer_id }
+
+  - name: every refund approved by a person
+    each: { tool: refund_booking }
+    after: { approval: { tool: refund_booking, status: approved } }
+    same: $.call_id # the approval must be for this very call
+    effect: ask # not yet approved: ask the default approver

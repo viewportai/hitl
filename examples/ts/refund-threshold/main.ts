@@ -6,7 +6,15 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ApprovalRequest, approve, type Channel, FileReceipts, Gate, verifyReceipts } from "@viewportai/hitl";
+import {
+  type ApprovalRequest,
+  approve,
+  type Channel,
+  FileReceipts,
+  Gate,
+  ReceiptLog,
+  verifyReceipts,
+} from "@viewportai/hitl";
 import { FakeClock } from "@viewportai/hitl/testing";
 
 const POLICY = join(import.meta.dirname, "policies/refunds.yaml");
@@ -65,11 +73,17 @@ assert.equal(approval?.status, "approved");
 assert.equal(approval?.decided_by, "desk:dana");
 assert.ok(approval?.consumed_at, "the approval was used exactly once");
 
+// #region operator
+// Things people do outside the gate go on the same chain: here a lead flags the refunded order for a follow-up.
+const audit = new ReceiptLog(new FileReceipts(RECEIPTS));
+await audit.operatorAction({ action: "order.flagged", target: "A-1002", by: "desk:omar" });
+// #endregion
+
 // #region verify
 const result = await verifyReceipts(new FileReceipts(RECEIPTS).read());
-console.log(result.ok, result.count); // true 8
+console.log(result.ok, result.count); // true 9
 // #endregion
-assert.deepEqual([result.ok, result.count], [true, 8]);
+assert.deepEqual([result.ok, result.count], [true, 9]);
 const kinds = readFileSync(RECEIPTS, "utf8")
   .trim()
   .split("\n")
@@ -78,6 +92,7 @@ assert.deepEqual(kinds, [
   ...["decision", "executed"], // $20: allowed by policy, then run
   ...["decision", "approval_requested", "approval_response", "approval_decided"], // $900: asked, answered
   ...["decision", "executed"], // re-checked at consume, then run
+  "operator_action", // the lead's flag
 ]);
 
 // The CLI checks the same file: exit 0 when the chain is intact.

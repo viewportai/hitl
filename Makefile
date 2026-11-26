@@ -38,7 +38,7 @@ conformance:
 
 build: build-ts build-py
 build-ts:
-	cd ts && $(PNPM) exec tsup && $(PNPM) exec publint && $(PNPM) exec attw --pack . --profile esm-only
+	cd ts && $(PNPM) exec tsup && $(PNPM) exec publint --pack npm && $(PNPM) exec attw --pack . --profile esm-only
 build-py:
 	cd python && $(UV) build
 

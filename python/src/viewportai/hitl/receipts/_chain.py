@@ -7,7 +7,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 from viewportai.core import ViewportError, canonical_digest, iso_timestamp, new_id
 
@@ -21,8 +21,54 @@ Receipt: TypeAlias = dict[str, Any]
 """One sealed entry: its fields plus ``id``, ``seq``, ``at``, ``prev_digest`` and ``entry_digest``."""
 
 ReceiptKind: TypeAlias = Literal[
-    "decision", "approval_requested", "approval_response", "approval_decided", "executed", "checkpoint"
+    "decision",
+    "approval_requested",
+    "approval_response",
+    "approval_decided",
+    "executed",
+    "checkpoint",
+    "operator_action",
 ]
+
+_RESERVED: Final = frozenset({"kind", "id", "seq", "at", "prev_digest", "entry_digest"})
+
+
+def operator_action_entry(
+    *,
+    action: str,
+    by: str,
+    target: str | None = None,
+    tenant: str | None = None,
+    **fields: Any,  # noqa: ANN401 - any canonical-JSON fields
+) -> dict[str, Any]:
+    """An ``operator_action`` entry (Console H1): what an operator or control plane did (``answer_undelivered``,
+    ``session.stop``), ``by`` whom, optionally on ``target``, on ``tenant``'s chain. Other canonical fields
+    (``approval_id``, ``code``) ride along. Raises ``HitlError("hitl.receipt_invalid")`` on a missing action or by, a
+    non-string target, an empty tenant or a reserved key."""
+
+    def bad(m: str) -> HitlError:
+        return HitlError("hitl.receipt_invalid", f"operator_action: {m}")
+
+    if not isinstance(action, str) or not action:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise bad("action is a non-empty string")
+    if not isinstance(by, str) or not by:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise bad("by is a non-empty string")
+    if target is not None and not isinstance(target, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise bad("target is a string")
+    if tenant is not None and (not isinstance(tenant, str) or not tenant):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise bad("tenant is a non-empty string")
+    for k in fields:
+        if k in _RESERVED:
+            raise bad(f"{k} is set by the log")
+    entry: dict[str, Any] = {"action": action, "by": by}
+    if target is not None:
+        entry["target"] = target
+    if tenant is not None:
+        entry["tenant"] = tenant
+    entry.update(fields)
+    entry["kind"] = "operator_action"
+    return entry
+
 
 _CHAIN_KEYS = ("prev_digest", "entry_digest")
 
@@ -50,16 +96,21 @@ def seal(entry: Mapping[str, Any], prev: ChainHead | None, receipt_id: str, at: 
     return body
 
 
+def _chain_of(entry: Mapping[str, Any]) -> str | None:
+    tenant = entry.get("tenant")
+    return tenant if isinstance(tenant, str) else None
+
+
 async def _real_sleep(ms: float) -> None:
     await asyncio.sleep(ms / 1000)
 
 
 class ReceiptLog:
-    """Appends to a receipt store: compare-and-set on the chain head, retrying on head conflicts (another writer
-    appended first). One logical append keeps one receipt id across retries, and after a store error the log checks
-    whether that id already landed (a lost acknowledgement) before sealing again, so a retry never duplicates an
-    entry. ``ids`` and ``now`` default to fresh ``rcp_`` ids and the wall clock; ``sleep`` (ms) waits between
-    retries (the gate passes its clock's)."""
+    """Appends to a receipt store: compare-and-set on the head of the entry's chain (its ``tenant``, else the
+    default chain), retrying on head conflicts (another writer appended first). One logical append keeps one
+    receipt id across retries, and after a store error the log checks whether that id already landed (a lost
+    acknowledgement) before sealing again, so a retry never duplicates an entry. ``ids`` and ``now`` default to
+    fresh ``rcp_`` ids and the wall clock; ``sleep`` (ms) waits between retries (the gate passes its clock's)."""
 
     def __init__(
         self,
@@ -84,7 +135,7 @@ class ReceiptLog:
         attempt = 1
         while True:
             try:
-                landed = await self._landed(rid, tried)
+                landed = await self._landed(rid, _chain_of(entry), tried)
                 if landed is not None:
                     return landed
                 return await self._append_once(entry, rid, tried)
@@ -93,7 +144,7 @@ class ReceiptLog:
                     raise
                 # The write may have landed with its acknowledgement lost: that is a success, not a failure.
                 try:
-                    landed = await self._landed(rid, tried)
+                    landed = await self._landed(rid, _chain_of(entry), tried)
                 except Exception:
                     landed = None
                 if landed is not None:
@@ -104,10 +155,26 @@ class ReceiptLog:
                 delay *= 2
                 attempt += 1
 
-    async def _landed(self, rid: str, tried: Sequence[int]) -> Receipt | None:
+    async def operator_action(
+        self,
+        *,
+        action: str,
+        by: str,
+        target: str | None = None,
+        tenant: str | None = None,
+        attempts: int = 1,
+        backoff_ms: float = 25,
+        **fields: Any,  # noqa: ANN401 - any canonical-JSON fields
+    ) -> Receipt:
+        """Record an operator action (Console H1) on the default chain or ``tenant``'s chain."""
+        entry = operator_action_entry(action=action, by=by, target=target, tenant=tenant, **fields)
+        return await self.append(entry, attempts=attempts, backoff_ms=backoff_ms)
+
+    async def _landed(self, rid: str, chain: str | None, tried: Sequence[int]) -> Receipt | None:
         """The entry with ``rid``, when one of the attempted sequence numbers holds it."""
         for seq in tried:
-            it = self.store.read(seq)
+            # The default chain keeps the one-argument calls, so stores written before tenant chains still work.
+            it = self.store.read(seq) if chain is None else self.store.read(seq, chain=chain, limit=1)
             try:
                 async for r in it:
                     if r.get("seq") == seq and r.get("id") == rid:
@@ -121,7 +188,8 @@ class ReceiptLog:
 
     async def _append_once(self, entry: Mapping[str, Any], rid: str, tried: list[int]) -> Receipt:
         for _ in range(25):
-            head = await self.store.head()
+            chain = _chain_of(entry)
+            head = await (self.store.head() if chain is None else self.store.head(chain))
             receipt = seal(entry, head, rid, self._now())
             seq = receipt["seq"]
             if seq not in tried:
@@ -202,6 +270,7 @@ __all__ = [
     "VerifyError",
     "VerifyResult",
     "digest_receipt",
+    "operator_action_entry",
     "seal",
     "verify_receipts",
 ]
