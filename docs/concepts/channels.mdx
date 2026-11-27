@@ -8,7 +8,7 @@ the policy (`channel: slack`), so the YAML stays readable and secrets stay in co
 
 | Channel | Python | TypeScript | Answers arrive |
 |---|---|---|---|
-| Terminal | `hitl.cli()` | `cli()` from `@viewportai/hitl/cli` | In process, when stdin is a terminal |
+| Terminal | `hitl.terminal()` | `terminal()` from `@viewportai/hitl/terminal` | In process, when stdin is a terminal |
 | Slack | `hitl.slack(token=, signing_secret=)` | `slack({ token, signingSecret })` from `@viewportai/hitl/slack` | Block Kit buttons, at `gate.webhooks()` |
 | Webhook | `hitl.webhook(url=, secret=)` | `webhook({ url, secret })` from `@viewportai/hitl/webhook` | Signed POSTs, at `gate.webhooks()` |
 | Signed links | `hitl.web(base_url=, secret=)` | `web({ baseUrl, secret })` from `@viewportai/hitl/web` | Single-use approve and deny links, at `gate.webhooks()` |

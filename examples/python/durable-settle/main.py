@@ -35,14 +35,16 @@ key = "workflow-42:step-3"  # your runtime's stable step identity
 async def main() -> None:
     # region crash-before-effect
     first = await process_start().authorize(invoice, execution_key=key)
-    print(first.status, first.execution_key)  # allowed workflow-42:step-3
+    print(f"first process: {first.status} under {first.execution_key}")
+    # first process: allowed under workflow-42:step-3
     # ...the process dies here, before the invoice goes out.
     # endregion
     assert first.status == "allowed"
 
     # region recover
     second = await process_start().authorize(invoice, execution_key=key)  # the step runs again
-    print(second.status, second.consumed)  # allowed True: the same grant, nothing reserved twice
+    print(f"second process: {second.status}, re-entered: {second.consumed}")
+    # second process: allowed, re-entered: True
     sent.append("INV-7")  # the effect happens
     # ...and this process dies before it can settle.
     # endregion
@@ -53,7 +55,7 @@ async def main() -> None:
     third = process_start()
     settled = await third.settle(key, ok=True)  # from any process that shares the store
     again = await third.settle(key, ok=True)  # a retried settle is a no-op
-    print(settled.changed, again.changed)  # True False
+    print(f"settled: {settled.changed}, settled again: {again.changed}")  # settled: True, settled again: False
     # endregion
     assert (settled.changed, again.changed) == (True, False)
     assert sent == ["INV-7"]
@@ -61,7 +63,8 @@ async def main() -> None:
     # region mismatch
     # The same key with different args is refused: a key names exactly one action.
     other = await process_start().authorize({**invoice, "args": {"invoice_id": "INV-8"}}, execution_key=key)
-    print(other.status, other.code)  # denied hitl.execution_key_mismatch
+    print(f"same key, other args: {other.status} ({other.code})")
+    # same key, other args: denied (hitl.execution_key_mismatch)
     # endregion
     assert other.code == "hitl.execution_key_mismatch"
 

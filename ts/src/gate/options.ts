@@ -49,7 +49,7 @@ export type PolicyResolver = (tenant: string | null) => PolicyInput | Promise<Po
 export interface GateOptions {
   /** A path, folder, list, inline document, shorthand mapping or `Policy`. Default: `policies/` (Node). */
   policy?: PolicyInput;
-  /** Per-tenant policies (CR-HITL-6). Replaces `policy`: pass one or the other. */
+  /** Per-tenant policies. Replaces `policy`: pass one or the other. */
   policyResolver?: PolicyResolver;
   /** Per resolver call. Default 5000 ms, on the gate's clock. */
   policyResolverTimeoutMs?: number;
@@ -78,7 +78,7 @@ export interface GateOptions {
   /** Per identities call. Default 5000 ms, on the gate's clock. */
   identitiesTimeoutMs?: number;
   /**
-   * Host decision on who may answer (D3): called for approvers whose YAML `members` is `{ permission }` (the host
+   * Host decision on who may answer: called for approvers whose YAML `members` is `{ permission }` (the host
    * decides) or a list (list membership AND the host's yes). Errors and timeouts reject (`hitl.not_a_member`).
    */
   reviewer?: Reviewer;
@@ -121,7 +121,7 @@ export interface GateOptions {
   /** Approval timeout when neither rule nor approver sets one. Default `1h`. */
   defaultTimeout?: string;
   /**
-   * How long a consume under a key the gate derived (adapter, scope, call id) holds it (C1). While the lease is live a
+   * How long a consume under a key the gate derived (adapter, scope, call id) holds it. While the lease is live a
    * second consume of the same call is refused (`hitl.execution_in_progress`, retryable); after it, the next consume
    * takes over once. Host-passed `executionKey`s are re-entrant instead. Default `5m`.
    */
@@ -160,7 +160,7 @@ export interface AuthorizeOptions {
    */
   create?: boolean;
   /**
-   * Durable execution key (D1). A consume under a key is recorded; consuming again with the same key and action
+   * Durable execution key. A consume under a key is recorded; consuming again with the same key and action
    * returns the same granted Authorization (crash recovery), and `gate.settle(key)` settles it from any process.
    * Default: `<adapter>:<scope>:<call_id>:<action_digest>` when `adapter` and a call id are given, else generated.
    */
@@ -176,7 +176,7 @@ export interface AuthorizeOptions {
   inputSchema?: Record<string, unknown>;
   /**
    * The framework tool's JSON Schema, used only to find declared secrets (`x-viewport-secret`, `writeOnly`,
-   * `format: password`) for masking, never to validate. Adapters pass it (review H6-2). Defaults to `inputSchema`.
+   * `format: password`) for masking, never to validate. Adapters pass it. Defaults to `inputSchema`.
    */
   secretsSchema?: Record<string, unknown>;
   sink?: SinkLike;

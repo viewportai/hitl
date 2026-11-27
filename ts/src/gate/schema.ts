@@ -1,6 +1,6 @@
 /**
  * The JSON Schema of a framework tool's input, for `authorize` / `redeem` (`secretsSchema`), so declared secrets
- * (`x-viewport-secret`, `writeOnly`, `format: password`) apply in every adapter (review H6-2).
+ * (`x-viewport-secret`, `writeOnly`, `format: password`) apply in every adapter.
  *
  * Accepts a JSON Schema object, a Standard JSON Schema (zod 4, valibot, arktype: `~standard.jsonSchema`), or a
  * zod raw shape (`{ field: z.string() }`, the Claude Agent SDK MCP tool form). Returns undefined when the input is

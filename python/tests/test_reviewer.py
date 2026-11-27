@@ -2,7 +2,7 @@
 # unknown-type reports are off, every other strict check stays on.
 # pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false
 # pyright: reportUnknownVariableType=false, reportUnknownLambdaType=false
-"""Host reviewer eligibility (DESIGN D3)."""
+"""Host reviewer eligibility."""
 
 from __future__ import annotations
 

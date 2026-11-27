@@ -1,4 +1,4 @@
-"""``Policy``: loaded, validated, merged, immutable. Evaluation is pure and synchronous (DESIGN 3.7)."""
+"""``Policy``: loaded, validated, merged, immutable. Evaluation is pure and synchronous."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 
 class _Derive:
-    """``Policy.evaluate(masked=...)`` omitted: derive the masked paths from the policy (M7-1)."""
+    """``Policy.evaluate(masked=...)`` omitted: derive the masked paths from the policy."""
 
 
 _DERIVE: Final = _Derive()
@@ -247,8 +247,8 @@ class Policy:
         input_schema: Mapping[str, Any] | None = None,
     ) -> Decision:
         """Pure, synchronous evaluation with the facts given (no IO). ``masked``: the paths of this action whose values
-        never appear in reasons or traces (review H6-4). Omitted, they are derived from the policy's ``secrets:``,
-        ``input_schema`` and the default secret rules (M7-1), so ``explain`` and policy tests never print a declared
+        never appear in reasons or traces. Omitted, they are derived from the policy's ``secrets:``,
+        ``input_schema`` and the default secret rules, so ``explain`` and policy tests never print a declared
         secret; ``None`` masks nothing (the gate's ``redact=False``)."""
         a = as_action(action)
         f = Facts.of(facts)
@@ -256,7 +256,7 @@ class Policy:
             masked = masked_for_action(a, self.secret_paths(a.tool), [input_schema] if input_schema else [])
         decision = evaluate_policy(self._merged, a, f, default_timeout_ms=default_timeout_ms, masked=masked)
         full = apply_invariants(self._merged, a, decision, f, default_timeout_ms=default_timeout_ms)
-        # M2: a tenant overlay can only tighten. The base policy (its rules and its default) is evaluated on its own
+        # A tenant overlay can only tighten. The base policy (its rules and its default) is evaluated on its own
         # and the more restrictive outcome wins, so an overlay rule never turns the base default deny into an ask.
         if a.tenant is not None and any(r.tenant == a.tenant for r in self._merged.rules):
             merged = replace(self._merged, rules=tuple(r for r in self._merged.rules if r.tenant is None))

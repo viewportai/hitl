@@ -10,7 +10,7 @@ const policy = (edits: boolean | "redacted") => ({
 const action = { tool: "issue_refund", args: { amount: 900, card: "4111111111111111" }, call_id: "c1" };
 const mask = (args: unknown) => ({ ...(args as object), card: "****" });
 
-describe("redacted requests and edits (Console H6)", () => {
+describe("redacted requests and edits", () => {
   it("edits over redacted args are refused (hitl.edits_redacted), recorded, and the approval stays open", async () => {
     const ch = inbox();
     const { gate, store } = testGate(policy(true), { channels: [ch], redact: mask, receipts: true });

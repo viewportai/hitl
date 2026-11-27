@@ -114,7 +114,7 @@ def explain(
 ) -> int:
     """Print the decision trace for one action. Limit rules without ``--usage`` start from zero usage, so they are
     decidable offline. Values the gate would mask never appear (the policy's ``secrets:``, the default secret rules
-    and, with ``--schema``, the tool schema's declared secrets; M7-1)."""
+    and, with ``--schema``, the tool schema's declared secrets)."""
     policy = _load(paths, io)
     if policy is None:
         return 1
@@ -224,10 +224,10 @@ def test(paths: Sequence[str], *, io: Io = CONSOLE) -> int:  # noqa: PT028 - a C
 def open_store(spec: str, *, readonly: bool = False) -> HitlStore:
     """A ``.sqlite`` / ``.db`` path, or a ``postgres://`` DSN."""
     if re.match(r"postgres(ql)?://", spec):
-        from .postgres import postgres
+        from ._postgres import postgres
 
         return postgres(spec, readonly=readonly)
-    from .sqlite import sqlite
+    from ._sqlite import sqlite
 
     return sqlite(spec, readonly=readonly)
 
@@ -294,7 +294,7 @@ def cli_identity() -> str:
         user = getpass.getuser()
     except Exception:
         user = "unknown"
-    return f"cli:{user}@{socket.gethostname()}"
+    return f"terminal:{user}@{socket.gethostname()}"
 
 
 async def answer(

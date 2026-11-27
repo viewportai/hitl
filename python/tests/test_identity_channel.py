@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING
 
 from viewportai import hitl
 from viewportai.hitl._http import HttpResponse
+from viewportai.hitl._webhook import webhook
 from viewportai.hitl.approval import identity_channel
 from viewportai.hitl.testing import webhook_request
-from viewportai.hitl.webhook import webhook
 
 from .helpers import Inbox, gate_with
 

@@ -45,7 +45,7 @@ function argPaths(spec: unknown): string[] {
   );
 }
 
-/** Lint a loaded policy (DESIGN 3.7). Schema errors never get here: they are `PolicyError` at load. */
+/** Lint a loaded policy. Schema errors never get here: they are `PolicyError` at load. */
 export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFinding[] {
   const out: LintFinding[] = [];
   const at = (r: Rule, suffix = "") => ({ path: `rules.${r.id}${suffix}`, ...(r.source ?? {}) });
@@ -69,7 +69,7 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
       });
     }
   }
-  // R6: a rule-level quorum routed to an approver on a webhook channel is the same impossible quorum.
+  // A rule-level quorum routed to an approver on a webhook channel is the same impossible quorum.
   const kindOf = (channel: string | undefined) =>
     channel === undefined
       ? undefined

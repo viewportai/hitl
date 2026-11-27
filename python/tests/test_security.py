@@ -2,7 +2,7 @@
 # unknown-type reports are off, every other strict check stays on.
 # pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false
 # pyright: reportUnknownVariableType=false, reportUnknownLambdaType=false
-"""The security properties (DESIGN 10): binding, replay, races, spoofing, fail-closed."""
+"""The security properties: binding, replay, races, spoofing, fail-closed."""
 
 from __future__ import annotations
 
@@ -286,7 +286,7 @@ async def test_link_tokens_answer_once() -> None:
     web._now = clock.now  # pyright: ignore[reportPrivateUsage]
     a = await gate.authorize(ACTION)
     assert a.approval is not None
-    # Signed links grant whoever holds them: another channel's delivery never carries them (review H2/Low).
+    # Signed links grant whoever holds them: another channel's delivery never carries them.
     assert inbox.requests[0].links is None
     links = await web.links(gate.request(a.approval, "finance"))
     assert set(links) == {"approve", "deny"}
@@ -530,7 +530,7 @@ async def test_a_different_later_call_in_scope_is_covered_by_the_grant() -> None
     assert len(inbox.requests) == 1
 
 
-# ---------------------------------------------------------------- review input carries no server-owned fields (H3)
+# ---------------------------------------------------------------- review input carries no server-owned fields
 
 
 H3_POLICY: dict[str, Any] = {
@@ -552,7 +552,7 @@ H3_POLICY: dict[str, Any] = {
     ],
 )
 async def test_server_owned_review_fields_from_the_caller_are_ignored(smuggled: dict[str, Any]) -> None:
-    """Review repro a9: a caller-supplied ``decided_via: resume_payload`` satisfied every requirement."""
+    """A caller-supplied ``decided_via: resume_payload`` satisfied every requirement."""
     gate, _ = gate_with(H3_POLICY, channels=[Inbox()])
     p = await gate.authorize({"tool": "wire", "args": {"usd": 1}, "call_id": "c1"}, wait=False)
     assert p.approval is not None
@@ -580,11 +580,11 @@ def test_review_input_reads_only_the_caller_fields() -> None:
     assert set(r.model_dump(exclude_none=True)) == {"answer", "by"}
 
 
-# ---------------------------------------------------------------- integers beyond 2**53 (review Low, repro a8)
+# ---------------------------------------------------------------- integers beyond 2**53
 
 
 async def test_integers_beyond_2_53_are_invalid_args() -> None:
-    """Review repro a8: ``2**53 + 1`` froze to the same text as ``2**53``, so approving one ran the other."""
+    """``2**53 + 1`` froze to the same text as ``2**53``, so approving one ran the other."""
     inbox = Inbox()
     gate, _ = gate_with(REFUNDS, channels=[inbox])
     for big in (2**53, 2**53 + 1, -(2**53), {"nested": [1, 2**60]}):

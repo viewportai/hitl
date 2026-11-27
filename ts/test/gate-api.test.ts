@@ -228,7 +228,7 @@ describe("redeem", () => {
   });
 });
 
-describe("pending events (D2)", () => {
+describe("pending events", () => {
   it("emit once at suspension and link the terminal event by approval_id", async () => {
     const events: Record<string, unknown>[] = [];
     const ch = inbox();

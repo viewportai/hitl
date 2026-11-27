@@ -26,7 +26,7 @@ export const DURABLE_POLICY = {
 const HOUR = 3_600_000;
 
 /**
- * The durable-execution contract (DESIGN D1): crashes injected before, between and after consume, effect and settle.
+ * The durable-execution contract: crashes injected before, between and after consume, effect and settle.
  * A crash is modeled by dropping the gate and building a fresh one on the same store (a new process). Asserts the
  * effect is granted on recovery, reservations are committed exactly once, exactly one `executed` receipt is written,
  * and nothing leaks after `sweep()`.
@@ -132,7 +132,7 @@ export function durableContract(
       await w.gate().authorize(send("c5"), { executionKey: k("c5"), wait: false });
       expect(await w.usage()).toBe(1);
       w.clock.advance(16 * 60_000);
-      // Past the reservation TTL the effect may still be running: its usage is not forgotten (M1).
+      // Past the reservation TTL the effect may still be running: its usage is not forgotten.
       expect(await w.usage()).toBe(1);
       expect(await w.gate().sweep()).toBeGreaterThanOrEqual(1);
       expect(await w.usage()).toBe(1);

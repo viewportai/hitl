@@ -81,7 +81,7 @@ async def main() -> None:
 
     # region verify
     result = await hitl.verify_receipts(hitl.FileReceipts(RECEIPTS).read())
-    print(result.ok, result.count)  # True 9
+    print(f"receipts verified: {result.ok}, {result.count} entries")  # receipts verified: True, 9 entries
     # endregion
     assert (result.ok, result.count) == (True, 9)
     kinds = [json.loads(line)["kind"] for line in RECEIPTS.read_text().splitlines()]

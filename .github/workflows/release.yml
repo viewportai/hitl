@@ -1,7 +1,7 @@
 name: release
-# Written and committed, never run without the owner's yes (FOUNDATIONS 10.6).
+# Publishes the packages. Runs only when started by hand (workflow_dispatch).
 on:
-  workflow_dispatch: # manual only until the owner approves releases
+  workflow_dispatch: # releases are started by hand
 permissions:
   contents: read
 jobs:

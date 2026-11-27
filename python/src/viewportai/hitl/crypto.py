@@ -1,4 +1,4 @@
-"""Signing primitives (DESIGN 6, 10): HMAC-SHA256, constant-time comparison, Standard Webhooks signatures, Slack request
+"""Signing primitives: HMAC-SHA256, constant-time comparison, Standard Webhooks signatures, Slack request
 signing, signed single-use link tokens, and Ed25519 Standard Webhooks (``v1a``; needs the ``sign`` extra). Pinned by
 ``spec/conformance/signatures``."""
 
@@ -233,7 +233,7 @@ def verify_ed25519_webhook(
 
 
 def status_request_payload(approval_id: str) -> str:
-    """What a status read signs instead of a body (Console H7): ``GET approvals/<approval_id>``. Binding the approval
+    """What a status read signs instead of a body: ``GET approvals/<approval_id>``. Binding the approval
     id means a captured signature cannot read another approval."""
     return f"GET approvals/{approval_id}"
 

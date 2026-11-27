@@ -1,4 +1,4 @@
-"""Pydantic-validated tool args in the JSON form the gate digests (review H6-3), shared by the Pydantic AI and LangChain
+"""Pydantic-validated tool args in the JSON form the gate digests, shared by the Pydantic AI and LangChain
 adapters: what executes, with ``SecretStr`` values restored so the digest binds the real value and every view masks
 it."""
 
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 def with_secrets(form: Any, validated: Any) -> Any:  # noqa: ANN401 - args are any JSON
     """``form`` (validated args in JSON form, as Pydantic AI renders them) with every ``SecretStr`` value restored
     from the validated objects, wrapped in ``SecretStr``: the gate reveals it for the digest and always masks it when
-    shown (review H6-3: the JSON form alone would digest every card as ``**********``)."""
+    shown (the JSON form alone would digest every card as ``**********``)."""
     if isinstance(validated, SecretStr):
         return SecretStr(validated.get_secret_value())
     if isinstance(validated, BaseModel) and isinstance(form, dict):

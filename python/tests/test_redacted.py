@@ -1,5 +1,5 @@
 # pyright: reportUnknownLambdaType=false
-"""Redacted approval requests; edits over redacted args need ``edits: redacted`` (Console H6)."""
+"""Redacted approval requests; edits over redacted args need ``edits: redacted``."""
 
 from __future__ import annotations
 

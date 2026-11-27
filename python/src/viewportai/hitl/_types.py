@@ -1,4 +1,4 @@
-"""Wire shapes (DESIGN 2, 4.2). Keys are snake_case because these are Viewport documents: they cross processes,
+"""Wire shapes. Keys are snake_case because these are Viewport documents: they cross processes,
 languages and files unchanged, so a record written by the TypeScript package reads here and back byte for byte.
 
 Records are immutable pydantic models. Machine records (approvals, reviews, grants) keep unknown fields from newer
@@ -69,7 +69,7 @@ class Actor(Wire):
 
 
 class Action(Wire):
-    """A proposed side effect under review (DESIGN 2.1)::
+    """A proposed side effect under review::
 
     hitl.Action(tool="issue_refund", args={"order_id": "A-1002", "amount": 900}, actor={"id": "user:42"})
     """
@@ -90,7 +90,7 @@ class Action(Wire):
 
 class Requirement(Wire):
     """One approver that must approve, ``quorum`` distinct people strong. Rules routed to the same approver merge into
-    one requirement (H2): ``rule`` is the first, ``rules`` lists them all."""
+    one requirement: ``rule`` is the first, ``rules`` lists them all."""
 
     _omit_none: ClassVar[frozenset[str]] = frozenset({"rules"})
 
@@ -108,7 +108,7 @@ def requirement_rules(r: Requirement) -> tuple[str, ...]:
 
 
 class GrantSpec(Wire):
-    """``remember`` on a review: turn later matching asks in this scope into allows (DESIGN 4.6)."""
+    """``remember`` on a review: turn later matching asks in this scope into allows."""
 
     _omit_none: ClassVar[frozenset[str]] = frozenset({"ttl", "match"})
 
@@ -169,7 +169,7 @@ class Review(Wire):
     """Idempotency key: the Slack action id, the webhook id, a link token id, or generated."""
     answer: Answer
     by: str
-    """Who answered: ``slack:U01ABC``, ``cli:dana@host``, ``auto:kyc``."""
+    """Who answered: ``slack:U01ABC``, ``terminal:dana@host``, ``auto:kyc``."""
     digest: str
     """The action digest the reviewer saw. A mismatch is rejected."""
     at: str | None = None
@@ -183,7 +183,7 @@ class Review(Wire):
     eligible_for: tuple[str, ...] | None = None
     """Set by the gate when a host reviewer decided membership: the approvers this review counts for."""
     identity: str | None = None
-    """Set by the gate: the person behind ``by`` from the identities resolver, when it differs from ``by`` (H2)."""
+    """Set by the gate: the person behind ``by`` from the identities resolver, when it differs from ``by``."""
     for_approver: str | None = None
     """Set by the gate for reviews that may count only for one approver (a signed web link's ``approver`` claim)."""
 
@@ -248,7 +248,7 @@ class Approval(Wire):
     edits: bool = False
     """Whether approvers may edit: the rule allows it and nothing was redacted, or the rule says ``edits: redacted``."""
     redacted: bool | None = None
-    """The ``redact`` hook changed the stored args, so channels show redacted args (Console H6). Absent on records
+    """The ``redact`` hook changed the stored args, so channels show redacted args. Absent on records
     written before it existed."""
     deliveries: tuple[Delivery, ...] = ()
     resume: dict[str, Any] | None = None
@@ -284,7 +284,7 @@ class GrantRequirement(Wire):
     rule: str
     approver: str
     quorum: int | None = None
-    """The quorum the pair was granted at (N1: always 1; a later, higher quorum invalidates the grant)."""
+    """The quorum the pair was granted at (always 1; a later, higher quorum invalidates the grant)."""
 
 
 class Grant(Wire):
@@ -299,7 +299,7 @@ class Grant(Wire):
     action_digest: str | None = None
     approval_id: str
     requirements: tuple[GrantRequirement, ...] | None = None
-    """The requirements the creating approval satisfied (H1). A grant turns an ask into allow only when every
+    """The requirements the creating approval satisfied. A grant turns an ask into allow only when every
     requirement of the new decision is in this set (same rule id and approver); a grant without it never applies."""
     created_at: str
     expires_at: str
@@ -319,7 +319,7 @@ class ExecutionAction(Wire):
 
 
 class HeldReservation(Wire):
-    """What an execution remembers of each reservation, so settle can commit it even if the row was cleaned (M1)."""
+    """What an execution remembers of each reservation, so settle can commit it even if the row was cleaned."""
 
     id: str
     key: str
@@ -336,7 +336,7 @@ class ExecutionHistory(Wire):
 
 
 class Execution(Wire):
-    """One consumed execution (DESIGN D1): what was granted under an execution key and how it settled."""
+    """One consumed execution: what was granted under an execution key and how it settled."""
 
     _omit_none: ClassVar[frozenset[str]] = frozenset(
         {"ok", "error_type", "settled_at", "owner", "lease_until", "reentrant", "held", "wal"}
@@ -349,10 +349,10 @@ class Execution(Wire):
     reservations: tuple[str, ...] = ()
     """Limit reservations to commit (ok) or release (failed) at settle."""
     held: tuple[HeldReservation, ...] | None = None
-    """The same reservations with what they reserved, to commit even after their row was cleaned (M1)."""
+    """The same reservations with what they reserved, to commit even after their row was cleaned."""
     status: Literal["consumed", "settled"]
     owner: str | None = None
-    """The consume holding it (C1): a random id, replaced by a takeover after ``lease_until``."""
+    """The consume holding it: a random id, replaced by a takeover after ``lease_until``."""
     lease_until: float | None = None
     """Epoch ms on the gate's clock until which ``owner`` holds a non-re-entrant key."""
     reentrant: bool | None = None
@@ -365,7 +365,7 @@ class Execution(Wire):
     """The decision that granted it, so a re-entry returns the same Authorization without re-evaluating."""
     action: ExecutionAction
     wal: bool | None = None
-    """True when the write-ahead ``pending`` history entries landed at consume (F3); settle finalizes them in place."""
+    """True when the write-ahead ``pending`` history entries landed at consume; settle finalizes them in place."""
     history: ExecutionHistory | None = None
 
 

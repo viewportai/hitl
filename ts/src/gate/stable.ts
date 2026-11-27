@@ -1,5 +1,5 @@
 /**
- * Review H6-3: the args a tool executes with must equal (by JCS) the args the gate digested and the human approved.
+ * The args a tool executes with must equal (by JCS) the args the gate digested and the human approved.
  * Frameworks validate (and may transform: zod `.transform`, `.default`, coercion, stripped keys) both before the gate
  * sees a call and again when the granted args are handed back to the tool. When the second validation is not
  * idempotent, what runs would differ from what was approved. `stableArgs` runs that validation up front and refuses

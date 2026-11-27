@@ -1,5 +1,5 @@
 /**
- * `@viewportai/hitl/ai-sdk`: Vercel AI SDK (v7) integration (DESIGN 7.5).
+ * `@viewportai/hitl/ai-sdk`: Vercel AI SDK (v7) integration.
  *
  * ```ts
  * const result = await generateText({ model, messages, ...approval(gate, { issueRefund }) });
@@ -36,7 +36,7 @@ export interface AiSdkToolCall {
 
 export interface ApprovalOptions {
   /**
-   * Who the calls belong to: a conversation or user id (M4). Tool call ids come from the client, so they key
+   * Who the calls belong to: a conversation or user id. Tool call ids come from the client, so they key
    * approvals only inside this scope. Required unless `action` sets an actor or tenant (`hitl.scope_required`).
    */
   scope?: string;
@@ -76,7 +76,7 @@ const isCoreTool = (t: unknown): t is Tool =>
 
 const schemas = new WeakMap<object, Promise<JsonSchema | undefined>>();
 
-/** The JSON Schema of a tool's input (H6-2): core `input_schema`, or the SDK tool's `inputSchema` through `asSchema`. */
+/** The JSON Schema of a tool's input: core `input_schema`, or the SDK tool's `inputSchema` through `asSchema`. */
 function schemaOfTool(t: unknown): Promise<JsonSchema | undefined> {
   if ((typeof t !== "object" && typeof t !== "function") || t === null) return Promise.resolve(undefined);
   let hit = schemas.get(t);

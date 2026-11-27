@@ -5,7 +5,7 @@ import type { Approval, AuthorizationStatus } from "./types.js";
 export interface ApprovalEventInput {
   tool: string;
   callId?: string;
-  /** The action's tenant (FOUNDATIONS 12.2). */
+  /** The action's tenant. */
   tenant?: string;
   status: AuthorizationStatus;
   decision: Decision;
@@ -17,8 +17,8 @@ export interface ApprovalEventInput {
 }
 
 /**
- * `approval` events (FOUNDATIONS 2.3, extended): one at suspension (`status: pending`, with `approval_id`) and one at
- * the terminal outcome, linked by `approval_id` (DESIGN D2).
+ * `approval` events: one at suspension (`status: pending`, with `approval_id`) and one at
+ * the terminal outcome, linked by `approval_id`.
  */
 export function emitApproval(e: ApprovalEventInput): void {
   const event: Record<string, unknown> = {

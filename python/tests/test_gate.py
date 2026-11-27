@@ -301,7 +301,7 @@ async def test_terminal_channel_is_zero_config(monkeypatch: pytest.MonkeyPatch) 
     gate, _ = gate_with({"rules": {"x": {"ask": "x"}}})
     a = await gate.authorize({"tool": "x"})
     assert a.status == "approved" and a.approval is not None
-    assert a.approval.decided_by is not None and a.approval.decided_by.startswith("cli:")
+    assert a.approval.decided_by is not None and a.approval.decided_by.startswith("terminal:")
     assert "Approval needed: x" in out.getvalue()
 
 
@@ -460,7 +460,7 @@ async def test_identities_and_self_approval() -> None:
     gate, _ = gate_with(policy, channels=[Inbox()], mode="suspend", identities=broken)
     a = await gate.authorize({"tool": "x", "call_id": "1", "actor": {"id": "user:dana"}})
     assert a.approval is not None
-    # A failing resolver never falls back to raw ids (review H4).
+    # A failing resolver never falls back to raw ids.
     r = await gate.respond(a.approval.id, hitl.approve(by="inbox:bob"))
     assert (r.status, r.code) == ("rejected", "hitl.identity_unavailable")
 

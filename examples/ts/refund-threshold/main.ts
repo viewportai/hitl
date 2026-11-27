@@ -81,7 +81,7 @@ await audit.operatorAction({ action: "order.flagged", target: "A-1002", by: "des
 
 // #region verify
 const result = await verifyReceipts(new FileReceipts(RECEIPTS).read());
-console.log(result.ok, result.count); // true 9
+console.log(`receipts verified: ${result.ok}, ${result.count} entries`); // receipts verified: true, 9 entries
 // #endregion
 assert.deepEqual([result.ok, result.count], [true, 9]);
 const kinds = readFileSync(RECEIPTS, "utf8")

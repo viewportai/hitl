@@ -1,5 +1,5 @@
 /**
- * Review H6-4: messages about values that are masked in this action (declared secrets and heuristically masked
+ * Messages about values that are masked in this action (declared secrets and heuristically masked
  * values) never embed the value. Failure lines for such paths are rebuilt from the structured MatchFailure (path,
  * operator, status) and the value's type, not by string replacement.
  */
@@ -85,7 +85,7 @@ export function failureLine(f: MatchFailure, masked: Masked | undefined): string
 const PROBE_KEY = "viewport-hitl-redaction-probe-00000000000";
 
 /**
- * The paths the default redaction masks in this action (M7-1): input schema secrets, the policy's `secrets:` paths
+ * The paths the default redaction masks in this action: input schema secrets, the policy's `secrets:` paths
  * and the default rules. The policy engine uses it when the caller (the gate) does not say, so `explain` and `test`
  * never print a declared secret either.
  */

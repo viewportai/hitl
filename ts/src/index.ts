@@ -6,17 +6,6 @@
 
 export { DEFAULT_GRANT_TTL } from "./approval/grants.js";
 export {
-  applyReview,
-  cancel,
-  eligible,
-  expireIfDue,
-  identityChannel,
-  type ReviewContext,
-  type ReviewOutcome,
-  satisfy,
-} from "./approval/lifecycle.js";
-export { approvalRequest, resolveTo } from "./approval/request.js";
-export {
   type ApproveOptions,
   type Approver,
   type ApproverContext,
@@ -48,7 +37,7 @@ export type {
   StatusQuery,
   Verified,
 } from "./channel/types.js";
-export { actionDigest, boundContext, freezeArgs, matchDigest, shortDigest } from "./digest.js";
+export { actionDigest, freezeArgs } from "./digest.js";
 export { ActionDenied, ApprovalPending, type AuthorizationLike, HitlError, PolicyError } from "./errors.js";
 export {
   type ApproverRef,
@@ -68,6 +57,7 @@ export {
   type Scorer,
   type ToolCallOptions,
 } from "./gate.js";
+export type { EventDoc } from "./invariants/schema.js";
 export {
   Decision,
   type DecisionData,
@@ -75,7 +65,6 @@ export {
   type Facts,
   type RuleStatus,
   type RuleTrace,
-  refusal,
 } from "./policy/evaluate.js";
 export { type LintFinding, lintPolicy } from "./policy/lint.js";
 export type { ApproverSpec, LimitSpec, PolicyTest, Rule } from "./policy/normalize.js";
@@ -115,6 +104,7 @@ export type {
   ExecutionStore,
   GrantQuery,
   GrantStore,
+  HeldReservation,
   HistoryAppendOptions,
   HistoryEntry,
   HistoryStore,
@@ -127,7 +117,7 @@ export type {
   ReserveResult,
   SecretStore,
 } from "./store/types.js";
-export { isConflict, receiptRead, tenantMatches } from "./store/types.js";
+export { isConflict } from "./store/types.js";
 export type {
   Action,
   Actor,

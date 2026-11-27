@@ -79,18 +79,20 @@ await until(() => requests.length === 1); // finance got the request
 await gate.respond(requests[0]?.approval_id as string, approve({ by: "desk:dana", digest: requests[0]?.digest }));
 
 const out = ((await decision) as PreToolUseOutput).hookSpecificOutput;
-console.log(out?.permissionDecision, out?.updatedInput); // allow { amount: 900, order_id: 'A-1002' }
+console.log(`hook decision: ${out?.permissionDecision}, input ${JSON.stringify(out?.updatedInput)}`);
+// hook decision: allow, input {"amount":900,"order_id":"A-1002"}
 // #endregion
 assert.equal(out?.permissionDecision, "allow");
 
 // #region handler
 // The SDK runs the MCP tool with updatedInput; the wrapper checks it is the approved call and consumes the approval.
 const result = await handler(out?.updatedInput as { order_id: string; amount: number }, {});
-console.log(result.content[0]); // { type: 'text', text: 'Refunded $900 on A-1002' }
+console.log(`tool ran: ${(result.content[0] as { text: string }).text}`); // tool ran: Refunded $900 on A-1002
 
 // Args changed between the hook and the handler are refused, and the refund never runs.
 const swapped = await handler({ order_id: "A-1002", amount: 9000 }, {});
-console.log(swapped.isError, swapped.content[0]); // true { type: 'text', text: 'Not approved: ...' }
+console.log(`swapped args: ${(swapped.content[0] as { text: string }).text}`);
+// swapped args: Not approved: the call differs from what was approved
 // #endregion
 assert.deepEqual(refunded, [{ order_id: "A-1002", amount: 900 }]);
 assert.equal(swapped.isError, true);

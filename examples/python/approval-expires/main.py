@@ -62,7 +62,7 @@ async def main() -> None:
     try:
         await call
     except hitl.ActionDenied as refused:
-        print(refused.status, refused.message)  # expired The approval request expired
+        print(f"wire {refused.status}: {refused.message}")  # wire expired: The approval request expired
         assert refused.status == "expired"
     else:
         raise AssertionError("an expired approval must refuse the transfer")

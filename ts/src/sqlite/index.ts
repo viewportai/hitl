@@ -48,7 +48,7 @@ export interface SqliteOptions {
   /** Milliseconds to wait for another process's write lock. Default 5000. */
   busyTimeoutMs?: number;
   /**
-   * Open read-only (Console H2): the file must exist, no migrations run, and every write raises
+   * Open read-only: the file must exist, no migrations run, and every write raises
    * `HitlError("hitl.read_only")`. For dashboards and auditors that must never change the store.
    */
   readonly?: boolean;
@@ -408,14 +408,14 @@ export class SqliteStore implements HitlStore {
       this.st(db, "UPDATE hitl_limits SET state = 'committed' WHERE id = ?").run(id);
       return;
     }
-    // M1: upsert, so a reservation cleaned after its TTL still counts once committed.
+    // Upsert, so a reservation cleaned after its TTL still counts once committed.
     this.st(
       db,
       "INSERT INTO hitl_limits (id, key, amount, at, state, expires_at) VALUES (?, ?, ?, ?, 'committed', 0) ON CONFLICT (id) DO UPDATE SET state = 'committed'",
     ).run(id, held.key, held.amount, held.at);
   }
 
-  /** M1: a reservation of an unsettled execution never expires (8.64e15 is the largest Date). */
+  /** A reservation of an unsettled execution never expires (8.64e15 is the largest Date). */
   async hold(id: string): Promise<void> {
     this.writable();
     this.st(await this.conn(), "UPDATE hitl_limits SET expires_at = 8.64e15 WHERE id = ? AND state = 'reserved'").run(
@@ -442,7 +442,7 @@ export class SqliteStore implements HitlStore {
     return true;
   }
 
-  // ---------------------------------------------------------------- history taints (R4)
+  // ---------------------------------------------------------------- history taints
 
   async taint(scope: string, reason: string): Promise<void> {
     this.writable();
@@ -468,7 +468,7 @@ export class SqliteStore implements HitlStore {
   // ---------------------------------------------------------------- secrets
 
   async getSecret(name: string): Promise<string | null> {
-    this.writable(); // F2: a read-only reader never sees a secret
+    this.writable(); // A read-only reader never sees a secret
     const row = this.st(await this.conn(), "SELECT value FROM hitl_secrets WHERE name = ?").get(name) as
       | { value: string }
       | undefined;

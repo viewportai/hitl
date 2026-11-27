@@ -1,4 +1,4 @@
-"""``viewportai.hitl.langgraph``: LangGraph / LangChain v1 integration (DESIGN 7.2), ``viewport-hitl[langgraph]``.
+"""``viewportai.hitl.langgraph``: LangGraph / LangChain v1 integration, ``viewport-hitl[langgraph]``.
 
     agent = create_agent(model, tools, middleware=[hitl.langgraph.middleware(gate)], checkpointer=InMemorySaver())
     result = agent.invoke({"messages": [...]}, config, version="v2")   # result.interrupts holds pending approvals
@@ -81,7 +81,7 @@ class LangGraphToolCall:
     config: Mapping[str, Any]
     """The LangGraph config of the running task (``configurable.thread_id``...)."""
     schema: Mapping[str, Any] | None = None
-    """The tool's JSON schema, when known: it declares secrets for masking (review H6-2), never validates."""
+    """The tool's JSON schema, when known: it declares secrets for masking, never validates."""
 
 
 ActionFn: TypeAlias = Callable[[LangGraphToolCall], "ActionFields | None"]
@@ -333,7 +333,7 @@ def _reraise(e: BaseException) -> bool:
 
 
 def _unstable(parse: Callable[[Any], Any] | None, granted: Any) -> HitlError | None:  # noqa: ANN401
-    """H6-3: the tool validates the granted args again; an error when that would change them."""
+    """The tool validates the granted args again; an error when that would change them."""
     if parse is None:
         return None
     try:
@@ -347,7 +347,7 @@ def _unstable(parse: Callable[[Any], Any] | None, granted: Any) -> HitlError | N
 
 
 def _bind(call: LangGraphToolCall, parse: Callable[[Any], Any] | None) -> LangGraphToolCall | _Refuse:
-    """H6-3: gate the args the tool will run with (its schema's output), not the model's raw args. Args the schema
+    """Gate the args the tool will run with (its schema's output), not the model's raw args. Args the schema
     rejects are refused here; the tool never runs ungated."""
     if parse is None:
         return call
@@ -564,7 +564,7 @@ def middleware(
     resume_by: str = "langgraph:resume",
     action: ActionFn | None = None,
 ) -> HitlMiddleware:
-    """The ``create_agent`` middleware that gates every tool call (DESIGN 7.2).
+    """The ``create_agent`` middleware that gates every tool call.
 
     ``trust_resume`` accepts native LangChain decisions (``approve | edit | reject | respond``) in the resume payload
     as reviews. Off by default: whoever can call ``graph.invoke(Command(resume=...))`` could otherwise approve

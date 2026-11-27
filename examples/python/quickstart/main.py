@@ -1,15 +1,14 @@
 """The 30-second quickstart: a policy file, a gated function, two calls. Small refunds run; a large one asks you in the
 terminal first. With no terminal to ask (CI, `make examples`), the ask fails closed: denied, `hitl.no_approver`."""
 
-import os
 import sys
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)))  # policies/ sits next to this file
-
 # region quickstart
+from pathlib import Path
+
 from viewportai import hitl
 
-gate = hitl.Gate("policies/refunds.yaml")
+gate = hitl.Gate(Path(__file__).parent / "policies" / "refunds.yaml")
 
 
 @gate

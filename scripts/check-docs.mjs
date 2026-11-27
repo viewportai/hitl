@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// make docs: keep README.md, docs/, examples/ and CHANGELOG.md honest (FOUNDATIONS 11, leads-brief "Examples and docs
-// convention"). Node built-ins only.
+// make docs: keep README.md, docs/, examples/ and CHANGELOG.md honest: every code sample comes from a runnable
+// example. Node built-ins only.
 //
 // 1. Code in docs/ is never copied. MDX pages carry no fenced ts/js/python block: code comes only from
 //    `<include lang="ts" meta='...'>../../examples/ts/<name>/main.ts#<region></include>` (fumadocs-mdx remarkInclude).
@@ -30,7 +30,7 @@ const coreRoot = join(repoRoot, "ts", "node_modules", "@viewportai", "core");
 const coreExports = JSON.parse(readFileSync(join(coreRoot, "package.json"), "utf8")).exports;
 const { loadYaml } = await import(pathToFileURL(join(coreRoot, coreExports["./yaml"].default)).href);
 
-const EM_DASH = "—";
+const EM_DASH = "\u2014";
 const BANNED_FENCES = new Set(["ts", "tsx", "typescript", "js", "jsx", "javascript", "mjs", "py", "python"]);
 const README_LANGS = { ts: "ts", typescript: "ts", python: "python", py: "python" };
 /** Examples that exist in one language only, and why. */
@@ -127,7 +127,9 @@ function resolveInclude(where, baseDir, spec) {
 
 // ---------------------------------------------------------------- pages
 
-const pages = [join(repoRoot, "README.md"), ...walk(join(repoRoot, "docs"), (p) => /\.mdx?$/.test(p))];
+/** The repository README and the package READMEs: each ts/python block equals its example region. */
+const readmes = ["README.md", "ts/README.md", "python/README.md"].map((f) => join(repoRoot, f));
+const pages = [...readmes, ...walk(join(repoRoot, "docs"), (p) => /\.mdx?$/.test(p))];
 let includes = 0;
 let outputs = 0;
 
@@ -160,7 +162,7 @@ for (const file of pages) {
   }
   const text = readFileSync(file, "utf8");
   const lines = text.split("\n");
-  const isReadme = file === join(repoRoot, "README.md");
+  const isReadme = readmes.includes(file);
 
   // 1 and 2. Fenced blocks.
   for (let i = 0; i < lines.length; i++) {
@@ -294,7 +296,7 @@ if (existsSync(index) && !/\b(Available|Beta|In development|Planned)\b/.test(rea
 
 // 5. No em dashes.
 const prose = [
-  join(repoRoot, "README.md"),
+  ...readmes,
   join(repoRoot, "CHANGELOG.md"),
   ...walk(docsDir, () => true),
   ...walk(join(repoRoot, "examples"), (p) => /\.(ts|py|md|mdx|ya?ml|json|toml)$/.test(p)),

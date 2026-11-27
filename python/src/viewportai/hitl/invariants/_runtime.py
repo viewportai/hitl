@@ -99,7 +99,7 @@ async def load_invariant_facts(
             sid = scope_id(inv.scope, action)
             if sid is not None:
                 history[inv.scope] = [e.event for e in await store.read_history(sid)]
-    # R4: scopes whose history was lost (store side; the gate adds what it knows in process).
+    # Scopes whose history was lost (store side; the gate adds what it knows in process).
     kinds: list[InvariantScope] = []
     for i in invariants:
         if _applies(i, action) and i.kind != "never" and i.scope not in kinds:
@@ -122,7 +122,7 @@ async def reserve_invariants(
 ) -> tuple[list[str], bool]:
     """Reserve every applicable limit invariant at the moment the action is about to execute. ``unchecked``
     (``invariant:<name>``) were approved by a human and are recorded without checking. Returns ``(ids, exceeded)``;
-    ``held`` (when given) collects what each reservation reserved (M1)."""
+    ``held`` (when given) collects what each reservation reserved."""
     ids: list[str] = []
     for inv in invariants:
         if inv.kind != "limit" or inv.limit is None or not _applies(inv, action):

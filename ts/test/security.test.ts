@@ -371,7 +371,7 @@ describe("events", () => {
   });
 });
 
-describe("host reviewer (D3)", () => {
+describe("host reviewer", () => {
   const permPolicy = {
     approvers: {
       finance: { channel: "inbox", members: { permission: "refunds.approve" } },

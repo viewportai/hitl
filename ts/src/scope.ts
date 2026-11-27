@@ -1,5 +1,5 @@
 /**
- * The context-local fake scope (DESIGN 11), reached the same way as core's ambient sink: an AsyncLocalStorage kept on
+ * The context-local fake scope, reached the same way as core's ambient sink: an AsyncLocalStorage kept on
  * `globalThis[Symbol.for("viewportai.hitl.fake")]` so duplicate copies of this package share it, found through
  * `process.getBuiltinModule("node:async_hooks")` or a global `AsyncLocalStorage`. Without either, a synchronous
  * fallback keeps scopes correct for synchronous code only. Inside a scope every Gate keeps its own policy but

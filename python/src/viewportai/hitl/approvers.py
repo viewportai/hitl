@@ -1,4 +1,4 @@
-"""Approvers (DESIGN 4.3) resolve an ``ask``. One answer type for people and code: a review. A human approver delivers
+"""Approvers resolve an ``ask``. One answer type for people and code: a review. A human approver delivers
 through a channel and defers (the answer arrives later through ``gate.respond``), or prompts in place on interactive
 channels in wait mode. Code approvers return a review built with ``approve()`` / ``deny()``."""
 

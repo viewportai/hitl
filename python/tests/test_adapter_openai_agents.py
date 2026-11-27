@@ -381,7 +381,7 @@ async def test_unparseable_arguments_are_refused(world: World) -> None:
 
 
 async def test_a_scope_or_an_action_hook_is_required(world: World) -> None:
-    """Review N7: call ids come from the model's client, so approvals are keyed by a scope the host owns."""
+    """Call ids come from the model's client, so approvals are keyed by a scope the host owns."""
     with pytest.raises(hitl.HitlError) as e:
         oa.tools(world.gate, [world.refund])
     assert e.value.code == "hitl.scope_required"
@@ -395,7 +395,7 @@ async def test_a_scope_or_an_action_hook_is_required(world: World) -> None:
 
 
 async def test_resume_never_mints_approvals_for_a_state_this_store_never_asked_for(world: World) -> None:
-    """Review round 4: a forged or foreign state is refused and nobody is asked."""
+    """A forged or foreign state is refused and nobody is asked."""
     agent = world.agent([fn_call("issue_refund", {"order_id": "A-1", "amount": 900})])
     paused = await oa.run(agent, "refund", gate=world.gate, wait=False, scope=SCOPE)
     assert isinstance(paused, oa.Suspended)

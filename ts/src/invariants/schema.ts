@@ -13,8 +13,6 @@ import {
   type SpecIssue,
 } from "@viewportai/core";
 import {
-  APPROVAL_STATUSES,
-  INVARIANT_SCOPES,
   type InvariantKind,
   type InvariantScope,
   type ParsedInvariant,
@@ -22,7 +20,8 @@ import {
   parseInvariants as parseCore,
 } from "@viewportai/core/invariants";
 
-export { APPROVAL_STATUSES, INVARIANT_SCOPES, type InvariantKind, type InvariantScope, type ParseInvariantsOptions };
+export { APPROVAL_STATUSES, INVARIANT_SCOPES } from "@viewportai/core/invariants";
+export type { InvariantKind, InvariantScope, ParseInvariantsOptions };
 
 const OPERATORS: readonly MatcherOperator[] = MATCHER_OPERATORS.filter((o) => o !== "judge");
 /** Selectors never read strings as JSON, like policy conditions (see `POLICY_MATCHER_OPTIONS`). */

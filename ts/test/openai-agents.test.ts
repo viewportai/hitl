@@ -20,7 +20,7 @@ import { inbox, testGate, waitFor } from "./helpers.js";
 
 beforeAll(() => setTracingDisabled(true));
 
-/** The conversation the calls belong to (review N7: a scope is required). */
+/** The conversation the calls belong to (a scope is required). */
 const S = "conv-1";
 
 const policy = {
@@ -316,7 +316,7 @@ describe("openai-agents onApproval (hosted MCP)", () => {
   });
 });
 
-describe("openai-agents scope (review N7)", () => {
+describe("openai-agents scope", () => {
   it("tools, run, resume and onApproval need a scope or an action hook", async () => {
     const { gate, agent } = setup([]);
     expect(() => tools(gate, [])).toThrow(expect.objectContaining({ code: "hitl.scope_required" }));
@@ -328,7 +328,7 @@ describe("openai-agents scope (review N7)", () => {
   });
 });
 
-describe("openai-agents resume never mints approvals (review round 4)", () => {
+describe("openai-agents resume never mints approvals", () => {
   it("an interruption with no approval in this store is refused and nobody is asked", async () => {
     const first = setup([refundCall(900), { text: "done" }]);
     const paused = (await run(first.agent, "refund", { gate: first.gate, wait: false, scope: S })) as Suspended;

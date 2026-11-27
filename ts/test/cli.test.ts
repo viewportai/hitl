@@ -22,7 +22,7 @@ function workspace(policy: string, tests?: string) {
 
 const POLICY = `
 approvers:
-  finance: { channel: cli, on_timeout: allow }
+  finance: { channel: terminal, on_timeout: allow }
 rules:
   refunds: { allow: issue_refund }
   large:
@@ -100,14 +100,14 @@ describe("viewport-hitl", () => {
   });
 
   it("pending, approve and receipts verify work on a shared sqlite store", async () => {
-    const dir = workspace(POLICY.replace("channel: cli, on_timeout: allow", "channel: cli"));
+    const dir = workspace(POLICY.replace("channel: terminal, on_timeout: allow", "channel: terminal"));
     const db = join(dir, "hitl.sqlite");
     const store = sqlite(db, { driver: "better-sqlite3" });
     const gate = new Gate({
       policy: join(dir, "policies"),
       store,
       receipts: true,
-      channels: [{ name: "cli", deliver: async () => undefined }],
+      channels: [{ name: "terminal", deliver: async () => undefined }],
     });
     const auth = await gate.authorize({ tool: "issue_refund", args: { amount: 900 }, call_id: "c1" }, { wait: false });
     expect(auth.status).toBe("pending");
@@ -120,7 +120,7 @@ describe("viewport-hitl", () => {
       await answer(
         "approve",
         auth.approval?.id as string,
-        { store: db, by: "cli:dana@host", paths: [join(dir, "policies")] },
+        { store: db, by: "terminal:dana@host", paths: [join(dir, "policies")] },
         b.io,
       ),
     ).toBe(0);

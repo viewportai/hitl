@@ -3,7 +3,7 @@ import { operatorActionEntry, ReceiptLog, verifyReceipts } from "../src/receipts
 import { MemoryStore } from "../src/store/memory.js";
 import type { ReceiptStore } from "../src/store/types.js";
 
-describe("operator_action receipts (Console H1)", () => {
+describe("operator_action receipts", () => {
   it("share the chain with gate entries, go on the tenant's chain, and verify", async () => {
     const receipts = new MemoryStore().receipts as ReceiptStore;
     const log = new ReceiptLog(receipts);

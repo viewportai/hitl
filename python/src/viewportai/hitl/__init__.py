@@ -8,9 +8,10 @@
     def issue_refund(order_id: str, amount: float) -> str:
         return f"Refunded ${amount} on {order_id}"
 
-Stores, channels and adapters load lazily: ``hitl.sqlite(...)``, ``hitl.postgres(...)``, ``hitl.slack(...)``,
-``hitl.webhook(...)``, ``hitl.web(...)``, ``hitl.cli()``, ``hitl.langgraph``, ``hitl.claude_agent_sdk``,
-``hitl.openai_agents``, ``hitl.pydantic_ai``, ``hitl.testing``.
+Stores and channels are factory functions at the root, and load lazily: ``hitl.sqlite(...)``, ``hitl.postgres(...)``,
+``hitl.slack(...)``, ``hitl.webhook(...)``, ``hitl.web(...)``, ``hitl.console(...)``, ``hitl.terminal()``, with their
+classes (``hitl.SqliteStore``, ``hitl.PostgresStore``, ``hitl.SlackChannel``...). Adapters are modules:
+``hitl.langgraph``, ``hitl.claude_agent_sdk``, ``hitl.openai_agents``, ``hitl.pydantic_ai``, and ``hitl.testing``.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._authorization import Authorization
 from ._conflict import Conflict
-from ._digest import action_digest, bound_context, freeze_args, match_digest, short_digest
+from ._digest import action_digest, freeze_args
 from ._errors import ActionDenied, ApprovalPending, HitlError, PolicyError
 from ._gate import (
     ApproverRef,
@@ -75,42 +76,62 @@ if TYPE_CHECKING:
     from . import openai_agents as openai_agents
     from . import pydantic_ai as pydantic_ai
     from . import testing as testing
-    from .cli import cli as cli
-    from .console import console as console
-    from .postgres import postgres as postgres
-    from .slack import slack as slack
-    from .sqlite import sqlite as sqlite
-    from .web import web as web
-    from .webhook import webhook as webhook
+    from ._console import ConsoleChannel as ConsoleChannel
+    from ._console import console as console
+    from ._postgres import PostgresReceipts as PostgresReceipts
+    from ._postgres import PostgresStore as PostgresStore
+    from ._postgres import postgres as postgres
+    from ._slack import SlackChannel as SlackChannel
+    from ._slack import slack as slack
+    from ._sqlite import SqliteReceipts as SqliteReceipts
+    from ._sqlite import SqliteStore as SqliteStore
+    from ._sqlite import sqlite as sqlite
+    from ._terminal import TerminalChannel as TerminalChannel
+    from ._terminal import terminal as terminal
+    from ._web import WebChannel as WebChannel
+    from ._web import web as web
+    from ._webhook import WebhookChannel as WebhookChannel
+    from ._webhook import webhook as webhook
 
 __version__ = "0.1.0"
 
-_LAZY = frozenset(
-    {
-        "sqlite",
-        "postgres",
-        "cli",
-        "slack",
-        "webhook",
-        "console",
-        "web",
-        "testing",
-        "langgraph",
-        "claude_agent_sdk",
-        "openai_agents",
-        "pydantic_ai",
-    }
-)
+_FACTORIES: dict[str, str] = {
+    "sqlite": "_sqlite",
+    "SqliteStore": "_sqlite",
+    "SqliteReceipts": "_sqlite",
+    "postgres": "_postgres",
+    "PostgresStore": "_postgres",
+    "PostgresReceipts": "_postgres",
+    "slack": "_slack",
+    "SlackChannel": "_slack",
+    "webhook": "_webhook",
+    "WebhookChannel": "_webhook",
+    "web": "_web",
+    "WebChannel": "_web",
+    "console": "_console",
+    "ConsoleChannel": "_console",
+    "terminal": "_terminal",
+    "TerminalChannel": "_terminal",
+}
+"""Store and channel factories and classes, by the private module that defines them. Loaded on first use, so the
+optional extras (``psycopg`` for Postgres) are only needed by those who use them."""
+_MODULES = frozenset({"testing", "langgraph", "claude_agent_sdk", "openai_agents", "pydantic_ai"})
+"""Adapter modules, imported on first use (each needs its framework's extra)."""
 
 
 def __getattr__(name: str) -> Any:  # noqa: ANN401 - module attribute protocol
-    if name in _LAZY:
+    module = _FACTORIES.get(name)
+    if module is not None:
+        value = getattr(importlib.import_module(f"{__name__}.{module}"), name)
+        globals()[name] = value
+        return value
+    if name in _MODULES:
         return importlib.import_module(f"{__name__}.{name}")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted([*globals(), *_LAZY])
+    return sorted([*globals(), *_FACTORIES, *_MODULES])
 
 
 __all__ = [
@@ -132,6 +153,7 @@ __all__ = [
     "AuthorizationStatus",
     "Channel",
     "Conflict",
+    "ConsoleChannel",
     "Decision",
     "DecisionRecord",
     "Deferred",
@@ -159,6 +181,8 @@ __all__ = [
     "PolicyInfo",
     "PolicyInput",
     "PolicyResolver",
+    "PostgresReceipts",
+    "PostgresStore",
     "ReceiptLog",
     "Requirement",
     "RespondResult",
@@ -166,13 +190,19 @@ __all__ = [
     "ReviewInput",
     "Reviewer",
     "SecretStore",
+    "SlackChannel",
+    "SqliteReceipts",
+    "SqliteStore",
     "SyncGate",
+    "TerminalChannel",
+    "WebChannel",
     "WebhookApp",
+    "WebhookChannel",
     "action_digest",
     "approve",
     "auto",
-    "bound_context",
     "chain",
+    "console",
     "deny",
     "derive_redact_key",
     "escalate",
@@ -183,12 +213,16 @@ __all__ = [
     "human",
     "is_terminal",
     "lint_policy",
-    "match_digest",
     "memory",
+    "postgres",
     "quorum",
     "redact_secrets",
     "redaction_marker",
     "run_policy_tests",
-    "short_digest",
+    "slack",
+    "sqlite",
+    "terminal",
     "verify_receipts",
+    "web",
+    "webhook",
 ]

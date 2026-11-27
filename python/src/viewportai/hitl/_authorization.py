@@ -1,4 +1,4 @@
-"""``Authorization``: what a caller acts on (DESIGN 2.3). A value: denied, expired and pending are outcomes."""
+"""``Authorization``: what a caller acts on. A value: denied, expired and pending are outcomes."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ class Authorization:
         """True when this authorization consumed its approval (or reserved limits for an allow)."""
         # Refusals may carry args JSON cannot represent (that is why they were refused): keep a readable copy.
         self.execution_key = execution_key
-        """The durable execution key (D1), set when the action was granted with ``execution_key=`` or with
+        """The durable execution key, set when the action was granted with ``execution_key=`` or with
         ``adapter=`` plus a ``call_id`` (then ``<adapter>:<scope>:<call_id>:<digest>``); None otherwise. Persist it
         with the job and settle from any process sharing the store: ``await gate.settle(key, ok=True)`` or
         ``gate.sync.settle(key, ok=True)``. Unsettled executions are released by ``sweep`` with ``hitl.unsettled``."""
@@ -92,7 +92,7 @@ class Authorization:
         return json.loads(self._args) if self._args is not None else None
 
     async def renew(self) -> bool:
-        """Extend this grant's execution lease (keys the gate derived are leased, N2). False when the lease was lost to
+        """Extend this grant's execution lease (keys the gate derived are leased). False when the lease was lost to
         a takeover, or when there is nothing to renew (host keys are not leased)."""
         return await self._renew() if self._renew is not None else False
 

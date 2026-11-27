@@ -112,7 +112,7 @@ await gate.respond(requests[0]?.approval_id as string, approve({ by: "desk:dana"
 
 const done = await resume(agent, saved, { gate, wait: false, scope: SCOPE }); // re-checks every approval in the store
 if (isSuspended(done) || !("finalOutput" in done)) throw new Error("still waiting for approval");
-console.log(done.finalOutput); // Refund sent.
+console.log(`agent: ${done.finalOutput}`); // agent: Refund sent.
 // #endregion
 assert.equal(done.finalOutput, "Refund sent.");
 assert.deepEqual(refunded, [{ order_id: "A-1002", amount: 900 }]);

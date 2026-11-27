@@ -1,5 +1,5 @@
 /**
- * Declared secrets (the redaction guarantee, DESIGN "Redaction guarantee"): fields declared secret are always masked,
+ * Declared secrets (the redaction guarantee): fields declared secret are always masked,
  * in every shape. Declared in the tool's input schema (`"x-viewport-secret": true`, `"writeOnly": true`,
  * `"format": "password"`, at any depth) or in the policy (`secrets:` tool patterns to JSONPaths over the Action
  * document, e.g. `$.args.card.number`). Scalars are masked by value; objects and arrays are masked whole, one marker

@@ -89,7 +89,7 @@ async def main() -> None:
 
     decided = await hitl.pydantic_ai.results(gate, first.output, toolset=tools)  # decisions from the gate's store
     done = await agent.run(message_history=first.all_messages(), deferred_tool_results=decided)
-    print(done.output)  # Refund sent.
+    print(f"agent: {done.output}")  # agent: Refund sent.
     # endregion
     assert done.output == "Refund sent."
     assert refunded == [{"order_id": "A-1002", "amount": 900}]

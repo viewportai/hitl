@@ -43,7 +43,7 @@ clock.advance(FOUR_HOURS);
 
 const refused = await call.catch((e: unknown) => e);
 assert.ok(refused instanceof ActionDenied);
-console.log(refused.status, refused.message); // expired The approval request expired
+console.log(`wire ${refused.status}: ${refused.message}`); // wire expired: The approval request expired
 // #endregion
 assert.equal(refused.status, "expired");
 const expired = await gate.get(pages[0]?.approval_id as string);

@@ -1,4 +1,4 @@
-"""Append-only JSONL receipts (DESIGN 8). Compare-and-set on the head uses an exclusive lock file (``<path>.lock``,
+"""Append-only JSONL receipts. Compare-and-set on the head uses an exclusive lock file (``<path>.lock``,
 the same protocol as the TypeScript package), so several processes, in either language, can append to one file.
 The default chain is ``path``; each tenant's chain is its own file under ``<path without .jsonl>.tenants/``, with its
 own lock, so tenants never wait on each other."""

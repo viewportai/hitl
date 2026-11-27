@@ -6,7 +6,9 @@ they agree.
 
 ## Setup
 
-You need Node 22+ with corepack (pnpm), Python 3.11+, [uv](https://docs.astral.sh/uv/), git and make.
+You need Node 22+ with corepack (pnpm), Python 3.11+, [uv](https://docs.astral.sh/uv/), git and make. The SQLite store
+uses `better-sqlite3`; its `node:sqlite` driver needs Node 22.13 or newer, so the `node:sqlite` store tests skip on
+older Node 22 releases.
 
 Until `@viewportai/core` is published, HITL links it by path in both languages, so check out `core` next to this
 repo and build its TypeScript package once:
@@ -52,7 +54,7 @@ API keys (fakes and a `FakeClock`) and asserts its own outcome.
 node scripts/run-examples.mjs                       # all of them (make examples also rebuilds ts/dist first)
 node scripts/run-examples.mjs refund-threshold      # one, in both languages
 uv run --project python python examples/python/refund-threshold/main.py
-(cd examples/ts/refund-threshold && node --experimental-strip-types main.ts)
+(cd examples/ts/refund-threshold && node --experimental-strip-types --no-warnings main.ts)
 ```
 
 Docs pages pull code from examples by region (`// #region name` in TypeScript, `# region name` in Python); never

@@ -1,4 +1,4 @@
-"""``viewportai.hitl.pydantic_ai``: Pydantic AI integration (DESIGN 7.7), ``viewport-hitl[pydantic-ai]``.
+"""``viewportai.hitl.pydantic_ai``: Pydantic AI integration, ``viewport-hitl[pydantic-ai]``.
 
     tools = hitl.pydantic_ai.toolset(gate, [issue_refund], scope=conversation_id)
     agent = Agent(model, toolsets=[tools], output_type=[str, DeferredToolRequests])
@@ -91,7 +91,7 @@ class _Options:
 
     @staticmethod
     def checked(action: ActionFn | None, scope: str | ScopeFn | None) -> _Options:
-        """Tool call ids come from the model's client, so approval keys need a scope the host owns (review M4)."""
+        """Tool call ids come from the model's client, so approval keys need a scope the host owns."""
         if scope is None and action is None:
             raise HitlError(
                 "hitl.scope_required",
@@ -141,7 +141,7 @@ def _secrets_from_raw(form: Any, raw: Any) -> Any:  # noqa: ANN401 - args are an
 
 
 def _call_args(tool_args: dict[str, Any]) -> Any:  # noqa: ANN401 - args are any JSON
-    """What the gate digests (review H6-3): the args that will execute (validated, defaults and coercion applied),
+    """What the gate digests: the args that will execute (validated, defaults and coercion applied),
     in JSON form with ``SecretStr`` values restored. Values JSON cannot represent refuse the call."""
     return with_secrets(to_jsonable_python(tool_args, bytes_mode="base64"), tool_args)
 
@@ -181,7 +181,7 @@ class GatedToolset(WrapperToolset[Any]):
             call = PydanticAIToolCall(name=name, args=_call_args(tool_args), tool_call_id=ctx.tool_call_id, ctx=ctx)
             action = opts.action_of(call)
             scope = opts.scope_of(call)
-            # The tool's schema declares secrets for masking (review H6-2); it never validates here.
+            # The tool's schema declares secrets for masking; it never validates here.
             schema = dict(tool.tool_def.parameters_json_schema)
             if ctx.tool_call_approved:
                 # The approval arrived in DeferredToolResults, which the caller supplies: redeem only, never create.
@@ -306,7 +306,7 @@ async def results(
     for part in requests.approvals:
         tid = part.tool_call_id
         try:
-            # The validated args, as the toolset digests them (H6-3), with SecretStr values taken from the raw args.
+            # The validated args, as the toolset digests them, with SecretStr values taken from the raw args.
             raw = part.args_as_dict(raise_if_invalid=True)
             form = requests.validated_args.get(tid)
             call = PydanticAIToolCall(

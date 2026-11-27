@@ -220,7 +220,7 @@ describe("CR-HITL-6: two tenants on one gate", () => {
   });
 });
 
-describe("store reads filtered by tenant (Console H8)", () => {
+describe("store reads filtered by tenant", () => {
   async function seed(store: HitlStore) {
     const gate = new Gate(
       { x: "ask" },
@@ -260,7 +260,7 @@ describe("store reads filtered by tenant (Console H8)", () => {
   }
 });
 
-describe("read-only stores (Console H2)", () => {
+describe("read-only stores", () => {
   it("sqlite: reads and paged receipt reads work; every write raises hitl.read_only; no migrations", async () => {
     const path = join(dir, "ro.sqlite");
     const rw = new SqliteStore(path, { driver: "better-sqlite3" });

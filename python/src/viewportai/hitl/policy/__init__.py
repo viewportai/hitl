@@ -1,4 +1,4 @@
-"""Policies (DESIGN 3): load, validate, merge, evaluate (pure), lint and test."""
+"""Policies: load, validate, merge, evaluate (pure), lint and test."""
 
 from ._evaluate import Decision, Facts, RuleStatus, RuleTrace, evaluate_policy, refusal
 from ._lint import LintFinding, ToolSpec, lint_policy

@@ -117,13 +117,13 @@ async def test_per_windows_follow_the_injected_clock() -> None:
 async def test_effect_ask_lets_a_human_approve_the_call_over_the_limit() -> None:
     gate, _, _ = gate_with(
         [{"name": "one export", "each": {"tool": "export"}, "limit": {"max": 1}, "effect": "ask"}],
-        channels=[Inbox("cli")],
+        channels=[Inbox("terminal")],
     )
     await (await gate.authorize({"tool": "export", **thread("e1")})).succeeded()
     p = await gate.authorize({"tool": "export", **thread("e2")}, wait=False)
     assert p.status == "pending" and p.decision.rules == ("invariant:one export",)
     assert p.approval is not None
-    await gate.respond(p.approval.id, hitl.approve(by="cli:dana"))
+    await gate.respond(p.approval.id, hitl.approve(by="terminal:dana"))
     assert (await gate.authorize({"tool": "export", **thread("e2")}, wait=False)).status == "approved"
 
 
@@ -166,11 +166,11 @@ async def test_consume_rechecks_with_fresh_history() -> None:
             ],
         },
         clock=FakeClock(T0),
-        channels=[Inbox("cli")],
+        channels=[Inbox("terminal")],
     )
     p = await gate.authorize({"tool": "pay", "args": {"b": "B1"}, **thread("p1")}, wait=False)
     assert p.approval is not None
-    await gate.respond(p.approval.id, hitl.approve(by="cli:dana"))
+    await gate.respond(p.approval.id, hitl.approve(by="terminal:dana"))
     await (await gate.authorize({"tool": "cancel", "args": {"b": "B1"}, **thread("x1")})).succeeded()
     run = await gate.authorize({"tool": "pay", "args": {"b": "B1"}, **thread("p1")}, wait=False)
     assert run.status == "denied" and "invariant:no pay after cancel" in run.decision.rules
@@ -192,7 +192,7 @@ async def test_history_failures_are_reported_never_raised() -> None:
     )
     auth = await gate.authorize({"tool": "x", **thread("c")})
     await auth.succeeded()
-    await gate.idle()  # retries in the background, then reports it lost (review Low)
+    await gate.idle()  # retries in the background, then reports it lost
     assert auth.granted and "hitl.history_lost" in errors
 
 
@@ -223,14 +223,14 @@ async def test_never_selectors_tenants_and_event_selectors() -> None:
 async def test_ask_invariant_on_an_ask_rule_adds_a_requirement() -> None:
     policy = hitl.Policy.from_object(
         {
-            "approvers": {"default": {"channel": "cli", "timeout": "10m"}},
+            "approvers": {"default": {"channel": "terminal", "timeout": "10m"}},
             "rules": {"big": {"ask": "pay", "timeout": "1h"}},
             "invariants": [{"name": "watch", "never": {"tool": "pay"}, "effect": "ask"}],
         }
     )
     d = policy.evaluate({"tool": "pay"})
     assert d.effect == "ask" and d.rules == ("big", "invariant:watch") and d.timeout_ms == 600_000
-    # Both route to the default approver, so they merge into one requirement (review H2).
+    # Both route to the default approver, so they merge into one requirement.
     assert [(r.rule, r.rules) for r in d.requirements] == [("big", ("big", "invariant:watch"))]
     denied = hitl.Policy.from_object(
         {"rules": {"x": {"deny": "pay"}}, "invariants": [{"name": "n", "never": {"tool": "pay"}}]}

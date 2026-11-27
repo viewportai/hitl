@@ -32,7 +32,8 @@ Nothing has been published yet. This section describes what the first release co
 - Redaction: declared secrets (`x-viewport-secret`, `writeOnly`, `format: password`, or policy `secrets:`) are always
   masked in deliveries and stored approvals, with heuristic detection as defence in depth; edits over redacted
   requests need `edits: redacted`.
-- Everything fails closed: errors, timeouts, unknown results, store failures and missing approvers deny.
+- Fails closed: errors, scorer timeouts, unknown results, store failures and missing approvers deny; an approval
+  that times out denies unless the rule sets `on_timeout: allow`.
 
 ### Channels and receipts
 

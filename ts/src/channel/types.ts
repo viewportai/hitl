@@ -1,6 +1,6 @@
 import type { Approval, Delivery, ReviewInput } from "../types.js";
 
-/** What a channel renders (DESIGN 6). Args are redacted; digests are over the unredacted frozen args. */
+/** What a channel renders. Args are redacted; digests are over the unredacted frozen args. */
 export interface ApprovalRequest {
   approval_id: string;
   tool: string;
@@ -21,7 +21,7 @@ export interface ApprovalRequest {
   approver: string;
   to: string | null;
   edits: boolean;
-  /** The `redact` hook changed the args shown here (Console H6). Always set by the gate; never offer edits unless `edits`. */
+  /** The `redact` hook changed the args shown here. Always set by the gate; never offer edits unless `edits`. */
   redacted?: boolean;
   answers: readonly ("approve" | "deny")[];
   /** Signed response links by answer, when a `web` channel is configured. */
@@ -41,7 +41,7 @@ export interface Delivered {
 /** Where approvals are shown and answered: CLI, Slack, webhook, web links, your own. */
 export interface Channel {
   readonly name: string;
-  /** What kind of channel this is (`webhook`, `slack`, `console`, `web`, `cli`): used by checks such as lint. */
+  /** What kind of channel this is (`webhook`, `slack`, `console`, `web`, `terminal`): used by checks such as lint. */
   readonly kind?: string;
   /** Show the request. Returns a reference (message ts, delivery id) used for later updates. */
   deliver?(request: ApprovalRequest, ctx: DeliveryContext): Promise<{ ref?: string } | undefined>;
@@ -54,7 +54,7 @@ export interface Channel {
   /** Signed response links for a request (the `web` channel); the gate adds them to every other delivery. */
   links?(request: ApprovalRequest): Promise<Record<string, string>>;
   /**
-   * Status pull (Console H7): ask the far side for answers it holds for one delivery, in case a callback was lost.
+   * Status pull: ask the far side for answers it holds for one delivery, in case a callback was lost.
    * Returns authenticated reviews, each with a stable `id` (the same id its callback would carry, so a review that
    * arrives both ways counts once); reviews without an id are ignored. Used by the wait loop and `sweep()`.
    */
@@ -69,7 +69,7 @@ export interface StatusQuery {
   delivery: Delivery;
 }
 
-/** The status document `gate.webhooks()` serves at `GET <channel>/approvals/<id>` (Console H7). No args. */
+/** The status document `gate.webhooks()` serves at `GET <channel>/approvals/<id>`. No args. */
 export interface ApprovalStatusDoc {
   approval_id: string;
   status: Approval["status"];
@@ -132,7 +132,7 @@ export interface Receiver {
   /** Render the outcome for the caller (default: JSON `{ status }`). */
   reply?(result: RespondResult, verified: Verified): InboundResponse | Promise<InboundResponse>;
   /**
-   * Authenticate a status read, `GET <channel>/approvals/<id>` (Console H7). Absent: the channel serves no status.
+   * Authenticate a status read, `GET <channel>/approvals/<id>`. Absent: the channel serves no status.
    * Unauthenticated requests get 401 and never any data.
    */
   verifyStatus?(req: InboundRequest, approvalId: string, now: number): Promise<Verified | Rejected>;

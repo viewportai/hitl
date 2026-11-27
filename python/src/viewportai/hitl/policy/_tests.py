@@ -1,4 +1,4 @@
-"""Run ``tests:`` blocks and ``*.test.yaml`` documents against a policy with the pure engine (DESIGN 3.7)."""
+"""Run ``tests:`` blocks and ``*.test.yaml`` documents against a policy with the pure engine."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""``gate.webhooks()``: one inbound handler for every channel with a receiver (DESIGN 6). An ASGI app for
+"""``gate.webhooks()``: one inbound handler for every channel with a receiver. An ASGI app for
 Starlette/FastAPI (``app.mount("/hitl", gate.webhooks())``) and a plain ``handle(method, path, headers, body)`` for
 anything else. The raw body is read (bounded) before anything parses it: signatures cover it."""
 

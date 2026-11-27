@@ -1,5 +1,5 @@
 /**
- * `@viewportai/hitl/openai-agents`: OpenAI Agents SDK (TypeScript) integration (DESIGN 7.4).
+ * `@viewportai/hitl/openai-agents`: OpenAI Agents SDK (TypeScript) integration.
  *
  * ```ts
  * const agent = new Agent({ name: "support", tools: tools(gate, [issueRefund]) });
@@ -38,7 +38,7 @@ const ADAPTER = "openai-agents";
 const GATED = Symbol.for("viewportai.hitl.openai-agents.gated");
 /** Hook-mode checks stay silent; the call's outcome is emitted once, where it ends (refusal or execution). */
 const SILENT = () => {};
-/** How a gated tool turns argument text into the args it digests (H6-3), for resumed interruptions. */
+/** How a gated tool turns argument text into the args it digests, for resumed interruptions. */
 const BIND = Symbol.for("viewportai.hitl.openai-agents.bind");
 
 type Prepared = { input: string; result: { success: boolean; value?: unknown; error?: unknown } };
@@ -48,7 +48,7 @@ interface PreparedApi {
 }
 
 /**
- * H6-3: the SDK's own argument parser, through its internal utilities entry point (tested against 0.22). With it the
+ * The SDK's own argument parser, through its internal utilities entry point (tested against 0.22). With it the
  * gate digests the parsed value (defaults filled, coercions and stripping applied) and `invoke` runs exactly that
  * value. Feature-detected: when the entry point or the tool's registration is missing, tools() falls back to
  * refusing schemas whose parse could change the args (`hitl.adapter_unsupported`).
@@ -89,7 +89,7 @@ export interface AdapterOptions {
   /** Per-call action fields: actor, tenant, resource, extra context (e.g. from `runContext.context`). */
   action?: (call: OpenAIToolCall) => ActionFields | undefined;
   /**
-   * Who the calls belong to: a conversation or user id, or a function of the call (N7). Tool call ids come from the
+   * Who the calls belong to: a conversation or user id, or a function of the call. Tool call ids come from the
    * model provider and the client, so approvals are keyed inside this scope. Required unless `action` sets an actor
    * or tenant (`hitl.scope_required`).
    */
@@ -132,7 +132,7 @@ function buildAction(call: OpenAIToolCall, options: AdapterOptions): Action {
 const scopeOf = (call: OpenAIToolCall, options: AdapterOptions): string =>
   (typeof options.scope === "function" ? options.scope(call) : options.scope) ?? "-";
 
-/** N7: a scope (or an action hook) is required, like the AI SDK adapter. */
+/** A scope (or an action hook) is required, like the AI SDK adapter. */
 function requireScope(options: AdapterOptions, where: string): void {
   if (options.scope === undefined && options.action === undefined)
     throw new HitlError(
@@ -141,7 +141,7 @@ function requireScope(options: AdapterOptions, where: string): void {
     );
 }
 
-/** The tool's JSON Schema (H6-2): an SDK function tool's `parameters`. */
+/** The tool's JSON Schema: an SDK function tool's `parameters`. */
 const parametersOf = (t: unknown): JsonSchema | undefined =>
   toolInputSchema((t as { parameters?: unknown } | undefined)?.parameters);
 
@@ -186,7 +186,7 @@ export function tools(gate: Gate, list: readonly ToolInput[], options: AdapterOp
     if (isFunctionTool(t) && (t as { [GATED]?: Gate })[GATED] === gate) return t;
     const base = isFunctionTool(t) ? t : fromCoreTool(t as Tool);
     const schema = schemaOption(parametersOf(base));
-    // H6-3: bind the args that will execute. A core tool validates again in execute (core's parser); an SDK tool is
+    // Bind the args that will execute. A core tool validates again in execute (core's parser); an SDK tool is
     // parsed by the SDK, whose prepared value invoke then runs as is.
     const core = isFunctionTool(t) ? undefined : coreParser(gatedBy(t)?.tool ?? t);
     const api = preparedApi && preparedApi.prepareFunctionToolInput(base, "{}") !== undefined ? preparedApi : null;
@@ -257,7 +257,7 @@ export function tools(gate: Gate, list: readonly ToolInput[], options: AdapterOp
         return failText(e);
       }
       if (!auth.granted) return refusal(auth);
-      // H6-3: what runs must equal what was granted: the SDK parses the granted text once more (prepared here, and
+      // What runs must equal what was granted: the SDK parses the granted text once more (prepared here, and
       // handed to invoke so it runs this exact value) and core tools validate again in execute.
       const granted = auth.args;
       const text = JSON.stringify(granted);
@@ -325,7 +325,7 @@ export interface RunOptions extends AdapterOptions {
 async function itemCall(item: RunToolApprovalItem, context: RunContext<unknown> | undefined): Promise<OpenAIToolCall> {
   const raw = item.rawItem as { callId?: string; id?: string; name?: string };
   const name = item.name ?? raw.name ?? "unknown";
-  // A gated tool binds the args it will execute (H6-3); other items (hosted MCP) carry the raw arguments.
+  // A gated tool binds the args it will execute; other items (hosted MCP) carry the raw arguments.
   const bind = itemTool(item, name)?.[BIND] as ((text: string | undefined) => Promise<unknown>) | undefined;
   let args: unknown;
   try {

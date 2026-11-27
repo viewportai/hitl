@@ -77,13 +77,13 @@ assert.equal(inbox.length, 2);
 
 // #region grant
 const next = await gate.authorize(discount(30, "call_3"), { wait: false });
-console.log(next.status, next.decision.rules); // allowed [ 'grant:grt_...' ]: nobody was asked
+console.log(`30% in thread t-42: ${next.status} by ${next.decision.rules[0]?.slice(0, 6)}...`); // 30% in thread t-42: allowed by grant:...
 
 const deep = await gate.authorize(discount(60, "call_4"), { wait: false });
-console.log(deep.status, deep.message); // denied Never more than 50% off: a grant never opens a deny rule
+console.log(`60%: ${deep.status}, ${deep.message}`); // 60%: denied, Never more than 50% off
 
 const elsewhere = await gate.authorize(discount(30, "call_5", "t-99"), { wait: false });
-console.log(elsewhere.status); // pending: the grant covers thread t-42 only
+console.log(`30% in thread t-99: ${elsewhere.status}`); // 30% in thread t-99: pending
 // #endregion
 assert.equal(next.status, "allowed");
 assert.match(next.decision.rules[0] ?? "", /^grant:/);
@@ -97,7 +97,8 @@ const result = await gate.respond(
   third.approval?.id as string,
   approve({ by: "sales:ana", edited_args: { order_id: "A-7", percent: 80 } }), // an edit the policy denies
 );
-console.log(result.status, "approval" in result && result.approval.status); // accepted denied: edits cannot escape policy
+console.log(`edit to 80%: review ${result.status}, approval ${"approval" in result && result.approval.status}`);
+// edit to 80%: review accepted, approval denied
 // #endregion
 assert.equal(result.status, "accepted");
 assert.equal("approval" in result && result.approval.status, "denied");
@@ -113,10 +114,11 @@ await gate.respond(
 );
 
 const tampered = await gate.redeem(discount(45, "call_7", "t-8")); // args changed after approval
-console.log(tampered.status, tampered.code); // denied hitl.not_approved: refused, nobody notified
+console.log(`tampered args: ${tampered.status} (${tampered.code})`); // tampered args: denied (hitl.not_approved)
 
 const redeemed = await gate.redeem(discount(30, "call_7", "t-8")); // the call that was approved
-console.log(redeemed.status, redeemed.args); // approved { order_id: 'A-7', percent: 20 }: the approver's edit
+console.log(`approved call: ${redeemed.status}, runs with ${JSON.stringify(redeemed.args)}`);
+// approved call: approved, runs with {"order_id":"A-7","percent":20}
 // #endregion
 assert.deepEqual([tampered.status, tampered.code], ["denied", "hitl.not_approved"]);
 assert.equal(redeemed.status, "approved");

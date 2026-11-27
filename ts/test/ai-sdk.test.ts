@@ -245,7 +245,7 @@ describe("ai-sdk approval()", () => {
   });
 });
 
-describe("ai-sdk scope (review M4)", () => {
+describe("ai-sdk scope", () => {
   it("needs a scope or an action hook: tool call ids come from the client", () => {
     const { gate } = setup();
     expect(() => approval(gate, {})).toThrow(expect.objectContaining({ code: "hitl.scope_required" }));

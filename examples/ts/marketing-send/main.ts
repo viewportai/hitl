@@ -134,7 +134,7 @@ const replayedSecret = await handler(
     body: forgedBody,
   }),
 );
-console.log(replayedSecret.status); // 401
+console.log(`answer signed with the outbound secret: HTTP ${replayedSecret.status}`); // ...: HTTP 401
 // #endregion
 assert.equal(replayedSecret.status, 401);
 assert.equal((await gate.get(approval.id))?.status, "pending");
@@ -153,7 +153,7 @@ const signed = new Request("https://app.example/hitl/compliance", {
   body,
 });
 const reply = await handler(signed.clone());
-console.log(await reply.json()); // { status: 'accepted', approval_status: 'approved' }
+console.log(`compliance answer: HTTP ${reply.status}, ${(await reply.json()).approval_status}`); // compliance answer: HTTP 200, approved
 // #endregion
 const replay = await (await handler(signed)).json();
 assert.equal(replay.status, "duplicate", "a replayed webhook never counts twice");

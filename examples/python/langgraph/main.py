@@ -98,8 +98,8 @@ async def main() -> None:
     first = await agent.ainvoke(inputs, config, version="v2")
 
     pending = first.interrupts[0].value
-    print(pending["type"], pending["name"], pending["viewport"]["reason"])
-    # tool_approval issue_refund Refunds over $50 need a support lead
+    print(f"interrupted: {pending['name']}, {pending['viewport']['reason']}")
+    # interrupted: issue_refund, Refunds over $50 need a support lead
     # endregion
     assert refunded == [], "nothing runs before a human approves"
     assert pending["tool_call_id"] == "call_1"
@@ -122,7 +122,7 @@ async def main() -> None:
     await gate.webhooks(base_path="/hitl").dispatch(click)
 
     final = await resumed
-    print(final["messages"][-1].content)  # Your refund of $900 is on its way.
+    print(f"agent: {final['messages'][-1].content}")  # agent: Your refund of $900 is on its way.
     # endregion
     assert refunded == [{"order_id": "A-1002", "amount": 900}], "the refund ran exactly once"
     tool_message = next(m for m in final["messages"] if isinstance(m, ToolMessage))

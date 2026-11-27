@@ -1,4 +1,4 @@
-"""The approval state machine (DESIGN 4.1), pure: every function returns the next record (``version + 1``) or why
+"""The approval state machine, pure: every function returns the next record (``version + 1``) or why
 not. The gate does the IO and the compare-and-set. Pinned by ``spec/conformance/lifecycle``."""
 
 from __future__ import annotations
@@ -64,9 +64,9 @@ class ReviewOutcome:
 
 def identity_channel(by: str) -> str:
     """The channel a reviewer identity was authenticated by. Receivers namespace who answered: ``slack:U01``,
-    ``console:dana``, ``cli:dana@host``, and ``webhook:<channel name>:<sender's by>`` (a shared secret authenticates
-    the channel, never a person on another channel). For a webhook id the channel is its second segment; otherwise
-    the namespace. Empty when the id has no namespace."""
+    ``console:dana``, ``terminal:dana@host``, and ``webhook:<channel name>:<sender's by>`` (a shared secret
+    authenticates the channel, never a person on another channel). For a webhook id the channel is its second
+    segment; otherwise the namespace. Empty when the id has no namespace."""
     i = by.find(":")
     if i <= 0:
         return ""
@@ -136,7 +136,7 @@ _WEBHOOK_BY = re.compile(r"^webhook:([^:]+):.")
 
 def person_of(r: Review) -> str:
     """The person a review counts as: the resolved identity, else ``by``. Every review through one shared-secret
-    webhook channel (``webhook:<channel>:<by>``) is the same person, ``webhook:<channel>`` (N6): the secret
+    webhook channel (``webhook:<channel>:<by>``) is the same person, ``webhook:<channel>``: the secret
     authenticates the channel, never a person."""
     m = _WEBHOOK_BY.match(r.by)
     if m is not None:
@@ -152,7 +152,7 @@ def assign_reviews(
     target = approval.target_digest
     # A review counts for the action it saw, or for the edited action it produced.
     approvals = [r for r in approval.reviews if r.answer == "approve" and target in (r.digest, r.edit_digest)]
-    # N5: maximum bipartite matching of people to requirement slots (quorum slots per requirement), so an early
+    # Maximum bipartite matching of people to requirement slots (quorum slots per requirement), so an early
     # review never blocks a later complete assignment. Deterministic: people in arrival order (their first approving
     # review), requirements in decision order, augmenting paths tried in that order. Trusted resume payloads are the
     # host's own decision and fill a slot in every requirement.

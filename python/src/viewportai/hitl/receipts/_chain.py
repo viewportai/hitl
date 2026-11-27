@@ -1,4 +1,4 @@
-"""Hash-chained receipts (DESIGN 9.1) in canonical JSON v1 (the ``viewport.run_receipt/v1`` rules: no floats, snake_case
+"""Hash-chained receipts in canonical JSON v1 (the ``viewport.run_receipt/v1`` rules: no floats, snake_case
 keys). Raw args never appear: ``args_digest`` binds them. Pinned by ``spec/conformance/receipts``."""
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def operator_action_entry(
     tenant: str | None = None,
     **fields: Any,  # noqa: ANN401 - any canonical-JSON fields
 ) -> dict[str, Any]:
-    """An ``operator_action`` entry (Console H1): what an operator or control plane did (``answer_undelivered``,
+    """An ``operator_action`` entry: what an operator or control plane did (``answer_undelivered``,
     ``session.stop``), ``by`` whom, optionally on ``target``, on ``tenant``'s chain. Other canonical fields
     (``approval_id``, ``code``) ride along. Raises ``HitlError("hitl.receipt_invalid")`` on a missing action or by, a
     non-string target, an empty tenant or a reserved key."""
@@ -166,7 +166,7 @@ class ReceiptLog:
         backoff_ms: float = 25,
         **fields: Any,  # noqa: ANN401 - any canonical-JSON fields
     ) -> Receipt:
-        """Record an operator action (Console H1) on the default chain or ``tenant``'s chain."""
+        """Record an operator action on the default chain or ``tenant``'s chain."""
         entry = operator_action_entry(action=action, by=by, target=target, tenant=tenant, **fields)
         return await self.append(entry, attempts=attempts, backoff_ms=backoff_ms)
 

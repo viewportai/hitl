@@ -4,6 +4,7 @@ import { seal } from "../receipts/chain.js";
 import type { HitlStore } from "../store/types.js";
 import { isConflict } from "../store/types.js";
 import type { Approval, Grant } from "../types.js";
+import { sampleApproval } from "./sample.js";
 
 export interface StoreContractOptions {
   /** Concurrent writers in race tests. Default 25. */
@@ -15,47 +16,9 @@ export interface StoreContractOptions {
 }
 
 const T0 = Date.UTC(2026, 10, 25, 10, 0, 0);
-let seq = 0;
-
-/** A minimal valid approval record for store tests. */
-export function sampleApproval(over: Partial<Approval> = {}): Approval {
-  seq++;
-  const id = over.id ?? `apr_contract_${Date.now().toString(36)}_${seq}`;
-  return {
-    id,
-    idempotency_key: `key:${id}`,
-    status: "pending",
-    version: 1,
-    tenant: null,
-    action: { tool: "issue_refund", args: { amount: 900 } },
-    args_digest: `sha256:${"a".repeat(64)}`,
-    action_digest: `sha256:${"b".repeat(64)}`,
-    decision: { effect: "ask", rules: ["large"], reason: "big", risk: 0, policy_digest: `sha256:${"c".repeat(64)}` },
-    requirements: [{ rule: "large", approver: "default", quorum: 1, satisfied: false }],
-    reviews: [],
-    granted_args: null,
-    granted_digest: null,
-    requested_at: isoTimestamp(T0 + seq),
-    expires_at: isoTimestamp(T0 + 3_600_000),
-    on_timeout: "deny",
-    decided_at: null,
-    decided_by: null,
-    use_by: null,
-    consumed_at: null,
-    message: null,
-    edits: false,
-    deliveries: [],
-    resume: null,
-    trace: null,
-    bound_paths: [],
-    nonce: null,
-    superseded_by: null,
-    ...over,
-  };
-}
 
 /**
- * The public conformance suite for stores (DESIGN 8). Registers vitest tests: CAS races with many concurrent
+ * The public conformance suite for stores. Registers vitest tests: CAS races with many concurrent
  * writers, idempotent creation, expiry queries, limit reservations under contention, grants, receipt head conflicts
  * and (when the store has it) `watch`. Every built-in store passes it.
  *
@@ -92,7 +55,7 @@ export function storeContract(
       expect(await store.findByKey("missing")).toBeNull();
     });
 
-    it("takes over an unsettled execution by compare-and-set on its owner (C1)", async () => {
+    it("takes over an unsettled execution by compare-and-set on its owner", async () => {
       if (!store.takeoverExecution) return;
       const key = `take:${Date.now()}:${Math.random()}`;
       await store.putExecution({
@@ -125,7 +88,7 @@ export function storeContract(
       expect(await store.takeoverExecution(key, now?.owner ?? null, "own_y", 1, { now: 0, expired: false })).toBeNull();
     });
 
-    it("keeps named secrets: put-if-absent keeps the first writer's value (R1)", async () => {
+    it("keeps named secrets: put-if-absent keeps the first writer's value", async () => {
       if (!store.getSecret || !store.putSecretIfAbsent) return;
       const name = `redact:${Date.now()}:${Math.random()}`;
       expect(await store.getSecret(name)).toBeNull();
@@ -136,7 +99,7 @@ export function storeContract(
       if (store.putSecret) expect(await store.getSecret(name)).toBe("rotated");
     });
 
-    it("records, lists and clears history taints (R4)", async () => {
+    it("records, lists and clears history taints", async () => {
       if (!store.taint || !store.taintedScopes || !store.clearTaint) return;
       const a = `-|thread:${Date.now()}:${Math.random()}`;
       const b = `${a}-other`;
@@ -218,7 +181,7 @@ export function storeContract(
       expect(await store.dueForExpiry(isoTimestamp(T0), 1000)).toEqual([]);
     });
 
-    it("held reservations outlive their TTL; commit with held upserts a cleaned row (M1)", async () => {
+    it("held reservations outlive their TTL; commit with held upserts a cleaned row", async () => {
       const key = `held:${Date.now()}:${Math.random()}`;
       const now = T0;
       const a = await store.reserve({ key, amount: 1, max: 5, windowMs: 86_400_000, ttlMs: 1000, now });

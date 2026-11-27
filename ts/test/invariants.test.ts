@@ -84,7 +84,7 @@ describe("invariants at runtime", () => {
   });
 
   it("effect ask: a human may approve, and the approval lets the call over the limit", async () => {
-    const ch = inbox("cli");
+    const ch = inbox("terminal");
     const { gate } = gateWith([{ name: "one export", each: { tool: "export" }, limit: { max: 1 }, effect: "ask" }], {
       channels: [ch],
     });
@@ -92,7 +92,7 @@ describe("invariants at runtime", () => {
     const p = await gate.authorize({ tool: "export", ...thread("e2") }, { wait: false });
     expect(p.status).toBe("pending");
     expect(p.decision.rules).toEqual(["invariant:one export"]);
-    await gate.respond(p.approval?.id as string, approve({ by: "cli:dana" }));
+    await gate.respond(p.approval?.id as string, approve({ by: "terminal:dana" }));
     expect((await gate.authorize({ tool: "export", ...thread("e2") }, { wait: false })).status).toBe("approved");
   });
 
@@ -111,7 +111,7 @@ describe("invariants at runtime", () => {
   });
 
   it("consume re-checks with fresh history", async () => {
-    const ch = inbox("cli");
+    const ch = inbox("terminal");
     const clock = new FakeClock();
     const gate = new Gate(
       {
@@ -123,7 +123,7 @@ describe("invariants at runtime", () => {
       { clock, channels: [ch] },
     );
     const p = await gate.authorize({ tool: "pay", args: { b: "B1" }, ...thread("p1") }, { wait: false });
-    await gate.respond(p.approval?.id as string, approve({ by: "cli:dana" }));
+    await gate.respond(p.approval?.id as string, approve({ by: "terminal:dana" }));
     await (await gate.authorize({ tool: "cancel", args: { b: "B1" }, ...thread("x1") })).succeeded();
     const run = await gate.authorize({ tool: "pay", args: { b: "B1" }, ...thread("p1") }, { wait: false });
     expect(run.status).toBe("denied");

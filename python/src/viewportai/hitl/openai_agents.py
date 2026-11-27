@@ -1,4 +1,4 @@
-"""``viewportai.hitl.openai_agents``: OpenAI Agents SDK (Python) integration (DESIGN 7.4), ``[openai-agents]``.
+"""``viewportai.hitl.openai_agents``: OpenAI Agents SDK (Python) integration, ``[openai-agents]``.
 
     agent = Agent(name="support", tools=hitl.openai_agents.tools(gate, [issue_refund]))
     result = await hitl.openai_agents.run(agent, "Refund A-1002 for $900", gate=gate)    # waits for each decision
@@ -112,7 +112,7 @@ class _Options:
 
     @staticmethod
     def checked(action: ActionFn | None, scope: str | ScopeFn | None) -> _Options:
-        """Call ids come from the model's client, so approval keys need a scope the host owns (review N7)."""
+        """Call ids come from the model's client, so approval keys need a scope the host owns."""
         if scope is None and action is None:
             raise HitlError(
                 "hitl.scope_required",
@@ -188,7 +188,7 @@ Parse: TypeAlias = Callable[[Any], Any]
 
 
 def _function_parser(fn: Callable[..., Any]) -> Parse:
-    """The SDK's own schema for ``fn`` (``function_schema``): the gate binds the validated args (review H6-3)."""
+    """The SDK's own schema for ``fn`` (``function_schema``): the gate binds the validated args."""
     model = function_schema(fn).params_pydantic_model
 
     def parse(raw: Any) -> Any:  # noqa: ANN401 - args are any JSON
@@ -274,9 +274,9 @@ def tools(
 
 
 _SCHEMAS: weakref.WeakKeyDictionary[Gate, dict[str, dict[str, Any]]] = weakref.WeakKeyDictionary()
-"""Gated tools' parameter schemas by gate and tool name: they declare secrets for masking (review H6-2)."""
+"""Gated tools' parameter schemas by gate and tool name: they declare secrets for masking."""
 _PARSERS: weakref.WeakKeyDictionary[Gate, dict[str, Parse]] = weakref.WeakKeyDictionary()
-"""Plain-function tools' parsers by gate and tool name, so resumed interruptions digest like the tool (H6-3)."""
+"""Plain-function tools' parsers by gate and tool name, so resumed interruptions digest like the tool."""
 
 
 def _bind(gate: Gate, name: str, args: Any) -> Any:  # noqa: ANN401 - args are any JSON
@@ -298,7 +298,7 @@ def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options, parse: Parse | No
         _PARSERS.get(gate, {}).pop(base.name, None)
 
     def call_of(args: Any, call_id: str | None, context: RunContextWrapper[Any] | None) -> OpenAIToolCall:  # noqa: ANN401
-        # H6-3: plain-function tools are gated on the args they will run with (validated), not the raw arguments.
+        # Plain-function tools are gated on the args they will run with (validated), not the raw arguments.
         return OpenAIToolCall(
             name=base.name, args=parse(args) if parse is not None else args, call_id=call_id, context=context
         )
@@ -352,7 +352,7 @@ def _gate_tool(gate: Gate, base: FunctionTool, opts: _Options, parse: Parse | No
             return _fail_text(e)
         if not auth.granted:
             return _refusal(auth)
-        # H6-3: the SDK validates the granted args again; that must leave them unchanged, or nobody approved them.
+        # The SDK validates the granted args again; that must leave them unchanged, or nobody approved them.
         if parse is not None:
             try:
                 stable = freeze_args(parse(auth.args)).args == auth.args

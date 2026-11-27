@@ -1,4 +1,4 @@
-"""Default secret redaction (DESIGN 10.10, reviews M3, N4, R1): what the gate stores and shows when no ``redact`` hook
+"""Default secret redaction: what the gate stores and shows when no ``redact`` hook
 is given. Digests always cover the unredacted args; this only changes what is persisted and delivered.
 
 Masking must never hide an attacker-chosen value from the approver, so values are masked only when the WHOLE string is
@@ -99,7 +99,7 @@ def normalize_key(k: str) -> str:
 
 
 def _key_kind(k: object, declared: frozenset[str] | None) -> Literal["exact", "shaped", "none"]:
-    """How a key is treated (F1): ``exact`` (an exact secret key, or a suffix key the tool's schema declares) masks any
+    """How a key is treated: ``exact`` (an exact secret key, or a suffix key the tool's schema declares) masks any
     scalar; ``shaped`` (a suffix key in a free-form map or not declared) masks only a secret-shaped string; ``none``."""
     if not isinstance(k, str):
         return "none"
@@ -136,7 +136,7 @@ def declared_keys(schema: object, out: set[str] | None = None) -> set[str]:
 
 def redact_secrets(args: Any, key: bytes | str, *, input_schema: object = None) -> Any:  # noqa: ANN401 - args are any JSON
     """Mask secrets by key and by whole-string value, recursively, with markers keyed by ``key`` (at least 16 bytes;
-    the gate passes its redaction key). With ``input_schema``, key suffixes match only keys it declares (R5). Returns
+    the gate passes its redaction key). With ``input_schema``, key suffixes match only keys it declares. Returns
     a new value; the input is not changed."""
     k = _key_bytes(key)
     declared = frozenset(declared_keys(input_schema)) if input_schema is not None else None
@@ -144,7 +144,7 @@ def redact_secrets(args: Any, key: bytes | str, *, input_schema: object = None) 
     def mark(v: str) -> str:
         return redaction_marker(v, k)
 
-    # F1: an exact secret key masks any scalar whatever it contains (a passphrase has spaces); objects and arrays
+    # An exact secret key masks any scalar whatever it contains (a passphrase has spaces); objects and arrays
     # under it are walked. A suffix key without a declaring schema masks only a secret-shaped string (no whitespace, at
     # most 512 code points), so attacker free text under such a key stays visible.
     def mask_exact(v: Any) -> Any:  # noqa: ANN401 - args are any JSON

@@ -2,14 +2,11 @@
 // terminal first. With no terminal to ask (CI, `make examples`), the ask fails closed: denied, `hitl.no_approver`.
 import assert from "node:assert/strict";
 import type { Authorization } from "@viewportai/hitl";
-import { fakeApprovals } from "@viewportai/hitl/testing";
-
-process.chdir(import.meta.dirname); // policies/ sits next to this file
-
 // #region quickstart
 import { ActionDenied, Gate } from "@viewportai/hitl";
+import { fakeApprovals } from "@viewportai/hitl/testing";
 
-const gate = new Gate("policies/refunds.yaml");
+const gate = new Gate(`${import.meta.dirname}/policies/refunds.yaml`);
 
 const issueRefund = gate.tool({
   name: "issue_refund",

@@ -1,4 +1,4 @@
-"""Status pull both ways (Console H7): signed status reads at gate.webhooks() and Channel.status."""
+"""Status pull both ways: signed status reads at gate.webhooks() and Channel.status."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ from viewportai.core.testing import FakeClock, SequentialIds
 
 from viewportai import hitl
 from viewportai.hitl._http import HttpResponse
+from viewportai.hitl._slack import slack
+from viewportai.hitl._webhook import webhook
 from viewportai.hitl.channel import InboundRequest, StatusQuery
 from viewportai.hitl.crypto import verify_standard_webhook
-from viewportai.hitl.slack import slack
 from viewportai.hitl.testing import status_request
-from viewportai.hitl.webhook import webhook
 
 from .helpers import T0, Inbox, until
 

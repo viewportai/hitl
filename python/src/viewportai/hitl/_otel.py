@@ -1,4 +1,4 @@
-"""Optional OpenTelemetry (DESIGN 9.3): ``opentelemetry-api`` when installed (the ``[otel]`` extra), a no-op
+"""Optional OpenTelemetry: ``opentelemetry-api`` when installed (the ``[otel]`` extra), a no-op
 otherwise. Never installs an SDK. Args are never span attributes."""
 
 from __future__ import annotations

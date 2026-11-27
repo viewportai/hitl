@@ -1,4 +1,4 @@
-"""Grants: remembered approvals in a scope (DESIGN 4.6)."""
+"""Grants: remembered approvals in a scope."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def grant_from(
     requirements: Sequence[Requirement] | None = None,
 ) -> Grant | None:
     """The grant a ``remember`` review asks for, or ``None`` when the action has no key for that scope or there is
-    nothing to grant. ``requirements`` are those this reviewer's own review satisfied (N1); only quorum-1 ones are
+    nothing to grant. ``requirements`` are those this reviewer's own review satisfied; only quorum-1 ones are
     grantable, each pair recorded with ``quorum: 1``."""
     key = scope_key(spec.scope, approval.action)
     if key is None:

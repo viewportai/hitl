@@ -100,7 +100,7 @@ a retried step get the same ids.
 ## Testing your setup
 
 `durable_contract(make_gate, make_store=...)` in `viewportai.hitl.testing` and
-`durableContract(name, makeGate, { makeStore })` in `@viewportai/hitl/testing` inject crashes before, between and
+`durableContract(name, makeGate, { makeStore })` in `@viewportai/hitl/vitest` inject crashes before, between and
 after consume, effect and settle (a fresh gate on the same store models a new process) and assert: the effect is
 granted on recovery, reservations are committed exactly once, exactly one `executed` receipt, nothing leaks after
 `sweep()`. Run it against your store and your gate factory.

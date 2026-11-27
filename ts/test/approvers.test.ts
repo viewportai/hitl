@@ -2,8 +2,8 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { approve, auto, chain, deny, escalate, human, isDeferred, quorum } from "../src/approvers/index.js";
 import type { ApprovalRequest } from "../src/channel/types.js";
-import { cli, renderRequest } from "../src/cli-channel/index.js";
 import { HitlError } from "../src/errors.js";
+import { renderRequest, terminal as terminalChannel } from "../src/terminal/index.js";
 import { inbox, testGate } from "./helpers.js";
 
 const request: ApprovalRequest = {
@@ -112,20 +112,20 @@ function terminal(lines: string[]) {
   return { input, output, text: () => text };
 }
 
-describe("cli channel", () => {
+describe("terminal channel", () => {
   it("refuses without a TTY", async () => {
     const t = terminal([]);
     await expect(
-      cli({ input: t.input, output: t.output }).prompt?.(request, new AbortController().signal),
+      terminalChannel({ input: t.input, output: t.output }).prompt?.(request, new AbortController().signal),
     ).rejects.toThrow(HitlError);
   });
 
   it("approves, denies and edits with a reason", async () => {
     const t = terminal(["x", "a", "looks fine"]);
-    const ch = cli({ input: t.input, output: t.output, tty: true, identity: "cli:dana@host" });
+    const ch = terminalChannel({ input: t.input, output: t.output, tty: true, identity: "terminal:dana@host" });
     expect(await ch.prompt?.(request, new AbortController().signal)).toMatchObject({
       answer: "approve",
-      by: "cli:dana@host",
+      by: "terminal:dana@host",
       reason: "looks fine",
       digest: "sha256:b",
     });
@@ -133,13 +133,16 @@ describe("cli channel", () => {
     expect(t.text()).not.toContain("\u001b");
     const d = terminal(["d", "too much"]);
     expect(
-      await cli({ input: d.input, output: d.output, tty: true }).prompt?.(request, new AbortController().signal),
+      await terminalChannel({ input: d.input, output: d.output, tty: true }).prompt?.(
+        request,
+        new AbortController().signal,
+      ),
     ).toMatchObject({ answer: "deny", message: "too much" });
     const e = terminal(["e", "e"]);
     let n = 0;
     const editor = () => (++n === 1 ? "not json" : '{"amount": 10}');
     expect(
-      await cli({ input: e.input, output: e.output, tty: true, editor }).prompt?.(
+      await terminalChannel({ input: e.input, output: e.output, tty: true, editor }).prompt?.(
         request,
         new AbortController().signal,
       ),
@@ -150,10 +153,77 @@ describe("cli channel", () => {
     const t = terminal(["a", ""]);
     const { gate } = testGate(
       { rules: { r: { ask: "t" } } },
-      { channels: [cli({ input: t.input, output: t.output, tty: true, identity: "cli:dana@host" })] },
+      { channels: [terminalChannel({ input: t.input, output: t.output, tty: true, identity: "terminal:dana@host" })] },
     );
     const a = await gate.authorize({ tool: "t", args: { x: 1 } });
     expect(a.status).toBe("approved");
     expect(renderRequest(request)).toContain("Approval needed: issue_refund");
   });
+});
+
+describe("terminal channel lifecycle", () => {
+  it("never keeps the process alive between prompts: a process with an open stdin exits after the answer", async () => {
+    const { spawn } = await import("node:child_process");
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { pathToFileURL } = await import("node:url");
+    const dir = mkdtempSync(join(tmpdir(), "hitl-terminal-"));
+    try {
+      // Run the TypeScript source directly (Node strips types); sources import siblings as .js, so map them to .ts.
+      writeFileSync(
+        join(dir, "hooks.mjs"),
+        `export async function resolve(spec, ctx, next) {
+  try { return await next(spec, ctx); } catch (e) {
+    if (spec.endsWith(".js") && ctx.parentURL?.endsWith(".ts")) return next(spec.slice(0, -3) + ".ts", ctx);
+    throw e;
+  }
+}`,
+      );
+      writeFileSync(
+        join(dir, "register.mjs"),
+        `import { register } from "node:module"; register(${JSON.stringify(pathToFileURL(join(dir, "hooks.mjs")).href)});`,
+      );
+      // stdin stays an open pipe (like a terminal nobody closes): the child must still exit on its own.
+      writeFileSync(
+        join(dir, "main.mjs"),
+        `import { terminal } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/terminal/index.ts")).href)};
+const ch = terminal({ tty: true, identity: "terminal:dana@host" });
+const request = ${JSON.stringify(request)};
+const r = await ch.prompt(request, new AbortController().signal);
+process.stdout.write("\\nANSWER " + r.answer + "\\n");`,
+      );
+      const child = spawn(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", "--import", join(dir, "register.mjs"), join(dir, "main.mjs")],
+        {
+          cwd: join(import.meta.dirname, ".."),
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+      let out = "";
+      let err = "";
+      child.stderr.on("data", (d) => {
+        err += String(d);
+      });
+      child.stdout.on("data", (d) => {
+        out += String(d);
+      });
+      child.stdin.write("a\n\n");
+      const code = await new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill();
+          resolve(null);
+        }, 10_000);
+        child.on("exit", (c) => {
+          clearTimeout(timer);
+          resolve(c);
+        });
+      });
+      expect(out, err).toContain("ANSWER approve");
+      expect(code, "the process hung after the answer").toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

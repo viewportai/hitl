@@ -37,7 +37,7 @@ function setup() {
   return { gate, clock, sent, handler: gate.webhooks({ basePath: "/hitl" }) };
 }
 
-describe("signed status reads at gate.webhooks() (Console H7)", () => {
+describe("signed status reads at gate.webhooks()", () => {
   it("serves the lifecycle (never args), signed with the outbound secret", async () => {
     const { gate, clock, handler } = setup();
     const p = await gate.authorize(
@@ -123,7 +123,7 @@ function pullChannel() {
   return ch;
 }
 
-describe("Channel.status pulls missed answers (Console H7)", () => {
+describe("Channel.status pulls missed answers", () => {
   it("the wait loop pulls on the clock and a review is applied once, whichever way it arrives", async () => {
     const clock = new FakeClock(T0);
     const ch = pullChannel();

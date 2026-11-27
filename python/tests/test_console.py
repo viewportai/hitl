@@ -1,4 +1,4 @@
-"""The Console channel (Console H4, H5, H7): configuration, Ed25519-verified reviews, status pull both ways."""
+"""The Console channel: configuration, Ed25519-verified reviews, status pull both ways."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from viewportai.core.testing import FakeClock, SequentialIds
 
+import viewportai.hitl._console as console_mod
 from viewportai import hitl
-from viewportai.hitl import console as console_mod
+from viewportai.hitl._console import console, console_by, parse_console_url
 from viewportai.hitl._http import HttpResponse
 from viewportai.hitl.channel import InboundRequest
-from viewportai.hitl.console import console, console_by, parse_console_url
 from viewportai.hitl.crypto import (
     ed25519_public_key,
     ed25519_public_key_text,
@@ -102,7 +102,7 @@ def review_body(approval_id: str, digest: str, by: str = "dana") -> dict[str, An
     }
 
 
-# ---------------------------------------------------------------- configuration (H4)
+# ---------------------------------------------------------------- configuration
 
 
 def test_parses_the_console_url_and_never_echoes_the_secret() -> None:
@@ -180,7 +180,7 @@ def test_console_by_forces_the_console_namespace() -> None:
         assert console_by(bad) is None
 
 
-# ---------------------------------------------------------------- deliveries and reviews (H5)
+# ---------------------------------------------------------------- deliveries and reviews
 
 
 async def test_delivers_hmac_signed_typed_requests_without_links_and_decisions_follow() -> None:
@@ -234,7 +234,7 @@ async def test_refuses_forged_reviews() -> None:
     assert got is not None and got.decided_by == "console:slack:U1"
 
 
-# ---------------------------------------------------------------- status pull (H7)
+# ---------------------------------------------------------------- status pull
 
 
 async def test_console_reads_status_with_an_ed25519_signed_get_and_the_reply_is_hmac_signed() -> None:

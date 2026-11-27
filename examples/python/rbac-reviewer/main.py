@@ -82,7 +82,9 @@ async def main() -> None:
 
     # region events
     approvals: list[Any] = [e for e in t.events if e.type == "approval"]
-    print([(e.status, e.approval_id) for e in approvals])  # pending and approved, one approval_id
+    one_id = len({e.approval_id for e in approvals}) == 1
+    print(f"approval events: {[e.status for e in approvals]}, one approval_id: {one_id}")
+    # approval events: ['pending', 'approved'], one approval_id: True
     # endregion
     assert [e.status for e in approvals] == ["pending", "approved"]
     assert approvals[0].approval_id == approvals[1].approval_id
@@ -95,7 +97,7 @@ async def main() -> None:
         hitl.Gate(POLICY, channels=[desk])
         raise AssertionError("a permission without a reviewer must not load")
     except hitl.PolicyError as e:
-        print(e.code)  # hitl.policy_invalid
+        print(f"permission without a reviewer: {e.code}")  # permission without a reviewer: hitl.policy_invalid
     # endregion
 
     print("rbac-reviewer: ok")

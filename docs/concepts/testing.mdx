@@ -25,8 +25,9 @@ proves the approve path without a terminal:
 **pytest**: installing `viewport-hitl` registers an `approvals` fixture, so a test takes `approvals` as an argument
 and calls `approvals.answer("deny")`. Outside pytest, use `with hitl.testing.fake_approvals(...)` or `async with`.
 
-**Vitest**: `expect.extend(hitlMatchers)` from `@viewportai/hitl/testing` adds `toHaveAsked`, `toHaveAllowed`,
-`toHaveDenied` and `toDecide`. Scope with `using approvals = fakeApprovals(...)` or
+**Vitest**: `expect.extend(hitlMatchers)` from `@viewportai/hitl/vitest` adds `toHaveAsked`, `toHaveAllowed`,
+`toHaveDenied` and `toDecide`. `@viewportai/hitl/testing` itself never imports vitest, so plain Node scripts can use
+`fakeApprovals`, `fakeGate` and `decide`. Scope with `using approvals = fakeApprovals(...)` or
 `await fakeApprovals.run(options, async (approvals) => ...)`.
 
 `fake_gate(...)` / `fakeGate(...)` builds a gate pinned to its own fake scope, for code that creates gates per test.

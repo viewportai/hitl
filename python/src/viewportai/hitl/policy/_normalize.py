@@ -35,7 +35,7 @@ POLICY_OPERATORS: Final[tuple[MatcherOperator, ...]] = tuple(o for o in MATCHER_
 """Every core operator except ``judge``: policy evaluation is deterministic and offline."""
 
 POLICY_PARSE_JSON_STRINGS: Final = False
-"""HITL never reads a string as JSON (owner decision, core 38cd12d): a string arg is a string, so a model cannot pass
+"""HITL never reads a string as JSON: a string arg is a string, so a model cannot pass
 ``'{"amount": 5}'`` to satisfy an object condition. Fixed for every policy, so the policy digest (over the authored
 documents) does not need to carry it: changing it is a HITL release, not a policy edit."""
 
@@ -164,9 +164,9 @@ class Rule:
     source: Source | None
     doc: Mapping[str, object]
     edits_redacted: bool = False
-    """``edits: redacted``: edits stay allowed even when the request's args were redacted (Console H6)."""
+    """``edits: redacted``: edits stay allowed even when the request's args were redacted."""
     grants: bool = True
-    """``grants: false``: approvals for this rule are never remembered and grants never satisfy it (H1)."""
+    """``grants: false``: approvals for this rule are never remembered and grants never satisfy it."""
 
 
 @dataclass(frozen=True, slots=True)

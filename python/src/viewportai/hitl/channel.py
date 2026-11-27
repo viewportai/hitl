@@ -1,4 +1,4 @@
-"""Channels (DESIGN 6): where approvals are shown and answered. A channel has a ``name`` and any of the capabilities
+"""Channels: where approvals are shown and answered. A channel has a ``name`` and any of the capabilities
 below; the gate checks which ones it has. Receivers verify inbound callbacks over the raw body before parsing."""
 
 from __future__ import annotations
@@ -128,7 +128,7 @@ class Receiver(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class StatusQuery:
-    """What ``Channel.status`` is asked about (Console H7)."""
+    """What ``Channel.status`` is asked about."""
 
     approval_id: str
     digest: str
@@ -138,7 +138,7 @@ class StatusQuery:
 
 @runtime_checkable
 class Statuses(Protocol):
-    """Status pull (Console H7): ask the far side for answers it holds for one delivery, in case a callback was lost.
+    """Status pull: ask the far side for answers it holds for one delivery, in case a callback was lost.
     Returns authenticated reviews, each with a stable ``id`` (the same id its callback would carry, so a review that
     arrives both ways counts once); reviews without an id are ignored. Used by the wait loop and ``sweep()``."""
 
@@ -147,7 +147,7 @@ class Statuses(Protocol):
 
 @runtime_checkable
 class VerifiesStatus(Protocol):
-    """Receivers that serve status reads, ``GET <channel>/approvals/<id>`` (Console H7). Unauthenticated requests get
+    """Receivers that serve status reads, ``GET <channel>/approvals/<id>``. Unauthenticated requests get
     401 and never any data."""
 
     async def verify_status(self, request: InboundRequest, approval_id: str, now: float) -> Verified | Rejected: ...
@@ -161,7 +161,7 @@ class StatusReplies(Protocol):
 
 
 def status_doc(a: Approval) -> dict[str, Any]:
-    """The status document for one approval (Console H7): lifecycle fields only, never args."""
+    """The status document for one approval: lifecycle fields only, never args."""
     return {
         "approval_id": a.id,
         "status": a.status,

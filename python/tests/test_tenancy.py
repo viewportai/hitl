@@ -1,5 +1,5 @@
 # pyright: reportUnknownLambdaType=false
-"""Multi-tenancy (CR-HITL-6, FOUNDATIONS 12.2): per-tenant policies, receipt chains, tenant-filtered reads."""
+"""Multi-tenancy: per-tenant policies, receipt chains, tenant-filtered reads."""
 
 from __future__ import annotations
 
@@ -224,7 +224,7 @@ async def test_concurrent_appends_for_two_tenants_do_not_wait_on_each_other() ->
     assert (await slow).status == "allowed"
 
 
-# ---------------------------------------------------------------- store reads filtered by tenant (Console H8)
+# ---------------------------------------------------------------- store reads filtered by tenant
 
 DSN = os.environ.get("VIEWPORT_HITL_TEST_POSTGRES_DSN")
 
@@ -267,7 +267,7 @@ async def test_tenant_filters_sqlite(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(DSN is None, reason="VIEWPORT_HITL_TEST_POSTGRES_DSN is not set")
 async def test_tenant_filters_postgres() -> None:
-    from viewportai.hitl.postgres import PostgresStore
+    from viewportai.hitl._postgres import PostgresStore
 
     store = PostgresStore(DSN or "", prefix=f"hitl_tn{os.getpid()}_{time.time_ns() % 10**6}_")
     try:
@@ -277,7 +277,7 @@ async def test_tenant_filters_postgres() -> None:
         await store.close()
 
 
-# ---------------------------------------------------------------- read-only stores (Console H2)
+# ---------------------------------------------------------------- read-only stores
 
 
 async def test_sqlite_read_only_reads_work_and_every_write_raises(tmp_path: Path) -> None:
@@ -309,7 +309,7 @@ async def test_sqlite_read_only_reads_work_and_every_write_raises(tmp_path: Path
         lambda: ro.delete_execution("k"),
         lambda: ro.append_history(cast("Any", None), now=0, retention_ms=None, max_entries=1),
         lambda: ro.receipts.append({"seq": 9, "tenant": "acme"}, None),
-        # F2: secrets (the redaction key) are never readable through a read-only store.
+        # Secrets (the redaction key) are never readable through a read-only store.
         lambda: ro.get_secret("redact:none"),
         lambda: ro.put_secret_if_absent("redact:none", "x"),
         lambda: ro.put_secret("redact:none", "x"),
@@ -332,7 +332,7 @@ async def test_sqlite_read_only_reads_work_and_every_write_raises(tmp_path: Path
 async def test_postgres_read_only_and_tenant_chain_locks() -> None:
     import psycopg
 
-    from viewportai.hitl.postgres import PostgresStore
+    from viewportai.hitl._postgres import PostgresStore
 
     prefix = f"hitl_ro{os.getpid()}_{time.time_ns() % 10**6}_"
     rw = PostgresStore(DSN or "", prefix=prefix)
@@ -407,7 +407,7 @@ async def test_receipts_verify_one_tenant_chain(tmp_path: Path) -> None:
     assert await asyncio.to_thread(cli.run, ["receipts", "verify", str(file), "--chain", "beta"], io) == 0
 
 
-# ---------------------------------------------------------------- overlays only tighten (review M2)
+# ---------------------------------------------------------------- overlays only tighten
 
 
 def test_tenant_overlays_only_tighten(tmp_path: Path) -> None:

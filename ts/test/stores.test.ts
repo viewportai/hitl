@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Gate } from "../src/gate.js";
 import { PostgresStore } from "../src/postgres/index.js";
 import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
+import { durableContract } from "../src/testing/durable-contract.js";
 import { storeContract } from "../src/testing/store-contract.js";
 
 storeContract("memory", () => new MemoryStore());
@@ -45,9 +47,6 @@ storeContract("sqlite (node:sqlite)", () => new SqliteStore(join(dir, `n${++n}.s
   skip: nodeSqlite ? false : "node:sqlite needs Node >= 22.13 (or --experimental-sqlite)",
   cleanup: async (s) => s.close?.(),
 });
-
-import { Gate } from "../src/gate.js";
-import { durableContract } from "../src/testing/durable-contract.js";
 
 durableContract("memory", (o) => new Gate(o), { makeStore: () => new MemoryStore() });
 durableContract("sqlite", (o) => new Gate(o), {

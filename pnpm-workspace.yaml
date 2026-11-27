@@ -4,6 +4,6 @@ packages:
 onlyBuiltDependencies:
   - better-sqlite3
   - esbuild
-# Until @viewportai/core is published, it resolves to the sibling checkout (FOUNDATIONS 10.1).
+# Until @viewportai/core is published, it resolves to the sibling checkout (../core).
 overrides:
   "@viewportai/core": "link:../core/ts"

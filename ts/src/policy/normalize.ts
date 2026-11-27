@@ -117,9 +117,9 @@ export interface Rule {
   timeoutMs?: number;
   onTimeout?: "deny" | "allow";
   edits: boolean;
-  /** `edits: redacted`: edits are allowed even when the request's args were redacted (Console H6). */
+  /** `edits: redacted`: edits are allowed even when the request's args were redacted. */
   editsRedacted?: boolean;
-  /** `grants: false`: approvals for this rule are never remembered and grants never satisfy it (H1). */
+  /** `grants: false`: approvals for this rule are never remembered and grants never satisfy it. */
   grants?: boolean;
   /** Set on rules from a tenant overlay (`policies/tenants/<tenant>/`): they apply only to that tenant. */
   tenant?: string;

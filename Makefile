@@ -1,4 +1,4 @@
-# One task interface (FOUNDATIONS 10.2). `make check` runs everything in order.
+# One task interface for both languages. `make check` runs everything in order.
 # Until @viewportai/core is published, the core repo must be checked out next to this one (../core).
 PNPM := corepack pnpm
 UV := uv
@@ -6,8 +6,12 @@ UV := uv
         conformance build build-ts build-py examples docs check
 
 setup: setup-ts setup-py
+# pnpm links the viewport-hitl bin (ts/dist/bin.js) into every workspace package; a placeholder lets it link quietly
+# on a fresh clone, and the build right after replaces it with the real CLI.
 setup-ts:
+	@mkdir -p ts/dist && [ -f ts/dist/bin.js ] || printf '#!/usr/bin/env node\nconsole.error("viewport-hitl: run make build-ts first");\nprocess.exit(1);\n' > ts/dist/bin.js
 	$(PNPM) install
+	cd ts && $(PNPM) exec tsup --silent
 setup-py:
 	cd python && $(UV) sync --all-extras
 
@@ -38,7 +42,8 @@ conformance:
 
 build: build-ts build-py
 build-ts:
-	cd ts && $(PNPM) exec tsup && $(PNPM) exec publint --pack npm && $(PNPM) exec attw --pack . --profile esm-only
+	cd ts && $(PNPM) exec tsup --silent && $(PNPM) exec publint --pack npm && \
+	  { $(PNPM) exec attw --pack . --profile esm-only --quiet || $(PNPM) exec attw --pack . --profile esm-only; }
 build-py:
 	cd python && $(UV) build
 

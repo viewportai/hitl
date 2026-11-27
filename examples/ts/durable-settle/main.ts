@@ -27,14 +27,14 @@ const key = "workflow-42:step-3"; // your runtime's stable step identity
 
 // #region crash-before-effect
 const first = await processStart().authorize(invoice, { executionKey: key });
-console.log(first.status, first.executionKey); // allowed workflow-42:step-3
+console.log(`first process: ${first.status} under ${first.executionKey}`); // first process: allowed under workflow-42:step-3
 // ...the process dies here, before the invoice goes out.
 // #endregion
 assert.equal(first.status, "allowed");
 
 // #region recover
 const second = await processStart().authorize(invoice, { executionKey: key }); // the step runs again
-console.log(second.status, second.consumed); // allowed true: the same grant, nothing reserved twice
+console.log(`second process: ${second.status}, re-entered: ${second.consumed}`); // second process: allowed, re-entered: true
 sent.push("INV-7"); // the effect happens
 // ...and this process dies before it can settle.
 // #endregion
@@ -45,7 +45,7 @@ assert.equal(second.executionKey, key);
 const third = processStart();
 const settled = await third.settle(key, { ok: true }); // from any process that shares the store
 const again = await third.settle(key, { ok: true }); // a retried settle is a no-op
-console.log(settled.changed, again.changed); // true false
+console.log(`settled: ${settled.changed}, settled again: ${again.changed}`); // settled: true, settled again: false
 // #endregion
 assert.deepEqual([settled.changed, again.changed], [true, false]);
 assert.deepEqual(sent, ["INV-7"]);
@@ -53,7 +53,7 @@ assert.deepEqual(sent, ["INV-7"]);
 // #region mismatch
 // The same key with different args is refused: a key names exactly one action.
 const other = await processStart().authorize({ ...invoice, args: { invoice_id: "INV-8" } }, { executionKey: key });
-console.log(other.status, other.code); // denied hitl.execution_key_mismatch
+console.log(`same key, other args: ${other.status} (${other.code})`); // same key, other args: denied (hitl.execution_key_mismatch)
 // #endregion
 assert.equal(other.code, "hitl.execution_key_mismatch");
 

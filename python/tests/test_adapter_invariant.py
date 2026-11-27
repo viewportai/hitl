@@ -1,7 +1,7 @@
 # Framework objects are loosely typed at the edges these fixtures touch.
 # pyright: reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownVariableType=false
 # pyright: reportUnknownLambdaType=false, reportMissingTypeStubs=false, reportUnknownParameterType=false
-"""The adapter invariant (review round 6, H6-3): for every exported adapter, the args that execute are exactly the args
+"""The adapter invariant: for every exported adapter, the args that execute are exactly the args
 the approval digested (by JCS digest), and mutating the call after approval (a scalar swap, a SecretStr value swap, a
 nested object replace) is refused: the tool does not run. A check enumerates the adapter modules and fails when one
 has no fixture. Parallel to ts/test/adapter-invariant.test.ts.
@@ -237,7 +237,7 @@ def _openai_agents_fixture(variant: str = "plain") -> Fixture:
         gate, _ = gate_with(POLICY, channels=[Inbox()])
         ran: list[dict[str, Any]] = []
 
-        # A plain function: the adapter builds its schema with the SDK and binds the validated args (H6-3).
+        # A plain function: the adapter builds its schema with the SDK and binds the validated args.
         pay = pay_tool(variant, ran)
         agent = Agent(name="a", model=Scripted(args), tools=list(oa.tools(gate, [pay], scope="conv-1")))
         return gate, agent, ran
@@ -343,7 +343,7 @@ MCP_SCHEMA: dict[str, Any] = {
         "memo": {"type": "string"},
     },
 }
-"""An SDK MCP tool's JSON schema; ``writeOnly`` declares the card number secret (review H6-2)."""
+"""An SDK MCP tool's JSON schema; ``writeOnly`` declares the card number secret."""
 
 
 def _claude_agent_sdk_fixture(variant: str = "plain") -> Fixture:
@@ -652,7 +652,7 @@ ENTRY_POINTS: dict[str, dict[str, str | None]] = {
 
 def test_every_adapter_module_has_a_fixture() -> None:
     """An adapter is a module of viewportai.hitl that defines ``ADAPTER``; each exported function must be classified,
-    and every entry point must name a fixture here (M7-2)."""
+    and every entry point must name a fixture here."""
     adapters: set[str] = set()
     for info in pkgutil.iter_modules(viewportai.hitl.__path__):
         if info.name.startswith("_") or info.name in ("testing", "pytest_plugin"):

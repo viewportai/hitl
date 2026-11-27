@@ -12,17 +12,17 @@ export interface AuthorizationInit {
   code?: string | undefined;
   /** True when the approval was consumed and limits reserved: the caller may execute now. */
   consumed?: boolean;
-  /** The execution key this grant was recorded under (D1). */
+  /** The execution key this grant was recorded under. */
   executionKey?: string;
   settle?: ((ok: boolean, error?: unknown) => Promise<void>) | undefined;
-  /** Extend the lease of a derived execution key (N2). */
+  /** Extend the lease of a derived execution key. */
   renew?: () => Promise<boolean>;
   /** Start renewing on the gate's clock; returns the stop function. */
   keepAlive?: () => () => void;
 }
 
 /**
- * What a caller acts on (DESIGN 2.3). A value: denied, expired and pending are outcomes, not exceptions. After
+ * What a caller acts on. A value: denied, expired and pending are outcomes, not exceptions. After
  * executing a granted action call `succeeded()` or `failed(err)` so limit reservations commit or release and the
  * `executed` receipt is written; `gate.wrap` and `gate.tool` do it for you.
  */
@@ -37,7 +37,7 @@ export class Authorization {
   readonly code: string | undefined;
   /** True when this authorization consumed its approval (or reserved limits for an allow). */
   readonly consumed: boolean;
-  /** The execution key to settle from any process: `gate.settle(executionKey, { ok })` (D1). */
+  /** The execution key to settle from any process: `gate.settle(executionKey, { ok })`. */
   readonly executionKey: string | undefined;
   private readonly frozenArgs: unknown;
   private readonly settleFn: ((ok: boolean, error?: unknown) => Promise<void>) | undefined;
@@ -66,7 +66,7 @@ export class Authorization {
   }
 
   /**
-   * Extend this grant's execution lease (keys the gate derived are leased, N2). False when the lease was lost to a
+   * Extend this grant's execution lease (keys the gate derived are leased). False when the lease was lost to a
    * takeover, or when there is nothing to renew (host keys are not leased).
    */
   async renew(): Promise<boolean> {

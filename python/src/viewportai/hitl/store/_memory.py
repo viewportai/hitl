@@ -1,4 +1,4 @@
-"""The in-process store (DESIGN 8): approvals, limits, grants and receipts. The default; ideal for tests and single
+"""The in-process store: approvals, limits, grants and receipts. The default; ideal for tests and single
 processes. Thread safe and loop agnostic, so sync gated functions (which run on a helper loop) share it safely.
 Records are kept as JSON and parsed on read, like a database: nothing a caller mutates reaches the store."""
 
@@ -244,7 +244,7 @@ class MemoryStore:
                 self._usage.append(_Usage(reservation_id, held.key, held.amount, held.at, "committed", 0))
 
     async def hold(self, reservation_id: str) -> None:
-        """M1: a reservation of an unsettled execution never expires."""
+        """A reservation of an unsettled execution never expires."""
         with self._lock:
             for u in self._usage:
                 if u.id == reservation_id and u.state == "reserved":
@@ -254,7 +254,7 @@ class MemoryStore:
         with self._lock:
             self._usage = [u for u in self._usage if not (u.id == reservation_id and u.state == "reserved")]
 
-    # ---------------------------------------------------------------- history taints (R4)
+    # ---------------------------------------------------------------- history taints
 
     async def taint(self, scope: str, reason: str) -> None:
         with self._lock:
@@ -336,7 +336,7 @@ class MemoryStore:
     async def takeover_execution(
         self, key: str, expected_owner: str | None, owner: str, lease_ms: float, *, now: float, expired: bool
     ) -> Execution | None:
-        """Compare-and-set the holder of an unsettled execution (C1, N2, N3): only when it is ``consumed``, its
+        """Compare-and-set the holder of an unsettled execution: only when it is ``consumed``, its
         ``owner`` equals ``expected_owner`` and, with ``expired``, its lease ran out (judged at ``now``, the gate's
         clock: one host), set ``owner`` and ``lease_until = now + lease_ms``. ``None`` otherwise."""
         with self._lock:

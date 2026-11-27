@@ -1,4 +1,4 @@
-"""The Gate (DESIGN 2.3): policy + approvers + channels + store + receipts + clock. Stateless itself: everything that
+"""The Gate: policy + approvers + channels + store + receipts + clock. Stateless itself: everything that
 must survive a restart lives in the store, so any process holding an equivalent gate can answer, resume or sweep.
 
 Every path fails closed. Errors, timeouts, unknown results, store failures and missing approvers all deny.
@@ -191,7 +191,7 @@ class ApproverRef:
 
 
 Reviewer: TypeAlias = "Callable[[ApproverRef, str, Approval], bool | Awaitable[bool]]"
-"""``(approver, identity, approval) -> bool``: may ``identity`` answer for ``approver`` on this approval? (D3)"""
+"""``(approver, identity, approval) -> bool``: may ``identity`` answer for ``approver`` on this approval?"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,7 +231,7 @@ denies that tenant's actions with ``hitl.policy_unavailable``."""
 _NO_POLICY = Policy.from_object({"default": "deny"})
 _SCOPE_KIND: Final = re.compile(r"(thread|session|actor|tenant):")
 MASK_PROBE_KEY: Final = "viewport-hitl-redaction-probe-00000000000"
-"""A throwaway redaction key: H6-4 only compares which values the redaction changes."""
+"""A throwaway redaction key: masking analysis only compares which values the redaction changes."""
 """Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything."""
 
 
@@ -417,7 +417,7 @@ class Gate:
         self._reviewer = reviewer
         self._reviewer_timeout_ms = reviewer_timeout_ms
         self._scorer_timeout_ms = scorer_timeout_ms
-        # M3: secrets are masked by default; ``redact=False`` opts out and a function replaces the default.
+        # Secrets are masked by default; ``redact=False`` opts out and a function replaces the default.
         self._redact: Callable[[Any, Action], Any] | None = None if redact is False else redact
         self._redact_default = redact is None
         self._redact_key_option = redact_key
@@ -425,7 +425,7 @@ class Gate:
         self._master_key: bytes | None = None
         self._warned_legacy_key = False
         self._tainted_scopes: set[str] = set()
-        """Scopes whose invariant history was lost in this process (R4)."""
+        """Scopes whose invariant history was lost in this process."""
         self._process_redact_key: bytes | None = None
         self._deny_message = deny_message
         self._on_error = on_error
@@ -525,7 +525,7 @@ class Gate:
     # ---------------------------------------------------------------- reading and registration
 
     async def clear_history_taint(self, scope: str, *, by: str) -> None:
-        """Clear a history taint (R4): an operator confirms the scope's history may be trusted again. Recorded as an
+        """Clear a history taint: an operator confirms the scope's history may be trusted again. Recorded as an
         ``operator_action`` receipt (``history.clear_taint``) on the scope's tenant chain."""
         env = self._env()
         self._tainted_scopes.discard(scope)
@@ -891,7 +891,7 @@ class Gate:
     def _masked_for(
         self, env: _Env, action: Action, opts: _Opts | None, secret_paths: Sequence[str] = ()
     ) -> Masked | None:
-        """H6-4: which paths of this action the redaction masks (declared secrets, policy ``secrets:``, ``SecretStr``,
+        """Which paths of this action the redaction masks (declared secrets, policy ``secrets:``, ``SecretStr``,
         the default rules or a custom redactor), found by redacting with a throwaway key and comparing. Reasons never
         print those values."""
         if self._redact is None and not self._redact_default:
@@ -973,7 +973,7 @@ class Gate:
         """The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never
         raises for denied, expired or pending outcomes. Raises ``HitlError("hitl.key_required")`` in suspend mode
         without a ``call_id`` or ``key``. ``input_schema`` validates args (a failure is ``hitl.invalid_args``) and
-        declares secrets; ``secrets_schema`` only declares secrets (review H6-2: adapters pass the framework's schema,
+        declares secrets; ``secrets_schema`` only declares secrets (adapters pass the framework's schema,
         which may be laxer than the raw args). Cancelling the task stops waiting; it does not cancel the approval."""
         a0 = self._normalize(action)
         waiting = wait if wait is not None else self._mode == "wait"
@@ -1053,7 +1053,7 @@ class Gate:
         self, env: _Env, auth: Authorization, opts: _Opts, *, sink: SinkLike | None, tool_call_id: str | None
     ) -> None:
         """One event per gated action at its outcome; the execution point owns it when a hook only checked. At
-        suspension one ``pending`` event per approval (D2); the terminal event carries the same ``approval_id``."""
+        suspension one ``pending`` event per approval; the terminal event carries the same ``approval_id``."""
         if auth.status == "pending":
             aid = auth.approval.id if auth.approval is not None else None
             if aid is None or ("pending", aid) in self._observed:
@@ -1174,7 +1174,7 @@ class Gate:
             return self._refuse(a0, d, "hitl.invalid_args", d.reason)
         action = frozen.action
         try:
-            # D1: a consume under a known execution key is a re-entry (another process, or a retried step).
+            # A consume under a known execution key is a re-entry (another process, or a retried step).
             if opts.consume:
                 if opts.execution_key is None and opts.adapter is not None and action.call_id is not None:
                     opts.execution_key = f"{opts.adapter}:{opts.scope or '-'}:{action.call_id}:{frozen.digest}"
@@ -1332,7 +1332,7 @@ class Gate:
         return legacy
 
     def _decide_redact_mode(self) -> Literal["custom", "master", "store", "process"]:
-        """How the default redactor gets its key (R1, F2). An explicit master key (``redact_key`` /
+        """How the default redactor gets its key. An explicit master key (``redact_key`` /
         ``VIEWPORT_REDACT_KEY``) derives a key per tenant with no storage; ``redact_key="store"`` opts into a key
         persisted per tenant in the store (development only: store readers could brute-force masked values); a memory
         store without a key uses a random key per gate. A shared store with no key and no opt-in is a configuration
@@ -1507,7 +1507,7 @@ class Gate:
 
     @staticmethod
     def _use_by_ms(a: Approval) -> float:
-        """The approval's lifetime, the default ``use_by`` window (DESIGN 4.1)."""
+        """The approval's lifetime, the default ``use_by`` window."""
         return max(1.0, parse_iso(a.expires_at) - parse_iso(a.requested_at))
 
     async def _load(self, env: _Env, approval_id: str) -> Approval | None:
@@ -1532,19 +1532,19 @@ class Gate:
         if self._terminal is False:
             self._terminal = None
             if sys.stdin.isatty() and sys.stdout.isatty():
-                from .cli import cli
+                from ._terminal import terminal
 
-                self._terminal = cli()
+                self._terminal = terminal()
         return self._terminal if isinstance(self._terminal, Channel) else None  # pyright: ignore[reportUnnecessaryIsInstance]
 
     def _console_from_env(self) -> Channel | None:
         """The Console channel from ``VIEWPORT_HITL_CONSOLE_URL``, only for a gate configured with no channels in code
-        (an env var never overrides code, FOUNDATIONS 7). A broken setting is reported and yields none (fail closed)."""
+        (an env var never overrides code). A broken setting is reported and yields none (fail closed)."""
         if self._channels or not os.environ.get("VIEWPORT_HITL_CONSOLE_URL"):
             return None
         if self._implicit_console is None:
             try:
-                from .console import console
+                from ._console import console
 
                 self._implicit_console = console()
             except Exception as e:
@@ -1570,7 +1570,7 @@ class Gate:
     def _default_channel_obj(self) -> Channel | None:
         if self._default_channel is not None:
             ch = self._channels.get(self._default_channel)
-            if ch is None and self._default_channel == "cli":
+            if ch is None and self._default_channel == "terminal":
                 return self._terminal_channel()
             if ch is None and self._default_channel == "console":
                 return self._console_from_env()
@@ -1578,9 +1578,9 @@ class Gate:
         # No channels in code: Console from the environment, then the terminal on a TTY, else none (hitl.no_approver).
         if not self._channels:
             return self._console_from_env() or self._terminal_channel()
-        cli_ch = self._channels.get("cli") or self._terminal_channel()
-        if cli_ch is not None:
-            return cli_ch
+        term = self._channels.get("terminal") or self._terminal_channel()
+        if term is not None:
+            return term
         usable = [c for c in self._channels.values() if isinstance(c, Delivers | Prompts)]
         return usable[0] if len(usable) == 1 else None
 
@@ -1594,7 +1594,7 @@ class Gate:
         if spec is not None:
             ch = (
                 self._channels.get(spec.channel)
-                or (self._terminal_channel() if spec.channel == "cli" else None)
+                or (self._terminal_channel() if spec.channel == "terminal" else None)
                 or (self._console_from_env() if spec.channel == "console" else None)
             )
             return (human(ch, name=name), spec) if ch is not None else None
@@ -1618,7 +1618,7 @@ class Gate:
                 )
             approver, spec = resolved
             request = approval_request(current, name, spec)
-            # Signed links grant whoever holds them: only an approver whose own channel issues them gets them (H2/Low),
+            # Signed links grant whoever holds them: only an approver whose own channel issues them gets them,
             # never a Slack or webhook delivery.
             link_name = (
                 spec.channel if spec is not None else (self._default_channel_name() if name == "default" else "")
@@ -1684,7 +1684,7 @@ class Gate:
         return ch.name if ch is not None else None
 
     def _check_shared_secrets(self, policy: Policy) -> None:
-        """N6: a quorum over a shared-secret webhook channel can never be met by distinct people: a load error."""
+        """A quorum over a shared-secret webhook channel can never be met by distinct people: a load error."""
         kinds = {c.name: str(getattr(c, "kind", "") or "") for c in self._channels.values()}
         found = lint_policy(policy, channel_kinds=kinds, default_channel=self._default_channel_name())
         errors = [f for f in found if f.code == "shared_secret_quorum"]
@@ -1835,7 +1835,7 @@ class Gate:
         )
 
     async def _pull_status(self, env: _Env, approval: Approval) -> Approval:
-        """Status pull (Console H7): ask each delivery's channel (when it has ``status``) for answers it holds, and
+        """Status pull: ask each delivery's channel (when it has ``status``) for answers it holds, and
         apply them through ``respond`` (idempotent by review id). Failures are logged; nothing is assumed."""
         if env.fake is not None:
             return approval
@@ -1872,7 +1872,7 @@ class Gate:
     async def _consume(
         self, env: _Env, approval: Approval, action: Action, frozen: _Frozen, opts: _Opts, depth: int
     ) -> Authorization:
-        """Consume (DESIGN 5.2), the last check before the side effect: (1) the args about to run digest to the
+        """Consume, the last check before the side effect: (1) the args about to run digest to the
         approved action, (2) the current policy re-evaluated with fresh facts still grants it, (3) limits are
         reserved, (4) ``consumed_at`` is set with compare-and-set. A stale approval past ``use_by`` is asked again."""
         # A respond in this process still writing its receipts goes first: the chain reads decided, then consumed.
@@ -2050,7 +2050,7 @@ class Gate:
             ),
             history=ExecutionHistory(scopes=tuple(history[0]), event=history[1]) if history is not None else None,
         )
-        # F3: write-ahead history while the store is up: a pending entry per scope, finalized at settle. Written before
+        # Write-ahead history while the store is up: a pending entry per scope, finalized at settle. Written before
         # the execution record, which remembers whether it landed (wal); if not, settle appends instead (and a lost
         # append taints the scope).
         if execution.history is not None and env.policy.invariants:
@@ -2081,7 +2081,7 @@ class Gate:
         except Exception as e:
             await self._release_all(env, reservations.ids)
             raise _StoreFailure(e) from e
-        # M1: reservations of a consumed execution do not expire while it is unsettled.
+        # Reservations of a consumed execution do not expire while it is unsettled.
         hold = getattr(env.store, "hold", None)
         if put.created and hold is not None:
             for rid in reservations.ids:
@@ -2095,7 +2095,7 @@ class Gate:
 
     async def _reenter(self, env: _Env, execution: Execution, action: Action, frozen: _Frozen) -> Authorization:
         """A consume under an existing execution key: the same grant, no new reservations, no single-use re-check.
-        Only host-passed keys are re-entrant; a derived key is leased to one caller at a time (C1)."""
+        Only host-passed keys are re-entrant; a derived key is leased to one caller at a time."""
         decision = Decision(
             effect=execution.decision.effect,
             rules=execution.decision.rules,
@@ -2116,10 +2116,10 @@ class Gate:
                 else "This execution already ran and was settled"
             )
             return self._refuse(action, decision, "hitl.already_used", message)
-        # C1: a key the gate derived is held by one caller at a time. While its lease is live a second consume is
+        # A key the gate derived is held by one caller at a time. While its lease is live a second consume is
         # refused (retryable); after the lease, the next consume takes it over by compare-and-set (exactly one wins).
         if execution.reentrant is not True:
-            # The store decides whether the lease ran out (on its own clock where it has one, N3).
+            # The store decides whether the lease ran out (on its own clock where it has one).
             in_progress = "This call is already executing elsewhere; retry after it settles"
             take = getattr(env.store, "takeover_execution", None)
             taken = (
@@ -2254,13 +2254,13 @@ class Gate:
                     return
                 except Exception as e:
                     last = e
-            # R4: the scopes it was for are tainted, so their invariants deny until an operator clears them.
+            # The scopes it was for are tainted, so their invariants deny until an operator clears them.
             scopes = list(about.get("scopes", ()))
             for scope in scopes:
                 self._tainted_scopes.add(scope)
             taint = getattr(env.store, "taint", None)
             if taint is not None:
-                # F3: the taint must reach the store for other processes; the same outage may block it, so retry with
+                # The taint must reach the store for other processes; the same outage may block it, so retry with
                 # backoff on the clock (1 s doubling to 60 s, 12 attempts) until it lands.
                 async def record_taint() -> None:
                     wait = 1000.0
@@ -2292,7 +2292,7 @@ class Gate:
         self._track(retry())
 
     async def _finalize_history(self, env: _Env, ex: Execution, ok: bool) -> bool:
-        """F3: finalize the execution's write-ahead entries in place. True when every scope's entry was finalized;
+        """Finalize the execution's write-ahead entries in place. True when every scope's entry was finalized;
         False when any was missing (it is appended instead). A store error leaves them pending, which stays
         conservative."""
         h = ex.history
@@ -2358,7 +2358,7 @@ class Gate:
         )
 
     async def renew(self, execution_key: str, *, owner: str) -> bool:
-        """Extend a derived key's lease while its owner still holds it (N2): compare-and-set on the owner. False when
+        """Extend a derived key's lease while its owner still holds it: compare-and-set on the owner. False when
         the lease was lost (taken over, settled or unknown)."""
         return await self._renew_for(self._env(), execution_key, owner)
 
@@ -2378,7 +2378,7 @@ class Gate:
         return "renewed" if renewed is not None else "lost"
 
     def _keep_alive(self, env: _Env, key: str, owner: str) -> Callable[[], None]:
-        """Renew every ``execution_lease / 3`` on the clock until stopped or the lease is lost (R2: a failed renewal is
+        """Renew every ``execution_lease / 3`` on the clock until stopped or the lease is lost (a failed renewal is
         retried with backoff until the lease would end; only a definite loss or completion stops it). Returns the
         stop function."""
         every = max(1.0, math.floor(self._execution_lease_ms / 3))
@@ -2425,12 +2425,12 @@ class Gate:
         tenant: str | None = None,
         owner: str | None = None,
     ) -> ExecutionSettled:
-        """Settle an execution (D1): commit (ok) or release (failed) its reservations, append invariant history and
+        """Settle an execution: commit (ok) or release (failed) its reservations, append invariant history and
         write the ``executed`` receipt, exactly once across processes sharing the store. Idempotent: ``changed`` is
         False when it was already settled. Execution keys are tenant-scoped: pass the action's ``tenant``. Unknown key
         (or another tenant's): ``HitlError("hitl.unknown_execution")``. A key the gate derived (leased) is settled
         only by its current ``owner`` (the Authorization passes it); a non-owner gets ``changed=False`` with
-        ``reason="hitl.execution_lost"``, reported to on_error, so a stale holder never settles the winner's (N2)."""
+        ``reason="hitl.execution_lost"``, reported to on_error, so a stale holder never settles the winner's."""
         return await self._settle_as(execution_key, ok=ok, error_type=error_type, tenant=tenant, owner=owner)
 
     async def _settle_as(
@@ -2482,7 +2482,7 @@ class Gate:
         if not out.changed:
             return out
         ex = out.execution
-        # M1: an effect that ran (ok), or may have run (sweep of an unsettled execution), counts.
+        # An effect that ran (ok), or may have run (sweep of an unsettled execution), counts.
         commit = ok or error_type == "hitl.unsettled"
         held = {h.id: h for h in ex.held or ()}
         for rid in ex.reservations:
@@ -2693,7 +2693,7 @@ class Gate:
                 )
                 continue
             try:
-                # N1: a grant covers only what this reviewer's own review satisfied (never what others approved).
+                # A grant covers only what this reviewer's own review satisfied (never what others approved).
                 assigned, _ = assign_reviews(
                     a,
                     ReviewContext(
@@ -2807,7 +2807,7 @@ class Gate:
                 reviewer_identity = await self._identity(env, review.by)
                 actor_identity = await self._identity(env, actor_id) if actor_id is not None else None
             except _IdentityUnavailable as e:
-                # H4: who answered cannot be established, so self-approval and membership cannot be checked: reject.
+                # Who answered cannot be established, so self-approval and membership cannot be checked: reject.
                 await self._receipt(env, self._response_entry(a, review, "hitl.identity_unavailable"), required=False)
                 return RespondResult("rejected", a, code="hitl.identity_unavailable", message=str(e))
             host_reviewed = self._host_reviewed(env)
@@ -2824,7 +2824,7 @@ class Gate:
                 host_reviewed=host_reviewed,
             )
             outcome = apply_review(a, review, ctx)
-            # D3: the host reviewer is asked only after HITL's own checks (digest, expiry, self-approval, declared
+            # The host reviewer is asked only after HITL's own checks (digest, expiry, self-approval, declared
             # membership) passed with every host-governed approver provisionally eligible.
             if host_reviewed and not trusted:
                 names = [n for n in dict.fromkeys(r.approver for r in a.requirements) if n in host_reviewed]
@@ -2921,7 +2921,7 @@ class Gate:
     async def _identity(self, env: _Env, principal: str) -> str:
         """The canonical person behind a principal. Without a resolver, raw ids are compared (best effort). A resolver
         function that raises, returns anything but a non-empty string, or exceeds ``identities_timeout_ms`` fails the
-        review (H4): it never falls back to raw ids. A mapping without an entry for the principal means the raw id."""
+        review: it never falls back to raw ids. A mapping without an entry for the principal means the raw id."""
         r = self._identities
         if r is None:
             return principal
@@ -3007,7 +3007,7 @@ class Gate:
             after = await self.get(a.id)
             if after is not None and after.status != "pending":
                 n += 1
-        # H7: pending approvals delivered to channels with status pull get their missed answers.
+        # Pending approvals delivered to channels with status pull get their missed answers.
         if any(isinstance(c, Statuses) for c in self._channels.values()) or isinstance(
             self._console_from_env(), Statuses
         ):
@@ -3020,8 +3020,8 @@ class Gate:
                     continue
                 if after.status != "pending":
                     n += 1
-        # D1: executions never settled within the reservation TTL are released and recorded as unsettled.
-        # N9: overdue means unsettled past the reservation TTL AND with an expired lease, so an effect whose holder
+        # Executions never settled within the reservation TTL are released and recorded as unsettled.
+        # Overdue means unsettled past the reservation TTL AND with an expired lease, so an effect whose holder
         # keeps renewing is never recorded unsettled while it runs.
         stale = await env.store.due_executions(
             iso_timestamp(env.clock.now() - self._reservation_ttl_ms), limit, now=env.clock.now()
@@ -3083,7 +3083,7 @@ class Gate:
                 opts["tool_call_id"] = span_id
             auth = await self.authorize(action, input_schema=schema, **opts)
             auth.raise_for_status()
-            # H6-3: core passes args JCS-equal to the call's validated args straight through and validates other args
+            # Core passes args JCS-equal to the call's validated args straight through and validates other args
             # (an approver's edit) once; those must survive validation unchanged, so what runs is what was approved.
             granted = auth.args
             validate = getattr(inner, "_validate", None)
@@ -3204,7 +3204,7 @@ class Gate:
     async def _status_read(
         self, channel: Channel, receiver: object, request: InboundRequest, approval_id: str, env: _Env
     ) -> InboundResponse:
-        """``GET <channel>/approvals/<id>`` (Console H7): authenticated, and only approvals this channel was asked
+        """``GET <channel>/approvals/<id>``: authenticated, and only approvals this channel was asked
         about; the document carries lifecycle fields, never args."""
         if not isinstance(receiver, VerifiesStatus):
             return _json(404, {"error": "not_found"})
@@ -3240,7 +3240,7 @@ class _Opts:
     create: bool = True
     execution_key: str | None = None
     explicit_key: bool = False
-    """The host passed ``execution_key`` (a durable identity): re-entrant. Keys the gate derives are leased (C1)."""
+    """The host passed ``execution_key`` (a durable identity): re-entrant. Keys the gate derives are leased."""
     tool_call_id: str | None = None
     """The caller's tool call id (never the ambient span): the guarded event id for ``same: $.call_id``."""
     span: SpanLike = NOOP
@@ -3268,8 +3268,7 @@ _schema_cache: dict[str, CompiledMatcher | None] = {}
 
 def _validate_args(schema: Mapping[str, Any], args: object, masked: Masked | None = None) -> str | None:
     """Validate args against a tool's JSON Schema with core's ``json_schema`` matcher. Returns the problem, one line
-    per failure with paths over the action (``args.card``); lines about masked values are rebuilt without the value
-    (H6-4)."""
+    per failure with paths over the action (``args.card``); lines about masked values are rebuilt without the value."""
     import json
 
     key = json.dumps(schema, sort_keys=True, default=str)
@@ -3486,7 +3485,7 @@ class SyncGate:
     def settle(
         self, execution_key: str, *, ok: bool, error_type: str | None = None, tenant: str | None = None
     ) -> ExecutionSettled:
-        """``gate.settle``: settle an execution by key from any process sharing the store (D1). Idempotent."""
+        """``gate.settle``: settle an execution by key from any process sharing the store. Idempotent."""
         return run_sync(self._gate.settle(execution_key, ok=ok, error_type=error_type, tenant=tenant))
 
     def clear_pending_history(
@@ -3496,15 +3495,15 @@ class SyncGate:
         return run_sync(self._gate.clear_pending_history(execution_key, by=by, tenant=tenant, scopes=scopes))
 
     def clear_history_taint(self, scope: str, *, by: str) -> None:
-        """``gate.clear_history_taint``: an operator clears a lost-history taint (R4)."""
+        """``gate.clear_history_taint``: an operator clears a lost-history taint."""
         run_sync(self._gate.clear_history_taint(scope, by=by))
 
     def rotate_redact_key(self, tenant: str | None = None) -> None:
-        """``gate.rotate_redact_key``: replace the stored redaction key for a tenant (R1)."""
+        """``gate.rotate_redact_key``: replace the stored redaction key for a tenant."""
         run_sync(self._gate.rotate_redact_key(tenant))
 
     def renew(self, execution_key: str, *, owner: str) -> bool:
-        """``gate.renew``: extend a derived key's lease while ``owner`` still holds it (N2)."""
+        """``gate.renew``: extend a derived key's lease while ``owner`` still holds it."""
         return run_sync(self._gate.renew(execution_key, owner=owner))
 
     def succeeded(self, authorization: Authorization) -> None:

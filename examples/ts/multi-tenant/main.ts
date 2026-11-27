@@ -46,8 +46,9 @@ const acmeSmall = await gate.authorize(refund("acme", 20, "a1")); // allowed by 
 const acmeLarge = await gate.authorize(refund("acme", 900, "a2"), { wait: false }); // pending: Acme finance
 const globex = await gate.authorize(refund("globex", 20, "g1")); // denied by Globex's policy
 
-console.log(acmeSmall.status, acmeLarge.status, globex.status); // allowed pending denied
-console.log(requests[0]?.tenant); // acme: channels see the tenant
+console.log(`acme $20: ${acmeSmall.status}, acme $900: ${acmeLarge.status}, globex $20: ${globex.status}`);
+// acme $20: allowed, acme $900: pending, globex $20: denied
+console.log(`request for tenant: ${requests[0]?.tenant}`); // request for tenant: acme
 // #endregion
 assert.deepEqual([acmeSmall.status, acmeLarge.status, globex.status], ["allowed", "pending", "denied"]);
 assert.equal(globex.message, "Globex refunds go through billing, not the agent");
@@ -64,13 +65,13 @@ await run.succeeded();
 // #region chains
 // A dashboard opens the same file read-only: no migrations, no writes, tenant filters in the query.
 const view = sqlite(DB, { readonly: true });
-console.log(await view.receipts?.chains?.()); // [ 'acme', 'globex' ]
+console.log(`chains: ${(await view.receipts?.chains?.())?.join(", ")}`); // chains: acme, globex
 
 for (const tenant of ["acme", "globex"]) {
   const chain: Receipt[] = [];
   for await (const r of view.receipts?.read({ chain: tenant }) ?? []) chain.push(r);
   const result = await verifyReceipts(chain); // each chain verifies alone
-  console.log(tenant, result.ok, chain.length); // acme true 10, globex true 1
+  console.log(`${tenant} chain: ${chain.length} entries, verified: ${result.ok}`); // acme chain: 10 entries, verified: true
 }
 // #endregion
 assert.deepEqual(await view.receipts?.chains?.(), ["acme", "globex"]);

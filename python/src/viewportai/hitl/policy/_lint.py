@@ -1,4 +1,4 @@
-"""``viewport-hitl check`` lint (DESIGN 3.7). Schema errors never get here: they are ``PolicyError`` at load."""
+"""``viewport-hitl check`` lint. Schema errors never get here: they are ``PolicyError`` at load."""
 
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ def lint_policy(
                 )
             )
 
-    # R6: a rule-level quorum routed to an approver on a webhook channel is the same impossible quorum.
+    # A rule-level quorum routed to an approver on a webhook channel is the same impossible quorum.
     def kind_of(channel: str | None) -> str | None:
         if channel is None:
             return None

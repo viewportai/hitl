@@ -1,4 +1,4 @@
-"""What a channel renders for one requirement of an approval (DESIGN 6)."""
+"""What a channel renders for one requirement of an approval."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class ApprovalRequest(BaseModel):
     """Its resolved destination (``to:``)."""
     edits: bool
     redacted: bool = False
-    """The ``redact`` hook changed the args shown here (Console H6). Never offer edits unless ``edits``."""
+    """The ``redact`` hook changed the args shown here. Never offer edits unless ``edits``."""
     answers: tuple[Literal["approve", "deny"], ...] = ("approve", "deny")
     links: Mapping[str, str] | None = None
     """Signed response links by answer, when a ``web`` channel is configured."""

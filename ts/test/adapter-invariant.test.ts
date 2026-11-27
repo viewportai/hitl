@@ -1,5 +1,5 @@
 /**
- * Adapter conformance invariant (reviews H6-2, H6-3). Shared in spirit with python/tests/test_adapter_invariant.py.
+ * Adapter conformance invariant. Shared in spirit with python/tests/test_adapter_invariant.py.
  *
  * FIXTURE (same shape in both languages):
  *   tool      "pay" (Claude MCP: "mcp__shop__pay"), input
@@ -7,7 +7,7 @@
  *   policy    ask "pay" when amount > 50, approver "finance" on the "inbox" channel
  *   approved  A = { card: { number: "4111111111111111", holder: "Dana" }, amount: 900, memo: "rent" }
  *   checks    1. the delivered request and the persisted approval show card.number masked (the adapter passed the
- *                tool's JSON schema to authorize: H6-2)
+ *                tool's JSON schema to authorize)
  *             2. after approval, each mutation of the call is refused and the tool does not run:
  *                scalar (amount 901), secret (card.number swapped), nested (card replaced)
  *             3. the approved call runs once, with args whose JCS equals JCS(A) (what the gate digested and the human
@@ -598,7 +598,7 @@ describe("adapter conformance invariant: run loops, built-in tools, hosted MCP",
   });
 });
 
-/** Every exported entry point of every adapter: a fixture, or a reason it is not an execution path (M7-2). */
+/** Every exported entry point of every adapter: a fixture, or a reason it is not an execution path. */
 const ENTRY_POINTS: Record<string, Record<string, string | { helper: string } | { outOfScope: string }>> = {
   "ai-sdk": {
     approval: "ai-sdk",
@@ -614,7 +614,7 @@ const ENTRY_POINTS: Record<string, Record<string, string | { helper: string } | 
         "hosted MCP runs on OpenAI's server with the arguments OpenAI holds; the fixture 'openai-agents onApproval (hosted MCP)' asserts it approves only approved arguments, once",
     },
     isSuspended: { helper: "narrows a run result" },
-    preparedApi: { helper: "the SDK's internal parser API, tested in 'openai-agents internal parser API (H6-3)'" },
+    preparedApi: { helper: "the SDK's internal parser API, tested in 'openai-agents internal parser API'" },
   },
   "claude-agent-sdk": {
     hooks: "claude-agent-sdk hooks on built-in tools",
@@ -639,7 +639,7 @@ const FIXTURES = new Set([
   "openai-agents onApproval (hosted MCP)",
 ]);
 
-describe("adapter entry points (CI check, M7-2)", () => {
+describe("adapter entry points (CI check)", () => {
   const modules: Record<string, Record<string, unknown>> = {
     "ai-sdk": aiSdkModule,
     "openai-agents": openaiModule,
@@ -660,10 +660,13 @@ describe("adapter entry points (CI check, M7-2)", () => {
   });
 });
 
-describe("openai-agents internal parser API (H6-3)", () => {
+describe("openai-agents internal parser API", () => {
   it("is present and binds a registered tool: fails loudly when the SDK changes it", async () => {
     const { preparedApi } = await import("../src/openai-agents/index.js");
-    expect(preparedApi, "@openai/agents-core/utils/internal changed: re-check H6-3 binding").not.toBeNull();
+    expect(
+      preparedApi,
+      "@openai/agents-core/utils/internal changed: re-check how the adapter binds the executed args",
+    ).not.toBeNull();
     const t = oaTool({
       name: "t",
       description: "t",
@@ -704,9 +707,10 @@ describe("adapter coverage (CI check)", () => {
     "./package.json",
     "./schemas/*",
     "./testing",
+    "./vitest",
     "./sqlite",
     "./postgres",
-    "./cli",
+    "./terminal",
     "./slack",
     "./webhook",
     "./web",

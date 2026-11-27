@@ -108,7 +108,7 @@ async def main() -> None:
     # Re-checks approvals in the store:
     done = await hitl.openai_agents.resume(agent, saved, gate=gate, wait=False, scope=SCOPE)
     assert not isinstance(done, hitl.openai_agents.Suspended)
-    print(done.final_output)  # Refund sent.
+    print(f"agent: {done.final_output}")  # agent: Refund sent.
     # endregion
     assert done.final_output == "Refund sent."
     assert refunded == [{"order_id": "A-1002", "amount": 900}]

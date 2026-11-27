@@ -1,4 +1,4 @@
-"""Review H6-4: messages about values that are masked in this action (declared secrets and heuristically masked
+"""Messages about values that are masked in this action (declared secrets and heuristically masked
 values) never embed the value. Failure lines for such paths are rebuilt from the structured MatchFailure (path,
 operator, status) and the value's type, not by string replacement."""
 
@@ -139,7 +139,7 @@ _PROBE_KEY: Final = "viewport-hitl-redaction-probe-00000000000"
 def masked_for_action(
     action: Action, secret_paths: Sequence[str], schemas: Sequence[Mapping[str, Any]] = ()
 ) -> Masked | None:
-    """The paths the default redaction masks in this action (M7-1): input schema secrets, the policy's ``secrets:``
+    """The paths the default redaction masks in this action: input schema secrets, the policy's ``secrets:``
     paths and the default rules. The policy engine uses it when the caller (the gate) does not say, so ``explain`` and
     ``test`` never print a declared secret either."""
     from ..redact import redact_secrets, redaction_marker

@@ -67,7 +67,7 @@ describe("declared secrets: the redaction guarantee", () => {
 import { z } from "zod";
 import { maskDeclared } from "../src/redact-declared.js";
 
-describe("schema walker on a zod-generated schema (review H6-1)", () => {
+describe("schema walker on a zod-generated schema", () => {
   it("masks declared fields through nested objects, optionals, records and arrays", () => {
     const Card = z.object({ number: z.string().meta({ "x-viewport-secret": true }), holder: z.string() });
     const schema = z.toJSONSchema(
@@ -100,7 +100,7 @@ describe("schema walker on a zod-generated schema (review H6-1)", () => {
   });
 });
 
-describe("secretsSchema (review H6-2)", () => {
+describe("secretsSchema", () => {
   it("masks declared secrets from both inputSchema and secretsSchema, and secretsSchema never validates", async () => {
     const ch = inbox();
     const { gate, store } = testGate(

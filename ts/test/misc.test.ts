@@ -133,7 +133,7 @@ tests:
   - { action: { tool: pay, args: { nothere: 5 } }, expect: { effect: ask, approvers: [someone] } }
 `);
     const lint = lintPolicy(p, {
-      channels: ["cli"],
+      channels: ["terminal"],
       tools: [{ name: "pay", input_schema: { properties: { amount: {} } } }, { name: "zzz" }],
     }).map((f) => f.code);
     expect(lint).toEqual(
@@ -235,7 +235,7 @@ describe("policy issue hints", () => {
     };
     const lines = [
       ...issuesOf({ rules: { r: { allow: "x" } }, rsk: [] }),
-      ...issuesOf({ rules: { r: { ask: "x", approver: "finanse" } }, approvers: { finance: { channel: "cli" } } }),
+      ...issuesOf({ rules: { r: { ask: "x", approver: "finanse" } }, approvers: { finance: { channel: "terminal" } } }),
     ].map((i) => formatIssue(i));
     expect(lines).toHaveLength(2);
     for (const l of lines) expect(l.match(/Did you mean/g) ?? []).toHaveLength(1);

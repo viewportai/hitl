@@ -20,7 +20,7 @@ export interface InvariantFacts {
   self?: "allowed" | "approved";
   /** Id of the guarded `tool_call` event (the gate's `toolCallId`), for approvals correlated by `tool_call_id`. */
   toolCallId?: string;
-  /** Scope kinds whose history was lost (R4): their after, not_after and limit invariants deny. */
+  /** Scope kinds whose history was lost: their after, not_after and limit invariants deny. */
   tainted?: readonly InvariantScope[];
 }
 
@@ -32,7 +32,7 @@ export interface InvariantResult {
   why: string;
 }
 
-/** The reason prefix of a denial because invariant history was lost (R4). */
+/** The reason prefix of a denial because invariant history was lost. */
 export const HISTORY_UNAVAILABLE = "hitl.history_unavailable";
 
 /** The event document an Action is matched as (a `tool_call` event). */
@@ -121,7 +121,7 @@ export function checkInvariants(
           },
         ]
       : [];
-    // F3: a write-ahead entry whose effect has not settled may or may not have happened: it counts for not_after
+    // A write-ahead entry whose effect has not settled may or may not have happened: it counts for not_after
     // (conservative) but never satisfies an after precondition.
     const seen = inv.kind === "after" ? history.filter((e) => e.pending !== true) : history;
     const found = [...seen, ...self].some(

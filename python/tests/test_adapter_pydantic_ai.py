@@ -342,7 +342,7 @@ async def test_results_can_wait_for_decisions(world: World) -> None:
 
 
 async def test_a_scope_or_an_action_hook_is_required(world: World) -> None:
-    """Review M4: tool call ids come from the client, so approvals are keyed by a scope the host owns."""
+    """Tool call ids come from the client, so approvals are keyed by a scope the host owns."""
     with pytest.raises(hitl.HitlError) as e:
         pai.toolset(world.gate, world.tools())
     assert e.value.code == "hitl.scope_required"

@@ -1,4 +1,4 @@
-"""The approval lifecycle (DESIGN 4): pure transitions, grants and channel requests."""
+"""The approval lifecycle: pure transitions, grants and channel requests."""
 
 from ._grants import DEFAULT_GRANT_TTL, grant_from, scope_key, scope_keys
 from ._lifecycle import (

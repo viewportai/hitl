@@ -1,4 +1,4 @@
-"""Pure policy evaluation (DESIGN 3.3, 3.6): every rule is evaluated, the most restrictive applied effect wins, and
+"""Pure policy evaluation: every rule is evaluated, the most restrictive applied effect wins, and
 anything undecidable fails closed. No IO: facts (limit usage, grants) are an argument. The twin of
 ``ts/src/policy/evaluate.ts``; decisions, traces and reasons are pinned by ``spec/conformance/policy-eval``."""
 
@@ -76,7 +76,7 @@ class RuleTrace:
 
 @dataclass(frozen=True, slots=True)
 class Decision:
-    """The pure output of policy evaluation (DESIGN 2.2). A value, never an exception."""
+    """The pure output of policy evaluation. A value, never an exception."""
 
     effect: Effect
     rules: tuple[str, ...]
@@ -92,7 +92,7 @@ class Decision:
     on_timeout: OnTimeout = "deny"
     trace: tuple[RuleTrace, ...] = field(default=(), repr=False)
     edits_redacted: bool = False
-    """Every applied ask rule says ``edits: redacted``: edits stay allowed over redacted args (Console H6)."""
+    """Every applied ask rule says ``edits: redacted``: edits stay allowed over redacted args."""
 
     @property
     def allowed(self) -> bool:
@@ -355,13 +355,13 @@ def evaluate_policy(
         on_timeout = "allow" if on_timeouts and all(o == "allow" for o in on_timeouts) else "deny"
 
         # Grants turn ask into allow, never deny into anything, never bypass a limit, and only cover the
-        # requirements the remembered approval itself satisfied (H1): every {rule, approver} of this decision must be
+        # requirements the remembered approval itself satisfied: every {rule, approver} of this decision must be
         # in the grant.
         grantable = all(r.grants for r in asks)
         if not limited and grantable and facts.grants:
 
             def covers(g: Grant) -> bool:
-                # N1: only quorum-1 requirements are grantable; a pair granted at quorum 1 no longer applies once the
+                # Only quorum-1 requirements are grantable; a pair granted at quorum 1 no longer applies once the
                 # policy raises that requirement's quorum.
                 have = {(h.rule, h.approver) for h in g.requirements or () if h.quorum == 1}
                 return g.requirements is not None and all(
@@ -497,7 +497,7 @@ def apply_invariants(
 
 
 def merge_requirements(items: Sequence[Requirement]) -> list[Requirement]:
-    """One requirement per approver (H2): rules that route to the same approver merge (max quorum, every rule
+    """One requirement per approver: rules that route to the same approver merge (max quorum, every rule
     listed), in first-appearance order. A single review then counts toward exactly one requirement."""
     order: list[str] = []
     merged: dict[str, tuple[Requirement, list[str], int]] = {}

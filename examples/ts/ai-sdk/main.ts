@@ -93,7 +93,7 @@ const second = await generateText({
   messages: next,
   ...gated,
 });
-console.log(second.text); // Refund sent.
+console.log(`agent: ${second.text}`); // agent: Refund sent.
 // #endregion
 assert.equal(second.text, "Refund sent.");
 assert.deepEqual(refunded, [{ order_id: "A-1002", amount: 900 }]);

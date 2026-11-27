@@ -116,7 +116,7 @@ describe("claude-agent-sdk hooks", () => {
   it("builds PreToolUse with an anchored matcher from `only`, a timeout and onFailure block", () => {
     const { gate } = setup();
     const h = hooks(gate, { only: "mcp__payments__*" });
-    // The finance approver waits up to 4h: the hook outlives it by 30 s (review M5).
+    // The finance approver waits up to 4h: the hook outlives it by 30 s.
     expect(h.PreToolUse?.[0]).toMatchObject({
       matcher: "^(?:mcp__payments__.*)$",
       timeout: 14_430,
@@ -167,7 +167,7 @@ describe("claude-agent-sdk hooks", () => {
     await until(() => ch.requests.length === 1);
     await gate.respond((ch.requests[0] as ApprovalRequest).approval_id, approve({ by: "inbox:dana" }));
     expect(await p).toMatchObject({ permissionDecision: "allow", updatedInput: { command: "ls" } });
-    // A re-fired hook before the call settled holds a derived key: refused while the lease is live (C1).
+    // A re-fired hook before the call settled holds a derived key: refused while the lease is live.
     expect(await pre(h, preInput("Bash", { command: "ls" }, "t1"))).toMatchObject({
       permissionDecision: "deny",
       permissionDecisionReason: "This call is already executing elsewhere; retry after it settles",
@@ -396,7 +396,7 @@ describe("claude-agent-sdk resumer", () => {
   });
 });
 
-describe("claude-agent-sdk hook timeout (review N8)", () => {
+describe("claude-agent-sdk hook timeout", () => {
   it("denies with hitl.hook_timeout 10 s before the registered timeout, on the gate's clock", async () => {
     const { gate, ch, clock } = setup();
     const h = hooks(gate, { timeout: 60 });
@@ -412,7 +412,7 @@ describe("claude-agent-sdk hook timeout (review N8)", () => {
   });
 });
 
-describe("claude-agent-sdk tickets carry their session (review round 4)", () => {
+describe("claude-agent-sdk tickets carry their session", () => {
   it("identical calls from two sessions are refused by an unbound server", async () => {
     const { gate } = setup();
     const { ran, run } = refundServer(gate);
@@ -455,7 +455,7 @@ describe("claude-agent-sdk tickets carry their session (review round 4)", () => 
   });
 });
 
-describe("claude-agent-sdk bound servers (review round 5)", () => {
+describe("claude-agent-sdk bound servers", () => {
   it("a bound server never takes a session-less ticket", async () => {
     const { gate } = setup();
     const { ran, wrapped: w } = refundServer(gate);

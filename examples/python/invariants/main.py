@@ -70,7 +70,8 @@ async def refusal(call: Awaitable[Any]) -> hitl.ActionDenied:
 async def main() -> None:
     # region consent
     early = await refusal(send_sms.tool.execute({"customer_id": "C-1", "text": "Your table is booked"}, turn()))
-    print(early.message)  # Invariant "no sms without consent" would be violated: no matching earlier event
+    print(f"text before consent: {early.message}")
+    # text before consent: Invariant "no sms without consent" would be violated: no matching earlier event
 
     await record_consent.tool.execute({"customer_id": "C-1"}, turn())
     await send_sms.tool.execute({"customer_id": "C-1", "text": "Your table is booked"}, turn())  # now it runs
@@ -104,8 +105,8 @@ async def main() -> None:
     await ran.succeeded()
 
     second = await gate.authorize(refund("call_r2"), wait=False)  # a second refund call
-    print(first.status, ran.status, second.status, second.decision.rules)
-    # pending approved pending ('invariant:every refund approved by a person',)
+    print(f"refund call_r1: {first.status}, then {ran.status}; refund call_r2: {second.status}")
+    # refund call_r1: pending, then approved; refund call_r2: pending
     # endregion
     assert (first.status, ran.status, second.status) == ("pending", "approved", "pending")
     assert second.decision.rules == ("invariant:every refund approved by a person",)

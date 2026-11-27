@@ -1,5 +1,5 @@
 /**
- * `@viewportai/hitl/console`: approvals answered in Viewport Console (Console requests H4, H5, H7).
+ * `@viewportai/hitl/console`: approvals answered in Viewport Console.
  *
  * One setting, `VIEWPORT_HITL_CONSOLE_URL=<scheme>://<source_id>:<delivery_secret>@<host>[/<base>]?k=<public key>`:
  * - Deliveries (`approval.requested`, `approval.decided`) are POSTed to `<base>/hooks/hitl/<source_id>`, signed per
@@ -8,7 +8,7 @@
  *   Ed25519 key that never leaves Console (`v1a,`); the gate holds only the public key, so a reader of the app's env
  *   can deliver requests but cannot forge answers. `by` is forced into `console:<user>`, every message has a checked
  *   `type`, and the review id is `console:<webhook-id>`, so a replay is a duplicate.
- * - Status pull both ways (H7): the gate asks Console (`GET .../approvals/<id>`, HMAC-signed; the answer must be
+ * - Status pull both ways: the gate asks Console (`GET .../approvals/<id>`, HMAC-signed; the answer must be
  *   Ed25519-signed), and Console asks the gate (Ed25519-signed; the answer is HMAC-signed).
  *
  * Explicit options win over the environment; `VIEWPORT_HITL_CONSOLE_PUBLIC_KEY` and the URL's `k` must agree.

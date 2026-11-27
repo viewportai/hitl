@@ -151,7 +151,7 @@ async def main() -> None:
     # Anyone who sees the gate's requests (a log, a proxy) holds the outbound secret. It cannot sign an answer.
     outbound = standard_webhook_headers(OUTBOUND_SECRET, "msg_outbound", int(clock.now() // 1000), forged_body)
     replayed_secret = await webhooks.handle("POST", "/hitl/compliance", outbound, forged_body)
-    print(replayed_secret.status)  # 401
+    print(f"answer signed with the outbound secret: HTTP {replayed_secret.status}")  # ...: HTTP 401
     # endregion
     assert replayed_secret.status == 401
 
@@ -167,7 +167,8 @@ async def main() -> None:
     )
     signed = standard_webhook_headers(INBOUND_SECRET, "msg_compliance_1", int(clock.now() // 1000), answer)
     reply = await webhooks.handle("POST", "/hitl/compliance", signed, answer)
-    print(reply.status, reply.body)  # 200 {"status": "accepted", "approval_status": "approved"}
+    print(f"compliance answer: HTTP {reply.status}, {json.loads(reply.body)['approval_status']}")
+    # compliance answer: HTTP 200, approved
     # endregion
     assert json.loads(reply.body) == {"status": "accepted", "approval_status": "approved"}
     replay = await webhooks.handle("POST", "/hitl/compliance", signed, answer)

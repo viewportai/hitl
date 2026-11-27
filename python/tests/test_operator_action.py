@@ -1,4 +1,4 @@
-"""operator_action receipts (Console H1)."""
+"""operator_action receipts."""
 
 from __future__ import annotations
 

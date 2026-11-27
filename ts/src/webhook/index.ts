@@ -78,7 +78,7 @@ export function webhook(options: WebhookOptions = {}): Channel {
       if (!check.ok) return { ok: false, status: 401, code: check.code, reason: check.reason };
       return { ok: true, request: req };
     },
-    // Status reads (Console H7): signed like reviews (inbound secret) over `GET approvals/<id>`; the answer is
+    // Status reads: signed like reviews (inbound secret) over `GET approvals/<id>`; the answer is
     // signed with the outbound secret, so the reader knows it came from this gate.
     async verifyStatus(req, approvalId, at) {
       const check = await verifyStandardWebhook(

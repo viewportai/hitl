@@ -5,6 +5,7 @@ handler exactly as the SDK would, in the order it would."""
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import Any
 
@@ -99,18 +100,20 @@ async def main() -> None:
     await gate.respond(request.approval_id, hitl.approve(by="desk:dana", digest=request.digest))
 
     out = (await decision)["hookSpecificOutput"]
-    print(out["permissionDecision"], out["updatedInput"])  # allow {'amount': 900, 'order_id': 'A-1002'}
+    print(f"hook decision: {out['permissionDecision']}, input {json.dumps(out['updatedInput'])}")
+    # hook decision: allow, input {"amount": 900, "order_id": "A-1002"}
     # endregion
     assert out["permissionDecision"] == "allow"
 
     # region handler
     # The SDK runs the MCP tool with updatedInput; the wrapper checks it is the approved call and consumes the approval.
     result = await handler(out["updatedInput"])
-    print(result["content"][0]["text"])  # Refunded $900 on A-1002
+    print(f"tool ran: {result['content'][0]['text']}")  # tool ran: Refunded $900 on A-1002
 
     # Args changed between the hook and the handler are refused, and the refund never runs.
     swapped = await handler({"order_id": "A-1002", "amount": 9000})
-    print(swapped["is_error"], swapped["content"][0]["text"])  # True Not approved: ...
+    print(f"swapped args: {swapped['content'][0]['text']}")
+    # swapped args: Not approved: the call differs from what was approved
     # endregion
     assert refunded == [{"order_id": "A-1002", "amount": 900}]
     assert swapped["is_error"] is True

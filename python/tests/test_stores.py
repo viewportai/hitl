@@ -9,8 +9,8 @@ import pytest
 
 from viewportai import hitl
 from viewportai.hitl import Conflict
+from viewportai.hitl._sqlite import SqliteStore
 from viewportai.hitl._sync import run_sync
-from viewportai.hitl.sqlite import SqliteStore
 from viewportai.hitl.testing import sample_approval, store_contract
 
 if TYPE_CHECKING:
@@ -33,7 +33,7 @@ async def test_sqlite_in_memory_contract() -> None:
 
 @pytest.mark.skipif(DSN is None, reason="VIEWPORT_HITL_TEST_POSTGRES_DSN is not set")
 async def test_postgres_store_contract() -> None:
-    from viewportai.hitl.postgres import PostgresStore
+    from viewportai.hitl._postgres import PostgresStore
 
     prefix = f"hitl_t{time.time_ns() % 10**9}_"
 
@@ -90,9 +90,24 @@ def test_sqlite_reservations_across_threads(tmp_path: Path) -> None:
     assert sum(oks) == 5
 
 
-def test_callable_module() -> None:
-    import viewportai.hitl.sqlite as mod
+def test_root_factories_are_plain_functions_and_their_classes_are_exported() -> None:
+    """``hitl.postgres(dsn)``, ``hitl.sqlite(path)`` and the channel factories are ordinary functions at the package
+    root (no callable modules), next to the classes they return."""
+    import inspect
 
-    store = hitl.sqlite(":memory:")
-    assert isinstance(store, mod.SqliteStore)
-    assert isinstance(mod(":memory:"), mod.SqliteStore)  # pyright: ignore[reportCallIssue]  # the module is callable at runtime
+    pairs = {
+        "sqlite": "SqliteStore",
+        "postgres": "PostgresStore",
+        "slack": "SlackChannel",
+        "webhook": "WebhookChannel",
+        "web": "WebChannel",
+        "console": "ConsoleChannel",
+        "terminal": "TerminalChannel",
+    }
+    for factory, cls in pairs.items():
+        fn = getattr(hitl, factory)
+        assert inspect.isfunction(fn), f"hitl.{factory} is {type(fn).__name__}, not a function"
+        assert inspect.isclass(getattr(hitl, cls)), f"hitl.{cls} is not a class"
+        assert factory in hitl.__all__ and cls in hitl.__all__
+    assert isinstance(hitl.sqlite(":memory:"), hitl.SqliteStore)
+    assert isinstance(hitl.terminal(tty=True), hitl.TerminalChannel)

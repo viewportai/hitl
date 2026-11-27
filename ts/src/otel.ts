@@ -1,5 +1,5 @@
 /**
- * Optional OpenTelemetry (DESIGN 9.3): `@opentelemetry/api` when installed, a no-op otherwise. Never installs an SDK.
+ * Optional OpenTelemetry: `@opentelemetry/api` when installed, a no-op otherwise. Never installs an SDK.
  * Span names `viewport.hitl.gate` and `viewport.hitl.approval.wait`. Args are never attributes.
  */
 

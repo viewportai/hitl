@@ -54,8 +54,9 @@ async def main() -> None:
     acme_large = await gate.authorize(refund("acme", 900, "a2"), wait=False)  # pending: Acme finance
     globex = await gate.authorize(refund("globex", 20, "g1"))  # denied by Globex's policy
 
-    print(acme_small.status, acme_large.status, globex.status)  # allowed pending denied
-    print(desk.requests[0].tenant)  # acme: channels see the tenant
+    print(f"acme $20: {acme_small.status}, acme $900: {acme_large.status}, globex $20: {globex.status}")
+    # acme $20: allowed, acme $900: pending, globex $20: denied
+    print(f"request for tenant: {desk.requests[0].tenant}")  # request for tenant: acme
     # endregion
     assert (acme_small.status, acme_large.status, globex.status) == ("allowed", "pending", "denied")
     assert globex.message == "Globex refunds go through billing, not the agent"
@@ -74,12 +75,12 @@ async def main() -> None:
     # A dashboard opens the same file read-only: no migrations, no writes, tenant filters in the query.
     view = hitl.sqlite(DB, readonly=True)
     assert view.receipts is not None
-    print(await view.receipts.chains())  # ['acme', 'globex']
+    print(f"chains: {await view.receipts.chains()}")  # chains: ['acme', 'globex']
 
     for tenant in ("acme", "globex"):
         chain = [r async for r in view.receipts.read(chain=tenant)]
         result = await hitl.verify_receipts(chain)  # each chain verifies alone
-        print(tenant, result.ok, len(chain))  # acme True 10, globex True 1
+        print(f"{tenant} chain: {len(chain)} entries, verified: {result.ok}")  # acme chain: 10 entries, verified: True
     # endregion
     assert await view.receipts.chains() == ["acme", "globex"]
     acme_chain = [r async for r in view.receipts.read(chain="acme")]

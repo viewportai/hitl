@@ -246,8 +246,8 @@ export interface EvaluateOptions {
   /** Timeouts and quorum defaults from approver specs and the gate. */
   defaultTimeoutMs?: number;
   /**
-   * Paths masked in this action (H6-4): their values never appear in reasons or traces. Omitted, `Policy.evaluate`
-   * derives them from the policy's `secrets:`, `inputSchema` and the default rules (M7-1); `null` masks nothing
+   * Paths masked in this action: their values never appear in reasons or traces. Omitted, `Policy.evaluate`
+   * derives them from the policy's `secrets:`, `inputSchema` and the default rules; `null` masks nothing
    * (`redact: false`).
    */
   masked?: Masked | null;
@@ -325,7 +325,7 @@ export function evaluatePolicy(
     onTimeout = onTimeouts.length > 0 && onTimeouts.every((o) => o === "allow") ? "allow" : "deny";
 
     // Grants turn ask into allow, never deny into anything, never bypass a limit, and only cover the requirements
-    // the remembered approval itself satisfied (H1): every {rule, approver} of this decision must be in the grant.
+    // the remembered approval itself satisfied: every {rule, approver} of this decision must be in the grant.
     const grantable = asks.every((r) => r.grants !== false);
     if (limited.length === 0 && grantable && facts.grants) {
       const grant = facts.grants.find(
@@ -334,7 +334,7 @@ export function evaluatePolicy(
           g.tool === action.tool &&
           (g.match === "tool" || (facts.actionDigest !== undefined && g.action_digest === facts.actionDigest)) &&
           Array.isArray(g.requirements) &&
-          // N1: only quorum-1 requirements are grantable; a pair granted at quorum 1 no longer applies once the
+          // Only quorum-1 requirements are grantable; a pair granted at quorum 1 no longer applies once the
           // policy raises that requirement's quorum.
           requirements.every(
             (q) =>
@@ -382,7 +382,7 @@ export function evaluatePolicy(
 }
 
 /**
- * One requirement per approver (H2): rules that route to the same approver merge (max quorum, every rule listed), in
+ * One requirement per approver: rules that route to the same approver merge (max quorum, every rule listed), in
  * first-appearance order. A single review then counts toward exactly one requirement.
  */
 export function mergeRequirements(list: readonly Requirement[]): Requirement[] {

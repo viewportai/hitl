@@ -26,7 +26,7 @@ const schemaCache = new WeakMap<object, ReturnType<typeof compileMatcher> | null
 
 /**
  * Validate args against a tool's JSON Schema with core's `json_schema` matcher. Returns the problem, one line per
- * failure with paths over the action (`args.card`); lines about masked values are rebuilt without the value (H6-4).
+ * failure with paths over the action (`args.card`); lines about masked values are rebuilt without the value.
  */
 export function validateArgs(schema: Record<string, unknown>, args: unknown, masked?: Masked): string | null {
   let m = schemaCache.get(schema);

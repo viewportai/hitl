@@ -33,7 +33,7 @@ export type ReviewOutcome =
 
 /**
  * The channel a reviewer identity was authenticated by. Receivers namespace who answered: `slack:U01`,
- * `console:dana`, `cli:dana@host`, and `webhook:<channel name>:<sender's by>` (a shared secret authenticates the
+ * `console:dana`, `terminal:dana@host`, and `webhook:<channel name>:<sender's by>` (a shared secret authenticates the
  * channel, never a person on another channel). For a webhook id the channel is its second segment; otherwise the
  * namespace. Empty when the id has no namespace.
  */
@@ -88,7 +88,7 @@ type AssignContext = Pick<ReviewContext, "approvers" | "defaultChannel" | "codeA
 
 /**
  * The person a review counts as: the resolved identity, else `by`. Every review through one shared-secret webhook
- * channel (`webhook:<channel>:<by>`) is the same person, `webhook:<channel>` (N6): the secret authenticates the
+ * channel (`webhook:<channel>:<by>`) is the same person, `webhook:<channel>`: the secret authenticates the
  * channel, never a person.
  */
 export const personOf = (r: Review): string => {
@@ -111,7 +111,7 @@ export function assignReviews(
   const approvals = approval.reviews.filter(
     (r) => r.answer === "approve" && (r.digest === target || r.edit_digest === target),
   );
-  // N5: maximum bipartite matching of people to requirement slots (quorum slots per requirement), so an early
+  // Maximum bipartite matching of people to requirement slots (quorum slots per requirement), so an early
   // review never blocks a later complete assignment. Deterministic: people in arrival order (their first approving
   // review), requirements in decision order, augmenting paths tried in that order. Trusted resume payloads are the
   // host's own decision and fill a slot in every requirement.

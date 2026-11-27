@@ -147,7 +147,7 @@ export async function verifyStandardWebhook(
 }
 
 /**
- * What a status read signs instead of a body (Console H7): `GET approvals/<approval_id>`. Binding the approval id
+ * What a status read signs instead of a body: `GET approvals/<approval_id>`. Binding the approval id
  * means a captured signature cannot read another approval.
  */
 export const statusRequestPayload = (approvalId: string): string => `GET approvals/${approvalId}`;

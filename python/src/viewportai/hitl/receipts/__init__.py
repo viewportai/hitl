@@ -1,4 +1,4 @@
-"""Receipts (DESIGN 9.1): seal, append, verify."""
+"""Receipts: seal, append, verify."""
 
 from ._chain import (
     ChainHead,

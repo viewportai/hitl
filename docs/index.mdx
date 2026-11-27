@@ -41,7 +41,8 @@ call is denied with `hitl.no_approver`.
   wins, so order never matters and a broad allow can never mask a narrow deny.
 - **Approvals bound to what runs.** An approval covers one exact action (a canonical digest of tool, arguments,
   actor and the context the policy reads). Different arguments need a new approval. Each approval runs once.
-- **Fails closed.** Errors, timeouts, unknown results, store failures and missing approvers all deny.
+- **Fails closed.** Errors, unknown results, store failures and missing approvers deny; an approval that times out
+  denies unless a rule opts into `on_timeout: allow`.
 - **Native to each agent framework.** LangGraph interrupts, Claude Agent SDK hooks, OpenAI Agents SDK
   interruptions and Vercel AI SDK tool approvals, with an execution-time check behind each.
 - **Auditable.** Every decision, request, answer and execution is a hash-chained receipt you can verify offline.

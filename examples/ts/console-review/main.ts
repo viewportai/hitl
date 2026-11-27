@@ -94,7 +94,7 @@ assert.ok(delivery);
 const signed = await verifyStandardWebhook(DELIVERY_SECRET, new Headers(delivery.headers), delivery.body, clock.now());
 assert.ok(signed.ok); // HMAC, the delivery secret
 const request = JSON.parse(delivery.body).data;
-console.log(request.redacted, request.args.card); // true ****: Console never sees the card number
+console.log(`redacted: ${request.redacted}, card shown as ${request.args.card}`); // redacted: true, card shown as ****
 // #endregion
 assert.equal(delivery.url, "https://console.example/base/hooks/hitl/hsrc_1");
 
@@ -102,7 +102,7 @@ assert.equal(delivery.url, "https://console.example/base/hooks/hitl/hsrc_1");
 const answer = await fake.review(refund.id, refund.action_digest, "msg_review_1"); // signed with Console's key
 const reply = await webhooks(answer);
 const approved = await gate.get(refund.id);
-console.log(reply.status, approved?.status, approved?.decided_by); // 200 approved console:dana
+console.log(`review: HTTP ${reply.status}, ${approved?.status} by ${approved?.decided_by}`); // review: HTTP 200, approved by console:dana
 // #endregion
 assert.deepEqual([approved?.status, approved?.decided_by], ["approved", "console:dana"]);
 
@@ -121,7 +121,7 @@ const forged = await webhooks(
     body: text,
   }),
 );
-console.log(forged.status); // 401
+console.log(`forged review: HTTP ${forged.status}`); // forged review: HTTP 401
 // #endregion
 assert.equal(forged.status, 401);
 assert.equal((await gate.get(second.id))?.status, "pending");
@@ -132,13 +132,13 @@ const edit = await fake.review(second.id, second.action_digest, "msg_edit", {
   edited_args: { order_id: "A-8", amount: 30 },
 });
 const refusedEdit = await (await webhooks(edit)).json();
-console.log(refusedEdit.status, refusedEdit.code); // rejected hitl.edits_redacted
+console.log(`refund edit: ${refusedEdit.status} (${refusedEdit.code})`); // refund edit: rejected (hitl.edits_redacted)
 // ...unless the rule opts in with `edits: redacted`, as card updates do.
 const card = await ask("update_card", { customer_id: "C-1", card: "4111111111111111", limit: 500 }, "call_3");
 const lowerLimit = { customer_id: "C-1", card: "4111111111111111", limit: 300 };
 const ok = await fake.review(card.id, card.action_digest, "msg_edit_card", { edited_args: lowerLimit });
 const accepted = await (await webhooks(ok)).json();
-console.log(accepted.status, accepted.approval_status); // accepted approved
+console.log(`card edit: ${accepted.status}, approval ${accepted.approval_status}`); // card edit: accepted, approval approved
 // #endregion
 assert.deepEqual([refusedEdit.status, refusedEdit.code], ["rejected", "hitl.edits_redacted"]);
 const cardAfter = await gate.get(card.id);
@@ -154,7 +154,7 @@ const read = await webhooks(
 );
 const readBody = await read.text();
 assert.ok((await verifyStandardWebhook(DELIVERY_SECRET, read.headers, readBody, clock.now())).ok);
-console.log(JSON.parse(readBody).data.status); // pending
+console.log(`status read by Console: ${JSON.parse(readBody).data.status}`); // status read by Console: pending
 // #endregion
 assert.ok(!readBody.includes("4111"));
 
@@ -164,7 +164,7 @@ assert.ok(!readBody.includes("4111"));
 fake.answers.set(second.id, [{ id: "msg_lost", answer: "approve", by: "dana", digest: second.action_digest }]);
 const pulled = await gate.sweep();
 const recovered = await gate.get(second.id);
-console.log(pulled, recovered?.status); // 1 approved
+console.log(`pulled from Console: ${pulled}, approval ${recovered?.status}`); // pulled from Console: 1, approval approved
 // #endregion
 assert.deepEqual([pulled, recovered?.status], [1, "approved"]);
 

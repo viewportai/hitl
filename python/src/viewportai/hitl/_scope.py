@@ -1,4 +1,4 @@
-"""The context-local fake scope (DESIGN 11), the same pattern as core's ambient sink: a ``ContextVar``. Inside a scope
+"""The context-local fake scope, the same pattern as core's ambient sink: a ``ContextVar``. Inside a scope
 every ``Gate`` keeps its own policy but answers through the script, a memory store and a FakeClock."""
 
 from __future__ import annotations

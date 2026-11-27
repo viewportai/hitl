@@ -1,4 +1,4 @@
-"""Store interfaces (DESIGN 8) as ``typing.Protocol``s with async methods. Every approval write is compare-and-set on
+"""Store interfaces as ``typing.Protocol``s with async methods. Every approval write is compare-and-set on
 ``version``; creation is idempotent by ``idempotency_key``; receipt appends are compare-and-set on the chain head.
 ``hitl.testing.store_contract`` is the public conformance suite for third-party stores."""
 
@@ -119,7 +119,7 @@ class WatchableStore(Protocol):
 
 @runtime_checkable
 class SecretStore(Protocol):
-    """Small named secrets (the redaction key, review R1). Optional for third-party stores; ``memory()``, ``sqlite()``
+    """Small named secrets (the redaction key). Optional for third-party stores; ``memory()``, ``sqlite()``
     and ``postgres()`` implement it."""
 
     async def get_secret(self, name: str) -> str | None: ...
@@ -143,7 +143,7 @@ class LimitStore(Protocol):
 
     async def commit(self, reservation_id: str, now: float, held: HeldReservation | None = None) -> None:
         """Make a reservation count for good. With ``held``, a reservation whose row is gone (cleaned after its TTL)
-        is written back as committed (M1: upsert by reservation id), so an executed effect is never forgotten.
+        is written back as committed (upsert by reservation id), so an executed effect is never forgotten.
         ``hold(reservation_id)`` (optional) keeps a reservation from expiring while its execution is unsettled."""
         ...
 
@@ -184,10 +184,10 @@ class HistoryEntry:
 class HistoryStore(Protocol):
     """Per-scope event history for ``after`` / ``not_after`` invariants, bounded by retention and a per-scope cap.
 
-    Optional (F3): ``update_history(id, event)`` replaces one entry's event in place (a write-ahead ``pending`` entry is
+    Optional: ``update_history(id, event)`` replaces one entry's event in place (a write-ahead ``pending`` entry is
     finalized at settle) and returns False when no entry has that id; without it the gate appends at settle instead.
 
-    Optional (R4): ``taint(scope, reason)`` marks a scope's history incomplete (an append was lost),
+    Optional: ``taint(scope, reason)`` marks a scope's history incomplete (an append was lost),
     ``tainted_scopes(scopes)`` returns which of these scopes are tainted, and ``clear_taint(scope)`` clears one (an
     operator action). The gate also keeps taints in process."""
 
@@ -212,21 +212,21 @@ class ExecutionSettled(NamedTuple):
     changed: bool
     """False when it was already settled (or, for a leased key, when the caller no longer owns it)."""
     reason: str | None = None
-    """``hitl.execution_lost`` when a stale holder tried to settle a leased key (N2)."""
+    """``hitl.execution_lost`` when a stale holder tried to settle a leased key."""
 
 
 def lease_live(e: Execution, by: float | None) -> bool:
-    """Is a non-re-entrant execution's lease still live at ``by``? (Sweep's settle re-check, R7.)"""
+    """Is a non-re-entrant execution's lease still live at ``by``? (Sweep's settle re-check.)"""
     return by is not None and e.reentrant is not True and e.lease_until is not None and e.lease_until > by
 
 
 class ExecutionStore(Protocol):
-    """Executions by key (DESIGN D1): put-if-absent at consume, compare-and-set at settle. Shared by every process on
+    """Executions by key: put-if-absent at consume, compare-and-set at settle. Shared by every process on
     the store."""
 
     async def put_execution(self, execution: Execution, *, lease_ms: float | None = None) -> ExecutionPut:
         """Insert unless the key exists. Returns the stored record and whether this call created it. With
-        ``lease_ms``, a store with its own clock (Postgres) sets ``lease_until`` from that clock (N3); others keep the
+        ``lease_ms``, a store with its own clock (Postgres) sets ``lease_until`` from that clock; others keep the
         value the gate computed. ``takeover_execution(key, expected_owner, owner, lease_ms, *, now, expired)``
         (optional) compare-and-sets the holder: only when ``consumed``, owned by ``expected_owner`` and, with
         ``expired``, past its lease (the store's clock where it has one, else ``now``); it sets
@@ -246,8 +246,8 @@ class ExecutionStore(Protocol):
         lease_expired_by: float | None = None,
     ) -> ExecutionSettled | None:
         """``consumed`` to ``settled``, once. ``changed`` is False when it was already settled, or when ``owner`` is
-        given and is not the execution's current owner (N2: a stale holder never settles the winner's execution).
-        ``lease_expired_by`` (sweep, R7): settle only if the lease has lapsed by this time (Postgres: its own clock) or
+        given and is not the execution's current owner (a stale holder never settles the winner's execution).
+        ``lease_expired_by`` (sweep): settle only if the lease has lapsed by this time (Postgres: its own clock) or
         the execution is a re-entrant host key, so a takeover between selecting and settling is never recorded
         unsettled.
         ``None`` when the key is unknown."""
@@ -260,14 +260,14 @@ class ExecutionStore(Protocol):
     async def due_executions(
         self, before_iso: str, limit: int, *, now: float | None = None
     ) -> builtins.list[Execution]:
-        """Unsettled executions consumed at or before ``before_iso`` whose lease has also run out (N9): ``lease_until``
+        """Unsettled executions consumed at or before ``before_iso`` whose lease has also run out: ``lease_until``
         absent or at or before ``now`` (Postgres: its own clock). A lease that is being renewed is never swept.
         Host-key (``reentrant``) executions are not leased and are due by ``consumed_at`` alone."""
         ...
 
 
 class ReceiptStore(Protocol):
-    """Append-only hash chains, one per tenant (FOUNDATIONS 12.2): a receipt with ``tenant`` goes on that tenant's
+    """Append-only hash chains, one per tenant: a receipt with ``tenant`` goes on that tenant's
     chain, one without on the default chain, so tenants never contend on one head. ``append`` is compare-and-set on
     the head of the receipt's chain. ``chains()`` (tenants with a chain, sorted) is optional."""
 

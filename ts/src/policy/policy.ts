@@ -131,7 +131,7 @@ export class Policy {
 
   /** Pure, synchronous evaluation with the facts given (no IO). */
   evaluate(action: Action, facts: Facts = {}, options0: EvaluateOptions = {}): Decision {
-    // M7-1: failure lines never print a value the redaction masks, whoever calls (gate, CLI explain, policy tests).
+    // Failure lines never print a value the redaction masks, whoever calls (gate, CLI explain, policy tests).
     const options: EvaluateOptions =
       options0.masked !== undefined
         ? options0
@@ -151,7 +151,7 @@ export class Policy {
       facts,
       options,
     );
-    // M2: a tenant overlay can only tighten. The base policy (its rules and its default) is evaluated on its own and the
+    // A tenant overlay can only tighten. The base policy (its rules and its default) is evaluated on its own and the
     // more restrictive outcome wins, so an overlay rule never turns the base default deny into an ask.
     if (action.tenant !== undefined && this.rules.some((r) => r.tenant === action.tenant)) {
       const merged = { ...this.merged, rules: this.merged.rules.filter((r) => r.tenant === undefined) };

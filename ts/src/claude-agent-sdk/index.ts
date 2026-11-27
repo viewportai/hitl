@@ -1,5 +1,5 @@
 /**
- * `@viewportai/hitl/claude-agent-sdk`: Claude Agent SDK (TypeScript) integration (DESIGN 7.3).
+ * `@viewportai/hitl/claude-agent-sdk`: Claude Agent SDK (TypeScript) integration.
  *
  * ```ts
  * const payments = createSdkMcpServer({ name: "payments", tools: tools(gate, [issueRefund], { server: "payments" }) });
@@ -64,7 +64,7 @@ export interface HooksOptions {
   mode?: "wait" | "suspend";
   /**
    * Hook timeout in seconds, passed to the SDK's matcher. Default: the longest approval timeout the gate's policy can
-   * produce, plus 30 s, so a waiting hook outlives every approval it waits for (M5). The SDK's own default is 600 s;
+   * produce, plus 30 s, so a waiting hook outlives every approval it waits for. The SDK's own default is 600 s;
    * we have not verified an upper cap or what the SDK does with a callback that times out, so keep approval timeouts
    * within what your runtime allows and prefer `mode: "suspend"` for long approvals.
    */
@@ -93,15 +93,15 @@ interface State {
   readonly tickets: Map<string, Ticket[]>;
   /** Consumed authorizations waiting for PostToolUse / PostToolUseFailure, by tool use id. */
   readonly unsettled: Map<string, Authorization>;
-  /** Lease renewals of consumed calls, stopped when PostToolUse settles them (N2). */
+  /** Lease renewals of consumed calls, stopped when PostToolUse settles them. */
   readonly renewing: Map<string, () => void>;
   /** PreToolUse callbacks in flight, by session: several at once means `defer` would be ignored. */
   readonly inflight: Map<string, number>;
   /** Tool-name filters of the `hooks()` built for this gate: a covered call always passes PreToolUse first. */
   readonly covers: ((name: string) => boolean)[];
-  /** JSON Schemas of the wrapped MCP tools, by full name, for `authorize` / `redeem` (H6-2: declared secrets). */
+  /** JSON Schemas of the wrapped MCP tools, by full name, for `authorize` / `redeem` (declared secrets). */
   readonly schemas: Map<string, JsonSchema>;
-  /** Validators of the wrapped MCP tools: the hook gates the args the handler will receive (H6-3). */
+  /** Validators of the wrapped MCP tools: the hook gates the args the handler will receive. */
   readonly parsers: Map<string, ParseArgs>;
 }
 
@@ -243,7 +243,7 @@ export function defaultHookTimeoutS(gate: Gate): number {
   return Math.ceil(Math.max(...all) / 1000) + 30;
 }
 
-/** Per call (N8): the longest approval wait the tenant's current policy allows, plus the margin, in seconds. */
+/** Per call: the longest approval wait the tenant's current policy allows, plus the margin, in seconds. */
 async function hookTimeoutFor(gate: Gate, tenant: string | undefined): Promise<number> {
   let policy: Gate["policy"];
   try {
@@ -274,7 +274,7 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
     const toolUseId = input.tool_use_id ?? toolUseID;
     if (typeof toolUseId !== "string" || toolUseId.length === 0)
       return deny("Not approved: the call has no tool use id");
-    // H6-3: for a wrapped MCP tool, gate (and hand back as updatedInput) the args its handler will receive.
+    // For a wrapped MCP tool, gate (and hand back as updatedInput) the args its handler will receive.
     let toolInput: unknown = input.tool_input;
     const parse = state.parsers.get(input.tool_name);
     if (parse) {
@@ -303,7 +303,7 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
         ...(input.permission_mode !== undefined ? { permission_mode: input.permission_mode } : {}),
         cwd: input.cwd,
       };
-      // N8: answer before the SDK's own timeout: the wait is bounded to the registered timeout (or this call's policy
+      // Answer before the SDK's own timeout: the wait is bounded to the registered timeout (or this call's policy
       // default, whichever is shorter) minus 10 s, on the gate's clock; on expiry the hook denies.
       const budgetS = Math.min(timeout, options.timeout ?? (await hookTimeoutFor(gate, action.tenant))) - 10;
       const bounded = new AbortController();
@@ -374,7 +374,7 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
     state.renewing.get(input.tool_use_id)?.();
     state.renewing.delete(input.tool_use_id);
     try {
-      // M7-2: PostToolUse sees what actually ran. A later PreToolUse hook's updatedInput would make it differ from
+      // PostToolUse sees what actually ran. A later PreToolUse hook's updatedInput would make it differ from
       // what was approved: report it and record the execution as failed (mismatch); the side effect cannot be undone.
       let same = false;
       try {

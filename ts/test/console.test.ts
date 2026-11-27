@@ -82,7 +82,7 @@ const reviewBody = (approvalId: string, digest: string, by = "dana") => ({
 
 afterEach(() => vi.unstubAllEnvs());
 
-describe("console channel configuration (H4)", () => {
+describe("console channel configuration", () => {
   it("parses VIEWPORT_HITL_CONSOLE_URL and rejects what it cannot use, never echoing the secret", () => {
     expect(parseConsoleUrl("https://hsrc_1:s%2Bx@c.test:7071/a/?k=whpk_a b")).toEqual({
       endpoint: "https://c.test:7071/a",
@@ -166,7 +166,7 @@ describe("console channel configuration (H4)", () => {
   });
 });
 
-describe("console deliveries and reviews (H5)", () => {
+describe("console deliveries and reviews", () => {
   it("delivers HMAC-signed, typed requests without bearer links; decisions follow", async () => {
     const { sent, approval, gate, k } = await setup();
     const req = sent[0] as Sent;
@@ -243,7 +243,7 @@ describe("console deliveries and reviews (H5)", () => {
   });
 });
 
-describe("console status pull (H7)", () => {
+describe("console status pull", () => {
   it("Console reads status with an Ed25519-signed GET; the reply is HMAC-signed; others get 401", async () => {
     const { handler, approval, k, clock } = await setup();
     const sign = async (priv: CryptoKey, id: string) =>

@@ -1,4 +1,4 @@
-"""One ``approval`` event per gated action at its terminal outcome, into core's ambient sink (DESIGN 9.2)."""
+"""One ``approval`` event per gated action at its terminal outcome, into core's ambient sink."""
 
 from __future__ import annotations
 

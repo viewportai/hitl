@@ -1,4 +1,4 @@
-"""Stores (DESIGN 8): interfaces and the in-memory default. SQLite and Postgres live in ``hitl.sqlite`` /
+"""Stores: interfaces and the in-memory default. SQLite and Postgres live in ``hitl.sqlite`` /
 ``hitl.postgres``."""
 
 from ._memory import MemoryReceipts, MemoryStore, memory

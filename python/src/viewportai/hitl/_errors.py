@@ -1,4 +1,4 @@
-"""HITL errors (DESIGN 2.4). Outcomes stay values: ``authorize`` never raises for a denied, expired or pending action.
+"""HITL errors. Outcomes stay values: ``authorize`` never raises for a denied, expired or pending action.
 The two raised carriers of an outcome exist because a gated call must stop the tool."""
 
 from __future__ import annotations

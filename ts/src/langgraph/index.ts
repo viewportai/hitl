@@ -1,5 +1,5 @@
 /**
- * `@viewportai/hitl/langgraph`: LangGraph / LangChain v1 (JS) integration (DESIGN 7.2).
+ * `@viewportai/hitl/langgraph`: LangGraph / LangChain v1 (JS) integration.
  *
  * ```ts
  * const agent = createAgent({ model, tools, middleware: [middleware(gate)], checkpointer });
@@ -268,7 +268,7 @@ async function gateCall<R>(
       return { kind: "refuse", status: "success", message: responded };
     return { kind: "refuse", status: "error", message: auth.message || `Not approved: ${auth.status}` };
   }
-  // H6-3: the tool validates the granted args again; refuse when that would change them.
+  // The tool validates the granted args again; refuse when that would change them.
   let granted: unknown;
   try {
     granted = await stableArgs(parse, auth.args, call.name);
@@ -322,7 +322,7 @@ export function middleware(gate: Gate, options: LangGraphOptions = {}) {
       const toolCall = request.toolCall;
       const toolSchema = (request.tool as { schema?: unknown } | undefined)?.schema;
       const parse = lcParser(toolSchema);
-      // H6-3: gate the args the tool will run with (its schema's output), not the model's raw args.
+      // Gate the args the tool will run with (its schema's output), not the model's raw args.
       let args: unknown = toolCall.args;
       if (parse) {
         try {
@@ -385,7 +385,7 @@ export function tools(
     const description = lc ? t.description : ((inner as Tool).description ?? "");
     const json = lc ? lcSchema(t.schema) : toolInputSchema((inner as Tool).input_schema);
     const schema = lc ? t.schema : ((inner as Tool).input_schema ?? { type: "object" });
-    // H6-3: the gate digests the tool schema's output and the tool's own validation of the granted args must leave
+    // The gate digests the tool schema's output and the tool's own validation of the granted args must leave
     // them unchanged (LangChain parses in the wrapper and again in the tool; core parses in execute).
     const parse = lc ? lcParser(t.schema) : coreParser(inner);
     const wrapped = lcTool(

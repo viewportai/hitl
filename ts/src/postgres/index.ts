@@ -50,7 +50,7 @@ export interface PostgresOptions {
   /** Pool size when the store creates the pool. Default 10. */
   max?: number;
   /**
-   * Open read-only (Console H2): no migrations, every write raises `HitlError("hitl.read_only")`, and a pool the
+   * Open read-only: no migrations, every write raises `HitlError("hitl.read_only")`, and a pool the
    * store creates runs with `default_transaction_read_only`. Pair it with a read-only database role.
    */
   readonly?: boolean;
@@ -313,7 +313,7 @@ export class PostgresStore implements HitlStore {
     return r.rows.map((row) => doc<Approval>(row));
   }
 
-  // R3: one LISTEN connection per store (not one per waiter, which could exhaust the pool and deadlock). It fans
+  // One LISTEN connection per store (not one per waiter, which could exhaust the pool and deadlock). It fans
   // notifications out by approval id and reconnects with backoff; while it is down, waiters fall back to polling.
   private readonly subscribers = new Map<string, Set<() => void>>();
   private listener:
@@ -446,7 +446,7 @@ export class PostgresStore implements HitlStore {
       await this.q(`UPDATE ${this.t.limits} SET state = 'committed' WHERE id = $1`, [id]);
       return;
     }
-    // M1: upsert, so a reservation cleaned after its TTL still counts once committed.
+    // Upsert, so a reservation cleaned after its TTL still counts once committed.
     await this.q(
       `INSERT INTO ${this.t.limits} (id, key, amount, at, state, expires_at) VALUES ($1, $2, $3, $4, 'committed', 0)
        ON CONFLICT (id) DO UPDATE SET state = 'committed'`,
@@ -454,7 +454,7 @@ export class PostgresStore implements HitlStore {
     );
   }
 
-  /** M1: a reservation of an unsettled execution never expires (8.64e15 is the largest Date). */
+  /** A reservation of an unsettled execution never expires (8.64e15 is the largest Date). */
   async hold(id: string): Promise<void> {
     this.writable();
     await this.q(`UPDATE ${this.t.limits} SET expires_at = 8.64e15 WHERE id = $1 AND state = 'reserved'`, [id]);
@@ -478,7 +478,7 @@ export class PostgresStore implements HitlStore {
     return (r.rowCount ?? 0) > 0;
   }
 
-  // ---------------------------------------------------------------- history taints (R4)
+  // ---------------------------------------------------------------- history taints
 
   async taint(scope: string, reason: string): Promise<void> {
     this.writable();
@@ -502,7 +502,7 @@ export class PostgresStore implements HitlStore {
   // ---------------------------------------------------------------- secrets
 
   async getSecret(name: string): Promise<string | null> {
-    this.writable(); // F2: a read-only reader never sees a secret
+    this.writable(); // A read-only reader never sees a secret
     const r = await this.q(`SELECT value FROM ${this.t.secrets} WHERE name = $1`, [name]);
     return (r.rows[0]?.value as string | undefined) ?? null;
   }
@@ -563,7 +563,7 @@ export class PostgresStore implements HitlStore {
   ): Promise<{ execution: Execution; created: boolean }> {
     this.writable();
     const x = this.t.executions;
-    // N3: with a lease length, lease_until comes from the database clock.
+    // With a lease length, lease_until comes from the database clock.
     const lease =
       options.leaseMs === undefined
         ? "$4::jsonb"
@@ -591,7 +591,7 @@ export class PostgresStore implements HitlStore {
     options: { now: number; expired: boolean },
   ): Promise<Execution | null> {
     this.writable();
-    // N3: lease arithmetic on the database clock, so gates with skewed clocks agree.
+    // Lease arithmetic on the database clock, so gates with skewed clocks agree.
     const r = await this.q(
       `UPDATE ${this.t.executions}
        SET doc = doc || jsonb_build_object('owner', $3::text, 'lease_until', ${NOW_MS} + $4::double precision)
@@ -633,7 +633,7 @@ export class PostgresStore implements HitlStore {
   }
 
   async dueExecutions(beforeIso: string, limit: number, options?: { now: number }): Promise<Execution[]> {
-    // N9 and N3: the lease is judged on the database clock.
+    // The lease is judged on the database clock.
     const lease =
       options === undefined
         ? ""

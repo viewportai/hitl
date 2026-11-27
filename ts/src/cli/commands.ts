@@ -56,7 +56,7 @@ function readTools(file: string): ToolSpec[] {
   return list.map((t) => (typeof t === "string" ? { name: t } : (t as ToolSpec)));
 }
 
-/** `check [paths] [--tools tools.json] [--channels slack,cli]`: schema plus lint. Exit 1 on errors. */
+/** `check [paths] [--tools tools.json] [--channels slack,terminal]`: schema plus lint. Exit 1 on errors. */
 export function check(
   paths: readonly string[],
   options: { tools?: string; channels?: string[] },
@@ -139,7 +139,7 @@ export function explain(
   }
   // Limit rules without --usage start from zero usage, so they are decidable offline.
   for (const r of policy.rules) if (r.limit && usage[r.id] === undefined) usage[r.id] = 0;
-  // The tool's input schema (--schema): its declared secrets are never printed (M7-1); the policy's secrets: always apply.
+  // The tool's input schema (--schema): its declared secrets are never printed; the policy's secrets: always apply.
   let inputSchema: Record<string, unknown> | undefined;
   if (options.schema) {
     try {
@@ -293,7 +293,7 @@ const cliIdentity = (): string => {
   } catch {
     // keep env
   }
-  return `cli:${user}@${hostname()}`;
+  return `terminal:${user}@${hostname()}`;
 };
 
 /** `approve <id>` / `deny <id>` against a shared store. The operator is trusted with store access; membership still applies. */

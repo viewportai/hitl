@@ -1,5 +1,5 @@
 /**
- * Wire shapes. Keys are snake_case because these are Viewport documents (FOUNDATIONS 4): they cross processes,
+ * Wire shapes. Keys are snake_case because these are Viewport documents: they cross processes,
  * languages and files unchanged. Function options elsewhere are camelCase.
  */
 
@@ -35,7 +35,7 @@ export interface Requirement {
   approver: string;
   quorum: number;
   satisfied?: boolean;
-  /** Every rule routed to this approver (H2: one requirement per approver, max quorum). Absent: just `rule`. */
+  /** Every rule routed to this approver (one requirement per approver, max quorum). Absent: just `rule`. */
   rules?: string[];
 }
 
@@ -66,7 +66,7 @@ export interface Review {
   eligible_for?: string[];
   /** Set by the gate on an approve with edits: the digest of the edited action this review produced. */
   edit_digest?: string;
-  /** Set by the gate: the person behind `by` from the identities resolver, when it differs from `by` (H2). */
+  /** Set by the gate: the person behind `by` from the identities resolver, when it differs from `by`. */
   identity?: string;
   /** Set by the gate for reviews that may count only for one approver (a signed web link's `approver` claim). */
   for_approver?: string;
@@ -111,7 +111,7 @@ export interface Approval {
   consumed_at: string | null;
   message: string | null;
   edits: boolean;
-  /** The `redact` hook changed the stored args (Console H6). Absent on records written before it existed. */
+  /** The `redact` hook changed the stored args. Absent on records written before it existed. */
   redacted?: boolean;
   deliveries: Delivery[];
   resume: Record<string, unknown> | null;
@@ -122,7 +122,7 @@ export interface Approval {
   nonce: string | null;
   /** Set when `use_by` passed unused and the action was asked again: the id of the newer approval. */
   superseded_by: string | null;
-  /** The execution key whose consume used this approval (D1); set with `consumed_at`. */
+  /** The execution key whose consume used this approval; set with `consumed_at`. */
   execution_key?: string;
   [key: string]: unknown;
 }
@@ -140,7 +140,7 @@ export interface Grant {
   action_digest: string | null;
   approval_id: string;
   /**
-   * The requirements the creating approval satisfied (H1). A grant turns an ask into allow only when every
+   * The requirements the creating approval satisfied. A grant turns an ask into allow only when every
    * requirement of the new decision is in this set (same rule id and approver); a grant without it never applies.
    */
   requirements?: { rule: string; approver: string; quorum?: number }[];

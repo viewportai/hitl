@@ -54,7 +54,7 @@ cases:
   - name: wrong channel namespace is rejected
     op: review
     approval: { requirements: [{ rule: r, approver: security, quorum: 1, satisfied: false }] }
-    review: { id: r1, answer: approve, by: "cli:dana@host", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    review: { id: r1, answer: approve, by: "terminal:dana@host", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
     expect: { kind: rejected, code: hitl.not_a_member }
   - name: digest mismatch is rejected
     op: review

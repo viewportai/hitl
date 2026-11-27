@@ -75,7 +75,7 @@ async def test_schema_annotations_mask_a_custom_redact_cannot_undo_them_and_fals
 
 
 def test_a_real_pydantic_schema_masks_secret_str_fields_through_ref_and_optional() -> None:
-    """H6-1: Pydantic emits $ref for nested models and anyOf for Optional; SecretStr is format password, writeOnly."""
+    """Pydantic emits $ref for nested models and anyOf for Optional; SecretStr is format password, writeOnly."""
     from pydantic import BaseModel, SecretStr
 
     from viewportai.hitl.redact_declared import mask_declared

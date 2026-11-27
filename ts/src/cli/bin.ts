@@ -6,7 +6,7 @@ import { answer, check, consoleIo, explain, init, pending, receiptsVerify, test 
 
 const HELP = `viewport-hitl <command>
 
-  check [paths] [--tools tools.json] [--channels slack,cli]   schema plus lint
+  check [paths] [--tools tools.json] [--channels slack,terminal]   schema plus lint
   explain [paths] --tool NAME [--args JSON] [--context k=v]... [--actor ID] [--tenant T] [--usage rule=N]... [--schema input-schema.json]
   test [paths]                                               run tests: blocks and *.test.yaml
   receipts verify <file.jsonl|store.sqlite|postgres://...> [--chain TENANT] [--anchor sha256:...]

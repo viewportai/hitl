@@ -4,6 +4,7 @@ re-checked by policy, the grant turns the next ask into an allow, and no grant c
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 from viewportai import hitl
@@ -96,13 +97,14 @@ async def main() -> None:
 
     # region grant
     nxt = await gate.authorize(discount(30, "call_3"), wait=False)
-    print(nxt.status, nxt.decision.rules)  # allowed ('grant:grt_...',): nobody was asked
+    print(f"30% in thread t-42: {nxt.status} by {nxt.decision.rules[0][:6]}...")
+    # 30% in thread t-42: allowed by grant:...
 
     deep = await gate.authorize(discount(60, "call_4"), wait=False)
-    print(deep.status, deep.message)  # denied Never more than 50% off: a grant never opens a deny rule
+    print(f"60%: {deep.status}, {deep.message}")  # 60%: denied, Never more than 50% off
 
     elsewhere = await gate.authorize(discount(30, "call_5", "t-99"), wait=False)
-    print(elsewhere.status)  # pending: the grant covers thread t-42 only
+    print(f"30% in thread t-99: {elsewhere.status}")  # 30% in thread t-99: pending
     # endregion
     assert nxt.status == "allowed"
     assert nxt.decision.rules[0].startswith("grant:")
@@ -117,7 +119,8 @@ async def main() -> None:
         third.approval.id,
         hitl.approve(by="sales:ana", edited_args={"order_id": "A-7", "percent": 80}),  # an edit the policy denies
     )
-    print(result.status, result.approval and result.approval.status)  # accepted denied: edits cannot escape policy
+    print(f"edit to 80%: review {result.status}, approval {result.approval and result.approval.status}")
+    # edit to 80%: review accepted, approval denied
     # endregion
     assert result.status == "accepted"
     assert result.approval is not None
@@ -132,10 +135,11 @@ async def main() -> None:
     await gate.respond(fourth.approval.id, hitl.approve(by="sales:ana", edited_args={"order_id": "A-7", "percent": 20}))
 
     tampered = await gate.redeem(discount(45, "call_7", "t-8"))  # args changed after approval
-    print(tampered.status, tampered.code)  # denied hitl.not_approved: refused, nobody notified
+    print(f"tampered args: {tampered.status} ({tampered.code})")  # tampered args: denied (hitl.not_approved)
 
     redeemed = await gate.redeem(discount(30, "call_7", "t-8"))  # the call that was approved
-    print(redeemed.status, redeemed.args)  # approved {'order_id': 'A-7', 'percent': 20}: the approver's edit
+    print(f"approved call: {redeemed.status}, runs with {json.dumps(redeemed.args)}")
+    # approved call: approved, runs with {"order_id": "A-7", "percent": 20}
     # endregion
     assert (tampered.status, tampered.code) == ("denied", "hitl.not_approved")
     assert redeemed.status == "approved"

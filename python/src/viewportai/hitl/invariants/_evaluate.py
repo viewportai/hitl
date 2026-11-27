@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 MISSING_PATH: Final = object()
 
 HISTORY_UNAVAILABLE: Final = "hitl.history_unavailable"
-"""The reason prefix of a denial because invariant history was lost (R4)."""
+"""The reason prefix of a denial because invariant history was lost."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +39,7 @@ class InvariantFacts:
     tool_call_id: str | None = None
     """Id of the guarded ``tool_call`` event (the gate's ``tool_call_id``), for approvals correlated by it."""
     tainted: tuple[InvariantScope, ...] = ()
-    """Scope kinds whose history was lost (R4): their after, not_after and limit invariants deny."""
+    """Scope kinds whose history was lost: their after, not_after and limit invariants deny."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +146,7 @@ def _check_one(inv: CompiledInvariant, action: Action, guarded: EventDoc, facts:
         if inv.kind == "not_after":
             return r("violated", "a matching earlier approval exists") if by_call else r("pass", "")
         return r("pass", "") if by_call else r("violated", "no approval for this call")
-    # F3: a write-ahead entry whose effect has not settled may or may not have happened: it counts for not_after
+    # A write-ahead entry whose effect has not settled may or may not have happened: it counts for not_after
     # (conservative) but never satisfies an after precondition.
     candidates: list[EventDoc] = [e for e in history if inv.kind != "after" or e.get("pending") is not True]
     if facts.self_status is not None:

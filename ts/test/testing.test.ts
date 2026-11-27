@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { ActionDenied } from "../src/errors.js";
 import { Gate } from "../src/gate.js";
-import { decide, fakeApprovals, fakeGate, type HitlMatchers, hitlMatchers } from "../src/testing/index.js";
+import { decide, fakeApprovals, fakeGate } from "../src/testing/index.js";
+import { type HitlMatchers, hitlMatchers } from "../src/vitest/index.js";
 
 expect.extend(hitlMatchers);
 declare module "vitest" {
@@ -101,5 +102,32 @@ describe("fakeApprovals", () => {
     const auth = await g.authorize({ tool: "issue_refund", args: { amount: 900 } });
     expect(auth.status).toBe("approved");
     expect(g.approvals.items).toHaveLength(1);
+  });
+});
+
+describe("@viewportai/hitl/testing never imports vitest", () => {
+  it("no module reachable from src/testing/index.ts imports vitest", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { dirname, join, resolve } = await import("node:path");
+    const seen = new Set<string>();
+    const offenders: string[] = [];
+    const visit = (file: string) => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      const text = readFileSync(file, "utf8");
+      for (const m of text.matchAll(
+        /(?:import|export)[^"']*?from\s+["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g,
+      )) {
+        const spec = (m[1] ?? m[2]) as string;
+        if (spec === "vitest" || spec.startsWith("vitest/") || spec.startsWith("@vitest/")) offenders.push(file);
+        else if (spec.startsWith(".")) visit(resolve(dirname(file), spec.replace(/\.js$/, ".ts")));
+      }
+    };
+    visit(join(import.meta.dirname, "../src/testing/index.ts"));
+    expect(seen.size).toBeGreaterThan(5);
+    expect(offenders).toEqual([]);
+    // The scan itself works: the vitest entry does reach vitest.
+    visit(join(import.meta.dirname, "../src/vitest/index.ts"));
+    expect(offenders.length).toBeGreaterThan(0);
   });
 });

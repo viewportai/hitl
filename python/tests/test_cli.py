@@ -7,7 +7,7 @@ import pytest
 
 from viewportai import hitl
 from viewportai.hitl import _cli as cli
-from viewportai.hitl.postgres import PostgresStore
+from viewportai.hitl._postgres import PostgresStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -25,7 +25,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "policies").mkdir()
     (tmp_path / "policies" / "refunds.yaml").write_text(
-        "approvers:\n  finance: { channel: cli, on_timeout: allow }\n"
+        "approvers:\n  finance: { channel: terminal, on_timeout: allow }\n"
         "rules:\n  refunds: { allow: issue_refund }\n"
         "  large: { ask: issue_refund, when: { args: { amount: { gt: 50 } } }, approver: finance }\n"
         "tests:\n  - { action: { tool: issue_refund, args: { amount: 5 } }, expect: allow }\n"
@@ -101,7 +101,7 @@ def test_store_commands(project: Path) -> None:
     assert a.approval is not None and b.approval is not None
     c = Capture()
     assert cli.run(["pending", "--store", db], c.io) == 0 and c.out[-1] == "2 pending"
-    assert cli.run(["approve", a.approval.id, "--store", db, "--by", "cli:dana", "--reason", "ok"], c.io) == 0
+    assert cli.run(["approve", a.approval.id, "--store", db, "--by", "terminal:dana", "--reason", "ok"], c.io) == 0
     assert "approved" in c.out[-1]
     assert cli.run(["deny", b.approval.id, "--store", db, "--message", "no"], c.io) == 0
     assert cli.run(["deny", b.approval.id, "--store", db], c.io) == 1
@@ -115,7 +115,7 @@ def test_store_commands(project: Path) -> None:
 
 
 class _Noop:
-    name = "cli"
+    name = "terminal"
 
     async def deliver(self, request: object) -> None:
         return None
@@ -150,7 +150,7 @@ def test_help_errors_and_main(project: Path, capsys: pytest.CaptureFixture[str])
     with pytest.raises(SystemExit) as e:
         cli.main()
     assert e.value.code == 0
-    assert cli.cli_identity().startswith("cli:")
+    assert cli.cli_identity().startswith("terminal:")
     assert isinstance(cli.open_store("postgres://localhost/none"), PostgresStore)
 
 

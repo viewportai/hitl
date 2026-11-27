@@ -146,7 +146,7 @@ export class ReceiptLog {
     }
   }
 
-  /** Record an operator action (Console H1) on the default chain or `tenant`'s chain. */
+  /** Record an operator action on the default chain or `tenant`'s chain. */
   operatorAction(input: OperatorAction, options: AppendOptions = {}): Promise<Receipt> {
     return this.append(operatorActionEntry(input), options);
   }
@@ -174,7 +174,7 @@ export class ReceiptLog {
   }
 }
 
-/** What an operator or control plane did (Console H1): `action` (`answer_undelivered`, `session.stop`), `by`. */
+/** What an operator or control plane did: `action` (`answer_undelivered`, `session.stop`), `by`. */
 export interface OperatorAction {
   action: string;
   by: string;

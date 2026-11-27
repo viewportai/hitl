@@ -58,7 +58,8 @@ const refusal = (p: Promise<unknown>) =>
 
 // #region consent
 const early = await refusal(sendSms({ customer_id: "C-1", text: "Your table is booked" }, turn()));
-console.log(early.message); // Invariant "no sms without consent" would be violated: no matching earlier event
+console.log(`text before consent: ${early.message}`);
+// text before consent: Invariant "no sms without consent" would be violated: no matching earlier event
 
 await recordConsent({ customer_id: "C-1" }, turn());
 await sendSms({ customer_id: "C-1", text: "Your table is booked" }, turn()); // now it runs
@@ -89,8 +90,8 @@ const ran = await gate.authorize(refund("call_r1"), { wait: false }); // "approv
 await ran.succeeded();
 
 const second = await gate.authorize(refund("call_r2"), { wait: false }); // a second refund call
-console.log(first.status, ran.status, second.status, second.decision.rules);
-// pending approved pending [ 'invariant:every refund approved by a person' ]
+console.log(`refund call_r1: ${first.status}, then ${ran.status}; refund call_r2: ${second.status}`);
+// refund call_r1: pending, then approved; refund call_r2: pending
 // #endregion
 assert.deepEqual([first.status, ran.status, second.status], ["pending", "approved", "pending"]);
 assert.deepEqual(second.decision.rules, ["invariant:every refund approved by a person"]);

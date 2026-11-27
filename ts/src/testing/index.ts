@@ -1,6 +1,6 @@
 /**
  * `@viewportai/hitl/testing`: fakes that keep the real policy engine and lifecycle and replace only the humans, the
- * store and the clock (DESIGN 11). A test that passes means the policy really decides that way.
+ * store and the clock. A test that passes means the policy really decides that way.
  *
  * ```ts
  * using approvals = fakeApprovals({ answer: "deny" });
@@ -19,11 +19,11 @@ import type { Decision, Facts } from "../policy/evaluate.js";
 import { Policy, type PolicyInput } from "../policy/policy.js";
 import { enterFake, FAKE_SCOPE, type FakeRecord, type FakeScope, runInFake } from "../scope.js";
 import { MemoryStore } from "../store/memory.js";
-import type { Action, Effect, ReviewInput } from "../types.js";
+import type { Action, ReviewInput } from "../types.js";
 
 export { FakeClock, SequentialIds } from "@viewportai/core/testing";
 export type { FakeRecord } from "../scope.js";
-export { type StoreContractOptions, sampleApproval, storeContract } from "./store-contract.js";
+export { sampleApproval } from "./sample.js";
 
 /** One scripted answer: a word, a review, or a function of the request. */
 export type ScriptedAnswer =
@@ -223,67 +223,6 @@ export function decide(policy: PolicyInput, action: Action, facts: Facts = {}): 
   return Policy.from(policy).evaluate(action, facts);
 }
 
-// ---------------------------------------------------------------- vitest matchers
-
-interface MatcherContext {
-  isNot: boolean;
-  utils?: { printReceived(v: unknown): string };
-}
-type Spec = { args?: Matcher; rules?: Matcher };
-const result = (pass: boolean, message: string) => ({ pass, message: () => message });
-
-/** `expect.extend(hitlMatchers)`: toHaveAsked, toHaveAllowed, toHaveDenied, toDecide. */
-export const hitlMatchers = {
-  toHaveAsked(this: MatcherContext, received: FakeApprovals, tool?: string, spec?: Spec) {
-    const r = received.asked(tool, spec);
-    return result(
-      r.passed,
-      r.passed
-        ? `expected no ask${tool ? ` for ${tool}` : ""}`
-        : `expected an ask${tool ? ` for ${tool}` : ""}:\n${r.message}`,
-    );
-  },
-  toHaveAllowed(this: MatcherContext, received: FakeApprovals, tool?: string, spec?: Spec) {
-    const r = received.allowed(tool, spec);
-    return result(
-      r.passed,
-      r.passed
-        ? `expected ${tool ?? "nothing"} not to be allowed`
-        : `expected ${tool ?? "an action"} to be allowed:\n${r.message}`,
-    );
-  },
-  toHaveDenied(this: MatcherContext, received: FakeApprovals, tool?: string, spec?: Spec) {
-    const r = received.denied(tool, spec);
-    return result(
-      r.passed,
-      r.passed
-        ? `expected ${tool ?? "nothing"} not to be denied`
-        : `expected ${tool ?? "an action"} to be denied:\n${r.message}`,
-    );
-  },
-  toDecide(
-    this: MatcherContext,
-    received: PolicyInput,
-    action: Action,
-    expected: Effect | { effect: Effect; rules?: string[] },
-    facts?: Facts,
-  ) {
-    const d = decide(received, action, facts);
-    const want = typeof expected === "string" ? { effect: expected } : expected;
-    const pass =
-      d.effect === want.effect &&
-      (want.rules === undefined || [...want.rules].sort().join() === [...d.rules].sort().join());
-    return result(pass, `expected ${action.tool} to be ${JSON.stringify(want)}, got:\n${d.explain()}`);
-  },
-};
-
-export interface HitlMatchers<R = unknown> {
-  toHaveAsked(tool?: string, spec?: Spec): R;
-  toHaveAllowed(tool?: string, spec?: Spec): R;
-  toHaveDenied(tool?: string, spec?: Spec): R;
-  toDecide(action: Action, expected: Effect | { effect: Effect; rules?: string[] }, facts?: Facts): R;
-}
-
 // ---------------------------------------------------------------- channel request builders
 
 export interface SlackRequestOptions {
@@ -357,7 +296,7 @@ export interface StatusRequestOptions {
   url?: string;
 }
 
-/** A signed status read, `GET <url>/approvals/<id>` (Console H7), for `gate.webhooks()` with a `webhook` channel. */
+/** A signed status read, `GET <url>/approvals/<id>`, for `gate.webhooks()` with a `webhook` channel. */
 export async function statusRequest(o: StatusRequestOptions): Promise<Request> {
   const id = o.id ?? `msg_${Math.random().toString(36).slice(2)}`;
   const headers = await standardWebhookHeaders(

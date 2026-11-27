@@ -60,7 +60,7 @@ export interface ReserveInput {
 }
 export type ReserveResult = { ok: true; id: string } | { ok: false; usage: number };
 
-/** What an execution remembers of each reservation, so settle can commit it even if the row was cleaned (M1). */
+/** What an execution remembers of each reservation, so settle can commit it even if the row was cleaned. */
 export interface HeldReservation {
   id: string;
   key: string;
@@ -75,11 +75,11 @@ export interface LimitStore {
   reserve(input: ReserveInput): Promise<ReserveResult>;
   /**
    * Make a reservation count for good. With `held`, a reservation whose row is gone (cleaned after its TTL) is
-   * written back as committed (M1: upsert by reservation id), so an executed effect is never forgotten.
+   * written back as committed (upsert by reservation id), so an executed effect is never forgotten.
    */
   commit(id: string, now: number, held?: HeldReservation): Promise<void>;
   /**
-   * Keep a reservation from expiring while its execution is unsettled (M1). Optional: without it the reservation
+   * Keep a reservation from expiring while its execution is unsettled. Optional: without it the reservation
    * keeps its TTL, and settle and sweep still commit it from the execution record.
    */
   hold?(id: string): Promise<void>;
@@ -113,7 +113,7 @@ export interface ReceiptReadOptions {
 }
 
 /**
- * Append-only hash chains, one per tenant (FOUNDATIONS 12.2): a receipt with `tenant` goes on that tenant's chain,
+ * Append-only hash chains, one per tenant: a receipt with `tenant` goes on that tenant's chain,
  * one without on the default chain, so tenants never contend on one head. `append` is compare-and-set on the head
  * of the receipt's chain. Implementations accept both `read(fromSeq)` and `read({ chain, fromSeq, limit })`.
  */
@@ -159,11 +159,11 @@ export interface HistoryAppendOptions {
 /** Per-scope event history for `after` invariants. Bounded by retention and a per-scope cap. */
 export interface HistoryStore {
   /**
-   * Replace one entry's event in place (F3: a write-ahead `pending` entry is finalized at settle). Returns false when
+   * Replace one entry's event in place (a write-ahead `pending` entry is finalized at settle). Returns false when
    * no entry has that id. Optional: without it the gate appends at settle instead.
    */
   updateHistory?(id: string, event: EventDoc): Promise<boolean>;
-  /** Mark a scope's history as incomplete (R4: an append was lost). Optional; the gate also keeps it in process. */
+  /** Mark a scope's history as incomplete (an append was lost). Optional; the gate also keeps it in process. */
   taint?(scope: string, reason: string): Promise<void>;
   /** Which of these scopes are tainted. */
   taintedScopes?(scopes: readonly string[]): Promise<string[]>;
@@ -174,7 +174,7 @@ export interface HistoryStore {
   readHistory(scope: string): Promise<HistoryEntry[]>;
 }
 
-/** One consumed execution (DESIGN D1): what was granted under an execution key and how it settled. */
+/** One consumed execution: what was granted under an execution key and how it settled. */
 export interface Execution {
   key: string;
   approval_id: string | null;
@@ -182,10 +182,10 @@ export interface Execution {
   action_digest: string;
   /** Limit reservations to commit (ok) or release (failed) at settle. */
   reservations: string[];
-  /** The same reservations with what they reserved, to commit even after their row was cleaned (M1). */
+  /** The same reservations with what they reserved, to commit even after their row was cleaned. */
   held?: HeldReservation[];
   status: "consumed" | "settled";
-  /** The consume holding it (C1): a random id, replaced by a takeover after `lease_until`. */
+  /** The consume holding it: a random id, replaced by a takeover after `lease_until`. */
   owner?: string;
   /** Epoch ms on the gate's clock until which `owner` holds a non-re-entrant key. */
   lease_until?: number;
@@ -199,7 +199,7 @@ export interface Execution {
   decision: DecisionRecord;
   /** What the `executed` receipt records. */
   action: { tool: string; call_id?: string; args_digest: string; actor_id?: string; tenant?: string };
-  /** True when the write-ahead `pending` history entries landed at consume (F3); settle finalizes them in place. */
+  /** True when the write-ahead `pending` history entries landed at consume; settle finalizes them in place. */
   wal?: boolean;
   /** Invariant history to append at settle: the scopes and the projected event (ok is added then). */
   history: { scopes: string[]; event: EventDoc } | null;
@@ -210,7 +210,7 @@ export interface Execution {
 export interface ExecutionStore {
   /** Insert unless the key exists. Returns the stored record and whether this call created it. */
   /**
-   * With `leaseMs`, a store with its own clock (Postgres) sets `lease_until` from that clock (N3); others keep the
+   * With `leaseMs`, a store with its own clock (Postgres) sets `lease_until` from that clock; others keep the
    * value the gate computed.
    */
   putExecution(
@@ -219,7 +219,7 @@ export interface ExecutionStore {
   ): Promise<{ execution: Execution; created: boolean }>;
   getExecution(key: string): Promise<Execution | null>;
   /**
-   * Compare-and-set the holder of an unsettled execution (C1, N2, N3): only when it is `consumed`, its `owner` equals
+   * Compare-and-set the holder of an unsettled execution: only when it is `consumed`, its `owner` equals
    * `expectedOwner` (null: has none) and, with `expired`, its lease has run out, set `owner` and
    * `lease_until = now + leaseMs`. "Now" is the store's clock where it has one (Postgres computes and compares in
    * SQL, so gates with skewed clocks agree), else `options.now` (the gate's clock; memory and SQLite are one host).
@@ -236,7 +236,7 @@ export interface ExecutionStore {
   ): Promise<Execution | null>;
   /**
    * `consumed` to `settled`, once. `changed` is false when it was already settled, or when `owner` is given and is not
-   * the execution's current owner (N2: a stale holder never settles the winner's execution); null when unknown.
+   * the execution's current owner (a stale holder never settles the winner's execution); null when unknown.
    */
   settleExecution(
     key: string,
@@ -246,7 +246,7 @@ export interface ExecutionStore {
       settled_at: string;
       owner?: string;
       /**
-       * Sweep (R7): settle only if the lease has lapsed by this time (Postgres: its own clock) or the execution is a
+       * Sweep: settle only if the lease has lapsed by this time (Postgres: its own clock) or the execution is a
        * re-entrant host key, so a takeover between selecting and settling is never recorded unsettled.
        */
       lease_expired_by?: number;
@@ -256,14 +256,14 @@ export interface ExecutionStore {
   deleteExecution(key: string): Promise<void>;
   /** Unsettled executions consumed at or before `beforeIso`. */
   /**
-   * Unsettled executions consumed at or before `beforeIso` whose lease has also run out (N9): `lease_until` absent or
+   * Unsettled executions consumed at or before `beforeIso` whose lease has also run out: `lease_until` absent or
    * at or before `options.now` (Postgres: its own clock). A lease that is being renewed is never swept. Host-key
    * (`reentrant`) executions are not leased and are due by `consumed_at` alone.
    */
   dueExecutions(beforeIso: string, limit: number, options?: { now: number }): Promise<Execution[]>;
 }
 
-/** Small named secrets (the redaction key, R1). Optional for third-party stores. */
+/** Small named secrets (the redaction key). Optional for third-party stores. */
 export interface SecretStore {
   getSecret?(name: string): Promise<string | null>;
   /** Insert unless present; returns the stored value (the first writer's under a race). */
@@ -287,7 +287,7 @@ export function tenantMatches(filter: ApprovalQuery["tenant"], tenant: string | 
   return filter === tenant;
 }
 
-/** Is a non-re-entrant execution's lease still live at `by`? (Sweep's settle re-check, R7.) */
+/** Is a non-re-entrant execution's lease still live at `by`? */
 export function leaseLive(e: Execution, by: number | undefined): boolean {
   return by !== undefined && e.reentrant !== true && typeof e.lease_until === "number" && e.lease_until > by;
 }

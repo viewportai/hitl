@@ -1,4 +1,4 @@
-"""At-least-once on_decided hooks and idempotent receipt appends (FOUNDATIONS 12.1)."""
+"""At-least-once on_decided hooks and idempotent receipt appends."""
 
 from __future__ import annotations
 

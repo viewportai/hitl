@@ -1,5 +1,5 @@
 """``viewportai.hitl.testing``: fakes that keep the real policy engine and lifecycle and replace only the humans, the
-store and the clock (DESIGN 11). A test that passes means the policy really decides that way::
+store and the clock. A test that passes means the policy really decides that way::
 
     def test_large_refund_needs_finance(approvals):      # the pytest fixture
         approvals.answer("approve")
@@ -310,7 +310,7 @@ def status_request(
     now: float | None = None,
     path: str = "/hitl/webhook",
 ) -> InboundRequest:
-    """A signed status read, ``GET <path>/approvals/<id>`` (Console H7), for ``gate.webhooks()`` with a ``webhook``
+    """A signed status read, ``GET <path>/approvals/<id>``, for ``gate.webhooks()`` with a ``webhook``
     channel. ``secret`` is the channel's inbound secret."""
     at = now if now is not None else time.time() * 1000
     headers = standard_webhook_headers(
@@ -361,7 +361,7 @@ async def store_contract(
     writers: int = 25,
     cleanup: Callable[[HitlStore], object] | None = None,
 ) -> None:
-    """The public conformance suite for stores (DESIGN 8): idempotent creation, CAS races with many concurrent
+    """The public conformance suite for stores: idempotent creation, CAS races with many concurrent
     writers, listing and expiry queries, limit reservations under contention, grants, receipt head conflicts and
     (when supported) ``watch``. Raises ``AssertionError`` naming the failed check::
 
@@ -750,12 +750,12 @@ async def _watch(store: HitlStore, writers: int) -> None:
 _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("creates idempotently by key and reads back unknown fields", _creates_idempotently),
     ("creates exactly one approval under concurrent create_or_get", _one_create_under_race),
-    ("takes over an unsettled execution by compare-and-set on its owner (C1)", _takeover),
+    ("takes over an unsettled execution by compare-and-set on its owner", _takeover),
     ("finds one call's approvals by key prefix, newest first, when it supports it", _finds_by_key_prefix),
     ("compare-and-set: stale versions conflict with the current record", _cas),
     ("exactly one of many concurrent writers wins a CAS race", _one_cas_winner),
     ("lists newest first with filters and pages, and finds overdue approvals", _lists_and_expiry),
-    ("held reservations outlive their TTL; commit with held upserts a cleaned row (M1)", _held),
+    ("held reservations outlive their TTL; commit with held upserts a cleaned row", _held),
     ("reserves limits atomically under contention", _limits),
     ("stores, finds and revokes grants by scope, tool and tenant", _grants),
     ("appends receipts with compare-and-set on the chain head", _receipts),
@@ -763,8 +763,8 @@ _CHECKS: Sequence[tuple[str, Callable[[HitlStore, int], Awaitable[None]]]] = (
     ("keeps per-scope history ordered and bounded by retention and count", _history),
     ("puts executions if absent, settles once under races, lists due and deletes only unsettled", _executions),
     ("pushes new versions to watchers when it supports watch", _watch),
-    ("keeps named secrets: put-if-absent keeps the first writer's value (R1)", _secrets),
-    ("records, lists and clears history taints (R4)", _taints),
+    ("keeps named secrets: put-if-absent keeps the first writer's value", _secrets),
+    ("records, lists and clears history taints", _taints),
 )
 STORE_CONTRACT_CHECKS: tuple[str, ...] = tuple(n for n, _ in _CHECKS)
 
@@ -881,7 +881,7 @@ async def _sweep_releases(w: _World) -> None:
     await w.gate().authorize(_send("c5"), execution_key=_k("c5"), wait=False)
     assert await w.usage() == 1
     w.clock.advance(16 * 60_000)
-    # Past the reservation TTL the effect may still be running: its usage is not forgotten (M1).
+    # Past the reservation TTL the effect may still be running: its usage is not forgotten.
     assert await w.usage() == 1, "an unsettled execution keeps counting"
     assert await w.gate().sweep() >= 1
     assert await w.usage() == 1, "sweep commits an unsettled execution (fail closed)"
@@ -928,7 +928,7 @@ async def durable_contract(
     make_store: Callable[[], HitlStore | Awaitable[HitlStore]] = MemoryStore,
     cleanup: Callable[[HitlStore], object] | None = None,
 ) -> None:
-    """The durable-execution contract (DESIGN D1): crashes injected before, between and after consume, effect and
+    """The durable-execution contract: crashes injected before, between and after consume, effect and
     settle. A crash is modeled by building a fresh gate on the same store (a new process). Asserts the effect is
     granted on recovery, reservations commit exactly once, exactly one ``executed`` receipt is written and nothing
     leaks after ``sweep()``. ``make_gate(policy, **options)`` must pass everything through to ``Gate``::

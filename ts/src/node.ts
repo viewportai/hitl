@@ -5,9 +5,9 @@
  */
 
 import * as fs from "node:fs";
-import { cli } from "./cli-channel/index.js";
 import { installRuntime } from "./runtime.js";
+import { terminal } from "./terminal/index.js";
 
-installRuntime({ fs, terminal: () => (process.stdin.isTTY && process.stdout.isTTY ? cli() : null) });
+installRuntime({ fs, terminal: () => (process.stdin.isTTY && process.stdout.isTTY ? terminal() : null) });
 
 export * from "./index.js";

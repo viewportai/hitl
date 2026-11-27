@@ -71,7 +71,9 @@ const approvals = events.filter((e: Event) => e.type === "approval") as unknown 
   approval_id?: string;
   decision: string;
 }[];
-console.log(approvals.map((e) => [e.status, e.approval_id])); // pending and approved, one approval_id
+console.log(
+  `approval events: ${approvals.map((e) => e.status).join(", ")}, one approval_id: ${new Set(approvals.map((e) => e.approval_id)).size === 1}`,
+); // approval events: pending, approved, one approval_id: true
 // #endregion
 assert.deepEqual(
   approvals.map((e) => e.status),
@@ -88,7 +90,7 @@ try {
   assert.fail("a permission without a reviewer must not load");
 } catch (e) {
   assert.ok(e instanceof PolicyError);
-  console.log(e.code); // hitl.policy_invalid
+  console.log(`permission without a reviewer: ${e.code}`); // permission without a reviewer: hitl.policy_invalid
 }
 // #endregion
 

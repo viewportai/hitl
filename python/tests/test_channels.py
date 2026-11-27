@@ -14,10 +14,10 @@ import pytest
 
 from viewportai import hitl
 from viewportai.hitl._http import HttpResponse, default_transport, render_args
-from viewportai.hitl.cli import render_request
+from viewportai.hitl._slack import escape_mrkdwn, request_blocks
+from viewportai.hitl._terminal import render_request
+from viewportai.hitl._webhook import WebhookSender
 from viewportai.hitl.crypto import sign_slack, verify_standard_webhook
-from viewportai.hitl.slack import escape_mrkdwn, request_blocks
-from viewportai.hitl.webhook import WebhookSender
 
 from .helpers import REFUNDS, Inbox, gate_with
 
@@ -69,16 +69,16 @@ class Recorder:
 
 async def test_cli_prompt_answers() -> None:
     out = io.StringIO()
-    ch = hitl.cli(input=io.StringIO("?\na\nok\n"), output=out, tty=True, identity="cli:dana@host")
+    ch = hitl.terminal(input=io.StringIO("?\na\nok\n"), output=out, tty=True, identity="terminal:dana@host")
     r = await ch.prompt(_request())
-    assert r is not None and r.answer == "approve" and r.by == "cli:dana@host" and r.reason == "ok"
+    assert r is not None and r.answer == "approve" and r.by == "terminal:dana@host" and r.reason == "ok"
     assert "Please answer a, d or e" in out.getvalue()
     assert "\x1b" not in out.getvalue(), "control characters are stripped"
-    deny = await hitl.cli(input=io.StringIO("d\nwrong amount\n"), output=io.StringIO(), tty=True).prompt(
+    deny = await hitl.terminal(input=io.StringIO("d\nwrong amount\n"), output=io.StringIO(), tty=True).prompt(
         _request(edits=False)
     )
     assert deny is not None and deny.answer == "deny" and deny.message == "wrong amount"
-    edit = await hitl.cli(
+    edit = await hitl.terminal(
         input=io.StringIO("e\ne\n"),
         output=io.StringIO(),
         tty=True,
@@ -89,16 +89,16 @@ async def test_cli_prompt_answers() -> None:
 
 async def test_cli_refuses_without_tty_and_on_eof() -> None:
     with pytest.raises(hitl.HitlError):
-        await hitl.cli(input=io.StringIO(""), output=io.StringIO(), tty=False).prompt(_request())
+        await hitl.terminal(input=io.StringIO(""), output=io.StringIO(), tty=False).prompt(_request())
     with pytest.raises(hitl.HitlError):
-        await hitl.cli(input=io.StringIO(""), output=io.StringIO(), tty=True).prompt(_request())
+        await hitl.terminal(input=io.StringIO(""), output=io.StringIO(), tty=True).prompt(_request())
     assert "Digest: 222222222222" in render_request(_request())
 
 
-def test_cli_default_identity_and_editor(monkeypatch: pytest.MonkeyPatch) -> None:
-    import viewportai.hitl.cli as cli_mod
+def test_terminal_default_identity_and_editor(monkeypatch: pytest.MonkeyPatch) -> None:
+    import viewportai.hitl._terminal as cli_mod
 
-    assert cli_mod._default_identity().startswith("cli:")  # pyright: ignore[reportPrivateUsage]
+    assert cli_mod._default_identity().startswith("terminal:")  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setenv("EDITOR", "true")
     assert cli_mod._open_editor('{"a": 1}') == '{"a": 1}'  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setenv("EDITOR", "false")
@@ -148,7 +148,7 @@ async def test_slack_deliver_update_and_card() -> None:
     )
     assert rec.calls[1][3]["ts"] == "171.5" and "<@Ux1>" in json.dumps(rec.calls[1][3]["blocks"])
     await ch.update(
-        approval.model_copy(update={"decided_by": "cli:dana"}),
+        approval.model_copy(update={"decided_by": "terminal:dana"}),
         [hitl.Delivery(channel="slack", approver="f", at="x", ref="C:1")],
     )
     assert escape_mrkdwn("<&>") == "&lt;&amp;&gt;"

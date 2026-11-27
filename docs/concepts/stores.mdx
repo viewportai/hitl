@@ -40,5 +40,5 @@ and Postgres), so `viewport-hitl receipts verify .viewport/hitl.sqlite` or a Pos
 
 A store implements the `HitlStore` interface (approvals, limits, grants, history, optional receipts). The package
 ships the conformance suite it must pass, the same one the built-in stores run: `store_contract(make_store)` in
-`viewportai.hitl.testing` and `storeContract(name, makeStore)` in `@viewportai/hitl/testing`. It covers races with
+`viewportai.hitl.testing` and `storeContract(name, makeStore)` in `@viewportai/hitl/vitest`. It covers races with
 many concurrent writers, idempotency, expiry, limit reservations and receipt chain heads.

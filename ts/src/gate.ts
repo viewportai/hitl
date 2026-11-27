@@ -1,5 +1,5 @@
 /**
- * The Gate (DESIGN 2.3): policy + approvers + channels + store + receipts + clock. Stateless itself: everything that
+ * The Gate: policy + approvers + channels + store + receipts + clock. Stateless itself: everything that
  * must survive a restart lives in the store, so any process holding an equivalent gate can answer, resume or sweep.
  *
  * Every path fails closed. Errors, timeouts, unknown results, store failures and missing approvers all deny.
@@ -147,7 +147,17 @@ export type { WebhookOptions } from "./gate/webhooks.js";
 
 class IdentityUnavailable extends Error {}
 
-/** Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything. */
+/** What one authorize call threads through the gate's steps. Internal: never part of the public options. */
+interface CallOptions extends AuthorizeOptions {
+  wait: boolean;
+  /** The authorize span: approvals store its traceparent, and resumed calls link to it. */
+  span?: SpanLike;
+  /** The host passed the execution key (a durable, re-entrant identity) rather than the gate deriving it. */
+  explicitKey?: boolean;
+  /** Attempts so far to reserve limits after a concurrent update. */
+  limitTries?: number;
+}
+
 /**
  * A redaction master key, decoded and checked by core (`decodeRedactKey`: `hex:` / canonical `base64:` / UTF-8, at
  * least 32 bytes with 16 distinct byte values). Bytes are checked by the same rules. Invalid keys are
@@ -166,8 +176,9 @@ function decodeMasterKey(k: string | Uint8Array): Uint8Array {
   }
 }
 
+/** Placeholder for calls that never evaluate (a resolver gate before resolution): denies everything. */
 const NO_POLICY = Policy.fromObject({ default: "deny" });
-/** A throwaway redaction key: H6-4 only compares which values the redaction changes. */
+/** A throwaway redaction key: finding masked paths only compares which values the redaction changes. */
 const MASK_PROBE_KEY = "viewport-hitl-redaction-probe-00000000000";
 
 export class Gate {
@@ -290,7 +301,7 @@ export class Gate {
     return policy;
   }
 
-  /** N6: a quorum over a shared-secret webhook channel can never be met by distinct people: a load error. */
+  /** A quorum over a shared-secret webhook channel can never be met by distinct people: a load error. */
   private checkSharedSecrets(policy: Policy): void {
     const kinds = Object.fromEntries([...this.channelMap.values()].map((c) => [c.name, c.kind ?? ""]));
     const defaultChannel = this.defaultChannelName();
@@ -316,11 +327,11 @@ export class Gate {
     return this.env().clock;
   }
 
-  /** Scopes whose invariant history was lost in this process (R4). */
+  /** Scopes whose invariant history was lost in this process. */
   private readonly taintedScopes = new Set<string>();
 
   /**
-   * Clear a history taint (R4): an operator confirms the scope's history may be trusted again. Recorded as an
+   * Clear a history taint: an operator confirms the scope's history may be trusted again. Recorded as an
    * `operator_action` receipt (`history.clear_taint`) on the scope's tenant chain.
    */
   async clearHistoryTaint(scope: string, options: { by: string }): Promise<void> {
@@ -354,7 +365,7 @@ export class Gate {
       throw new HitlError("hitl.unknown_execution", `No execution ${executionKey}`);
     const scopes = options.scopes ?? exec?.history?.scopes;
     if (!scopes) throw new HitlError("hitl.unknown_execution", `No execution ${executionKey}; pass its scopes`);
-    // Round 6 low: explicit scopes carry the tenant prefix (`<tenant>|<kind>:<id>`); they must be the caller's tenant.
+    // Explicit scopes carry the tenant prefix (`<tenant>|<kind>:<id>`); they must be the caller's tenant.
     const prefix = `${exec ? (exec.action.tenant ?? "-") : (options.tenant ?? "-")}|`;
     const foreign = scopes.filter(
       (sc) => !sc.startsWith(prefix) || !/^(thread|session|actor|tenant):/.test(sc.slice(prefix.length)),
@@ -392,13 +403,13 @@ export class Gate {
   private readonly redactMode: "custom" | "master" | "store" | "process";
 
   /**
-   * How the default redactor gets its key (R1, F2). An explicit master key (`redactKey` / VIEWPORT_REDACT_KEY)
+   * How the default redactor gets its key. An explicit master key (`redactKey` / VIEWPORT_REDACT_KEY)
    * derives a key per tenant with no storage; `redactKey: "store"` opts into a key persisted per tenant in the store
    * (development only: store readers could brute-force masked values); a memory store without a key uses a random key
    * per gate. A shared store with no key and no opt-in is a configuration error: no silent fallback in production.
    */
   private decideRedactMode(): "custom" | "master" | "store" | "process" {
-    // Resolved eagerly (round 7 low): a conflicting alias or an invalid key fails construction, not the first request.
+    // Resolved eagerly: a conflicting alias or an invalid key fails construction, not the first request.
     const rk = this.explicitRedactKey();
     if (this.options.redact !== undefined) {
       if (this.options.redact !== false && rk !== undefined && rk !== "store") this.masterKey = decodeMasterKey(rk);
@@ -806,7 +817,7 @@ export class Gate {
   }
 
   /**
-   * H6-4: which paths of this action the redaction masks (declared secrets, policy `secrets:`, the default rules or a
+   * Which paths of this action the redaction masks (declared secrets, policy `secrets:`, the default rules or a
    * custom redactor), found by redacting with a throwaway key and comparing. Reasons never print those values.
    */
   private maskedFor(env: Env, action: Action, options: AuthorizeOptions): Masked | undefined {
@@ -879,7 +890,7 @@ export class Gate {
     let auth: Authorization;
     try {
       auth = await withSpan(span, () =>
-        this.authorizeInner(env, action0, { ...options, wait, span } as AuthorizeOptions & { wait: boolean }, started),
+        this.authorizeInner(env, action0, { ...options, wait, span } satisfies CallOptions, started),
       );
     } catch (e) {
       span.recordError(errorType(e));
@@ -957,7 +968,7 @@ export class Gate {
 
   private observe(env: Env, auth: Authorization, options: AuthorizeOptions, started: number): void {
     if (auth.status === "pending") {
-      // D2: one pending event per approval at suspension; the terminal event carries the same approval_id.
+      // One pending event per approval at suspension; the terminal event carries the same approval_id.
       const id = auth.approval?.id;
       if (id === undefined || this.observed.has(`pending\u0000${id}`)) return;
       this.observed.add(`pending\u0000${id}`);
@@ -1021,7 +1032,7 @@ export class Gate {
   private async authorizeInner(
     env: Env,
     action0: Action,
-    options: AuthorizeOptions & { wait: boolean },
+    options: CallOptions,
     started: number,
   ): Promise<Authorization> {
     const digest0 = env.policy.digest;
@@ -1052,7 +1063,7 @@ export class Gate {
     }
     const action = frozen.action;
     try {
-      // D1: a consume under a known execution key is a re-entry (another process, or a retried step).
+      // A consume under a known execution key is a re-entry (another process, or a retried step).
       const execKey =
         options.consume === false
           ? undefined
@@ -1062,10 +1073,9 @@ export class Gate {
               : undefined));
       if (execKey !== undefined) {
         // Only a key the host passed is re-entrant (a durable identity such as `<workflow_id>:<step_id>`); keys the
-        // gate derives from client-visible ids are leased (C1).
-        if ((options as { _explicitKey?: boolean })._explicitKey === undefined)
-          (options as { _explicitKey?: boolean })._explicitKey = options.executionKey !== undefined;
-        (options as { executionKey?: string }).executionKey = execKey;
+        // gate derives from client-visible ids are leased.
+        options.explicitKey ??= options.executionKey !== undefined;
+        options.executionKey = execKey;
         const existing = await this.io(() => env.store.getExecution(execKey));
         if (existing) return await this.reenter(env, existing, action, frozen);
       }
@@ -1113,7 +1123,7 @@ export class Gate {
           null,
           reserved,
           options.toolCallId,
-          (options as { _explicitKey?: boolean })._explicitKey === true,
+          options.explicitKey === true,
         );
         if (!put.created) {
           await this.releaseAll(env, reserved.ids);
@@ -1130,7 +1140,7 @@ export class Gate {
       }
       let approval = own ?? (await this.findCurrent(env, key));
       const tp = approval?.trace?.traceparent;
-      if (typeof tp === "string") (options as { span?: SpanLike }).span?.link(tp);
+      if (typeof tp === "string") options.span?.link(tp);
       if (!approval && options.create === false && discriminator?.startsWith("nonce") !== true)
         approval = await this.findEdited(env, key.slice(0, key.length - frozen.digest.length), action);
       if (!approval && options.create === false) {
@@ -1172,20 +1182,15 @@ export class Gate {
   private async retryOverLimit(
     env: Env,
     action0: Action,
-    options: AuthorizeOptions & { wait: boolean },
+    options: CallOptions,
     started: number,
   ): Promise<Authorization> {
-    const tries = ((options as { _limitTries?: number })._limitTries ?? 0) + 1;
+    const tries = (options.limitTries ?? 0) + 1;
     if (tries > 3) {
       const d = refusal(env.policy.digest, "Limit usage changed while authorizing; try again", action0.risk ?? 0);
       return this.refuse(action0, d, "hitl.limit_contention", d.reason);
     }
-    return this.authorizeInner(
-      env,
-      { ...action0 },
-      { ...options, _limitTries: tries } as AuthorizeOptions & { wait: boolean },
-      started,
-    );
+    return this.authorizeInner(env, { ...action0 }, { ...options, limitTries: tries }, started);
   }
 
   /** Follow `superseded_by` from the approval stored under `key`. */
@@ -1277,8 +1282,8 @@ export class Gate {
     };
   }
 
-  private traceOf(options: AuthorizeOptions): Record<string, unknown> | null {
-    const tp = (options as { span?: SpanLike }).span?.traceparent();
+  private traceOf(options: AuthorizeOptions & { span?: SpanLike }): Record<string, unknown> | null {
+    const tp = options.span?.traceparent();
     return tp ? { traceparent: tp } : null;
   }
 
@@ -1324,7 +1329,7 @@ export class Gate {
     return { args, changed };
   }
 
-  /** The approval's lifetime, used as the default `use_by` window (DESIGN 4.1). */
+  /** The approval's lifetime, used as the default `use_by` window. */
   private useByMs(a: Approval): number {
     return Math.max(1, Date.parse(a.expires_at) - Date.parse(a.requested_at));
   }
@@ -1357,7 +1362,7 @@ export class Gate {
     if (spec) {
       const ch =
         this.channelMap.get(spec.channel) ??
-        (spec.channel === "cli" ? this.terminal() : undefined) ??
+        (spec.channel === "terminal" ? this.terminal() : undefined) ??
         (spec.channel === "console" ? this.consoleFromEnv() : undefined);
       return ch ? { approver: human(ch, { name }), spec } : null;
     }
@@ -1368,7 +1373,7 @@ export class Gate {
     return null;
   }
 
-  /** The Console channel built from `VIEWPORT_HITL_CONSOLE_URL` when no channels are configured (H4). */
+  /** The Console channel built from `VIEWPORT_HITL_CONSOLE_URL` when no channels are configured. */
   private implicitConsole: Channel | undefined;
   private terminalCache: Channel | null | undefined;
   private terminal(): Channel | undefined {
@@ -1378,7 +1383,7 @@ export class Gate {
 
   /**
    * The Console channel from `VIEWPORT_HITL_CONSOLE_URL`, only for a gate configured with no channels in code (an
-   * env var never overrides code, FOUNDATIONS 7). A broken setting is reported and yields none (fail closed).
+   * env var never overrides code). A broken setting is reported and yields none (fail closed).
    */
   private consoleFromEnv(): Channel | undefined {
     if (this.channelMap.size > 0 || envVar(CONSOLE_URL_ENV) === undefined) return undefined;
@@ -1405,12 +1410,12 @@ export class Gate {
     if (named !== undefined)
       return (
         this.channelMap.get(named) ??
-        (named === "cli" ? this.terminal() : named === "console" ? this.consoleFromEnv() : undefined)
+        (named === "terminal" ? this.terminal() : named === "console" ? this.consoleFromEnv() : undefined)
       );
     // No channels in code: Console from the environment, then the terminal on a TTY, else none (hitl.no_approver).
     if (this.channelMap.size === 0) return this.consoleFromEnv() ?? this.terminal();
-    const cli = this.channelMap.get("cli") ?? this.terminal();
-    if (cli) return cli;
+    const term = this.channelMap.get("terminal") ?? this.terminal();
+    if (term) return term;
     const all = [...this.channelMap.values()].filter((c) => c.deliver || c.prompt);
     return all.length === 1 ? all[0] : undefined;
   }
@@ -1446,7 +1451,7 @@ export class Gate {
             `No approver or channel is available for "${name}"`,
           );
         }
-        // Signed links grant access to whoever holds them: only an approver whose own channel issues them gets them (H2/Low),
+        // Signed links grant access to whoever holds them: only an approver whose own channel issues them gets them,
         // never a Slack or webhook delivery.
         const linkChannel = this.channelMap.get(
           resolved.spec?.channel ?? (name === "default" ? (this.defaultChannelName() ?? "") : ""),
@@ -1604,7 +1609,7 @@ export class Gate {
   }
 
   /**
-   * Status pull (Console H7): ask each delivery's channel (when it has `status`) for answers it holds, and apply
+   * Status pull: ask each delivery's channel (when it has `status`) for answers it holds, and apply
    * them through `respond` (idempotent by review id). Failures are logged; nothing is assumed. Returns the latest.
    */
   private async pullStatus(env: Env, approval: Approval, signal?: AbortSignal): Promise<Approval | null> {
@@ -1646,7 +1651,7 @@ export class Gate {
     approval0: Approval,
     action: Action,
     frozen: Frozen,
-    options: AuthorizeOptions & { wait: boolean },
+    options: CallOptions,
     started: number,
     depth: number,
   ): Promise<Authorization> {
@@ -1708,7 +1713,7 @@ export class Gate {
   }
 
   /**
-   * Consume (DESIGN 5.2), the last check before the side effect: (1) the args about to run digest to the approved
+   * Consume, the last check before the side effect: (1) the args about to run digest to the approved
    * action, (2) the current policy re-evaluated with fresh facts still grants it, (3) limits are reserved, (4)
    * `consumed_at` is set with compare-and-set. A stale approval past `use_by` is asked again.
    */
@@ -1717,7 +1722,7 @@ export class Gate {
     approval: Approval,
     action: Action,
     frozen: Frozen,
-    options: AuthorizeOptions & { wait: boolean },
+    options: CallOptions,
     started: number,
     depth: number,
   ): Promise<Authorization> {
@@ -1839,7 +1844,7 @@ export class Gate {
       approval.id,
       reserved,
       options.toolCallId,
-      (options as { _explicitKey?: boolean })._explicitKey === true,
+      options.explicitKey === true,
     );
     if (!put.created) {
       await this.releaseAll(env, reserved.ids);
@@ -1910,7 +1915,7 @@ export class Gate {
       },
       history: historyFor(env.policy.invariants, action, toolCallId),
     };
-    // F3: write-ahead history while the store is up: a pending entry per scope, finalized at settle. Written before
+    // Write-ahead history while the store is up: a pending entry per scope, finalized at settle. Written before
     // the execution record, which remembers whether it landed (wal); if not, settle appends instead (and a lost
     // append taints the scope).
     if (execution.history && env.policy.invariants.length > 0) {
@@ -1946,7 +1951,7 @@ export class Gate {
       await this.releaseAll(env, reservations.ids);
       throw new StoreFailure(e);
     }
-    // M1: reservations of a consumed execution do not expire while it is unsettled.
+    // Reservations of a consumed execution do not expire while it is unsettled.
     if (put.created && env.store.hold) {
       for (const id of reservations.ids) {
         try {
@@ -1994,10 +1999,10 @@ export class Gate {
         execution.approval_id ? "This approval was already used" : "This execution already ran and was settled",
       );
     }
-    // C1: a key the gate derived is held by one caller at a time. While its lease is live a second consume is refused
+    // A key the gate derived is held by one caller at a time. While its lease is live a second consume is refused
     // (retryable); after the lease, the next consume takes it over by compare-and-set (exactly one wins).
     if (execution.reentrant !== true) {
-      // The store decides whether the lease ran out (on its own clock where it has one, N3).
+      // The store decides whether the lease ran out (on its own clock where it has one).
       const take = env.store.takeoverExecution;
       const taken = take
         ? await this.io(() =>
@@ -2156,9 +2161,9 @@ export class Gate {
             last = e;
           }
         }
-        // R4: the scopes it was for are tainted, so their invariants deny until an operator clears them.
+        // The scopes it was for are tainted, so their invariants deny until an operator clears them.
         for (const scope of about.scopes) this.taintedScopes.add(scope);
-        // F3: the taint must reach the store for other processes; the same outage may block it, so retry with
+        // The taint must reach the store for other processes; the same outage may block it, so retry with
         // backoff on the clock (1 s doubling to 60 s, 12 attempts) until it lands.
         if (env.store.taint) {
           const taint = env.store.taint.bind(env.store);
@@ -2213,7 +2218,7 @@ export class Gate {
   }
 
   /**
-   * Extend a derived key's lease while its owner still holds it (N2): compare-and-set on the owner. Returns false when
+   * Extend a derived key's lease while its owner still holds it: compare-and-set on the owner. Returns false when
    * the lease was lost (taken over, settled or unknown).
    */
   async renew(key: string, options: { owner: string }): Promise<boolean> {
@@ -2241,7 +2246,7 @@ export class Gate {
   }
 
   /**
-   * F3: finalize the execution's write-ahead entries in place. True when every scope's entry was finalized; false when
+   * Finalize the execution's write-ahead entries in place. True when every scope's entry was finalized; false when
    * any was missing (it is appended instead). A store error leaves them pending, which stays conservative.
    */
   private async finalizeHistory(env: Env, exec: Execution, ok: boolean): Promise<boolean> {
@@ -2261,7 +2266,7 @@ export class Gate {
   }
 
   /**
-   * Renew every `executionLease / 3` on the clock until stopped or the lease is lost (R2: a failed renewal is retried
+   * Renew every `executionLease / 3` on the clock until stopped or the lease is lost (a failed renewal is retried
    * with backoff until the lease would end; only a definite loss or completion stops it). Returns the stop function.
    */
   private keepAlive(env: Env, key: string, owner: string): () => void {
@@ -2333,7 +2338,7 @@ export class Gate {
   }
 
   /**
-   * Settle an execution (D1): commit (ok) or release (failed) its reservations, append invariant history and write
+   * Settle an execution: commit (ok) or release (failed) its reservations, append invariant history and write
    * the `executed` receipt, exactly once across processes sharing the store. Idempotent: `changed` is false when it
    * was already settled. Unknown key: `HitlError("hitl.unknown_execution")`.
    */
@@ -2345,7 +2350,7 @@ export class Gate {
   }
 
   /**
-   * Settle under the owner rule (N2): an execution under a key the gate derived is settled only by its current owner
+   * Settle under the owner rule: an execution under a key the gate derived is settled only by its current owner
    * (the Authorization passes it). A non-owner gets `changed: false, reason: "hitl.execution_lost"`, reported to
    * onError, so a stale holder never releases or fails the winner's execution. `system` (sweep) bypasses it.
    */
@@ -2392,7 +2397,7 @@ export class Gate {
     if (!out.changed && leased && out.execution.status === "consumed") return lost(out.execution);
     if (!out.changed) return out;
     const exec = out.execution;
-    // M1: an effect that ran (ok), or may have run (sweep of an unsettled execution), counts.
+    // An effect that ran (ok), or may have run (sweep of an unsettled execution), counts.
     const commit = outcome.ok || outcome.errorType === "hitl.unsettled";
     for (const id of exec.reservations) {
       try {
@@ -2554,7 +2559,7 @@ export class Gate {
         continue;
       }
       try {
-        // N1: a grant covers only what this reviewer's own review satisfied (never what others approved).
+        // A grant covers only what this reviewer's own review satisfied (never what others approved).
         const { assigned } = assignReviews(a, {
           approvers: env.policy.approvers,
           defaultChannel: this.defaultChannelName(),
@@ -2616,7 +2621,7 @@ export class Gate {
           return { status: "rejected", approval: a, code: err.code, message: err.message };
         }
       }
-      // H3: only reviewer-owned fields are taken from the input; server fields (decided_via, eligible_for,
+      // Only reviewer-owned fields are taken from the input; server fields (decided_via, eligible_for,
       // edit_digest, at, anything else) are the gate's own.
       const review: Review = {
         id: reviewId,
@@ -2676,7 +2681,7 @@ export class Gate {
         actorIdentity = actorId !== undefined ? await this.identity(env, actorId) : null;
       } catch (e) {
         if (!(e instanceof IdentityUnavailable)) throw e;
-        // H4: who answered cannot be established, so self-approval and membership cannot be checked: reject.
+        // Who answered cannot be established, so self-approval and membership cannot be checked: reject.
         await this.receipt(env, responseEntry(a, review, "hitl.identity_unavailable"), false);
         return { status: "rejected", approval: a, code: "hitl.identity_unavailable", message: e.message };
       }
@@ -2693,7 +2698,7 @@ export class Gate {
         ...(edit ? { edit } : {}),
       };
       let outcome = applyReview(a, review, ctx);
-      // D3: the host reviewer is asked only after HITL's own checks (digest, expiry, self-approval, declared
+      // The host reviewer is asked only after HITL's own checks (digest, expiry, self-approval, declared
       // membership) passed with every host-governed approver provisionally eligible.
       if (ctx.hostReviewed.size > 0 && !ctx.trusted) {
         const names = [...new Set(a.requirements.map((r) => r.approver))].filter((n) => ctx.hostReviewed.has(n));
@@ -2777,8 +2782,8 @@ export class Gate {
 
   /**
    * The canonical person behind a principal. Without a resolver, raw ids are compared (best effort). A resolver
-   * function that throws, returns anything but a non-empty string, or exceeds `identitiesTimeoutMs` fails the review
-   * (H4): it never falls back to raw ids. A map without an entry for the principal means the raw id.
+   * function that throws, returns anything but a non-empty string, or exceeds `identitiesTimeoutMs` fails the review:
+   * it never falls back to raw ids. A map without an entry for the principal means the raw id.
    */
   private async identity(env: Env, principal: string): Promise<string> {
     const r = this.options.identities;
@@ -2869,7 +2874,7 @@ export class Gate {
       const after = await this.load(env, a.id);
       if (after && after.status !== "pending") n++;
     }
-    // H7: pending approvals delivered to channels with status pull get their missed answers.
+    // Pending approvals delivered to channels with status pull get their missed answers.
     if ([...this.channelMap.values()].some((c) => c.status) || this.consoleFromEnv()?.status) {
       const page = await env.store.list({ status: "pending", limit });
       for (const a of page.items) {
@@ -2881,8 +2886,8 @@ export class Gate {
         }
       }
     }
-    // D1: executions never settled within the reservation TTL are released and recorded as unsettled.
-    // N9: overdue means unsettled past the reservation TTL AND with an expired lease, so an effect whose holder keeps
+    // Executions never settled within the reservation TTL are released and recorded as unsettled.
+    // Overdue means unsettled past the reservation TTL AND with an expired lease, so an effect whose holder keeps
     // renewing is never recorded unsettled while it runs.
     const stale = await env.store.dueExecutions(isoTimestamp(env.clock.now() - this.reservationTtlMs), limit, {
       now: env.clock.now(),
@@ -2950,7 +2955,7 @@ export class Gate {
         ...(currentSpanId() !== undefined ? { toolCallId: currentSpanId() as string } : {}),
       });
       auth.raiseForStatus();
-      // H6-3: core passes args JCS-equal to the call's validated args straight through and validates other args once;
+      // Core passes args JCS-equal to the call's validated args straight through and validates other args once;
       // edited args must survive that validation unchanged, so what runs is what the approver approved.
       const granted = auth.args;
       let runWith: unknown = granted;

@@ -1,4 +1,4 @@
-"""``viewportai.hitl.claude_agent_sdk``: Claude Agent SDK (Python) integration (DESIGN 7.3), ``[claude-agent-sdk]``.
+"""``viewportai.hitl.claude_agent_sdk``: Claude Agent SDK (Python) integration, ``[claude-agent-sdk]``.
 
     gated = hitl.claude_agent_sdk.tools(gate, [issue_refund], server="payments")
     payments = create_sdk_mcp_server("payments", tools=gated)
@@ -75,8 +75,8 @@ HOOK_TIMEOUT_MARGIN_S: Final = 30
 
 
 def default_hook_timeout_s(gate: Gate) -> int:
-    """The longest approval wait the policy allows (rule, approver or the gate's default timeout), plus a margin
-    (review M5). A gate with a policy resolver uses its default timeout."""
+    """The longest approval wait the policy allows (rule, approver or the gate's default timeout), plus a margin.
+    A gate with a policy resolver uses its default timeout."""
     try:
         policy = gate.policy
     except HitlError:
@@ -92,7 +92,7 @@ def default_hook_timeout_s(gate: Gate) -> int:
 
 
 async def _hook_timeout_for(gate: Gate, tenant: str | None) -> int:
-    """Per call (N8): the longest approval wait the tenant's current policy allows, plus the margin, in seconds."""
+    """Per call: the longest approval wait the tenant's current policy allows, plus the margin, in seconds."""
     try:
         policy = await gate.policy_for(tenant)
     except Exception:
@@ -108,7 +108,7 @@ async def _hook_timeout_for(gate: Gate, tenant: str | None) -> int:
 
 
 HOOK_ANSWER_MARGIN_S: Final = 10
-"""A waiting hook answers this many seconds before its timeout (N8)."""
+"""A waiting hook answers this many seconds before its timeout."""
 
 _WRAPPED: Final = "__viewport_hitl_claude__"
 _ORIGINAL: Final = "__viewport_hitl_claude_original__"
@@ -154,9 +154,9 @@ class _State:
     unsettled: dict[str, Authorization] = field(default_factory=dict[str, "Authorization"])
     """Consumed authorizations waiting for PostToolUse / PostToolUseFailure, by tool use id."""
     schemas: dict[str, dict[str, Any]] = field(default_factory=dict[str, "dict[str, Any]"])
-    """JSON schemas of wrapped SDK MCP tools by full name: they declare secrets for masking (review H6-2)."""
+    """JSON schemas of wrapped SDK MCP tools by full name: they declare secrets for masking."""
     renewing: dict[str, Callable[[], None]] = field(default_factory=dict[str, "Callable[[], None]"])
-    """Lease renewals of consumed calls, stopped when PostToolUse settles them (N2)."""
+    """Lease renewals of consumed calls, stopped when PostToolUse settles them."""
     inflight: dict[str, int] = field(default_factory=dict[str, int])
     """PreToolUse callbacks in flight, by session: several at once means ``defer`` would be ignored."""
     covers: list[Callable[[str], bool]] = field(default_factory=list[Callable[[str], bool]])
@@ -352,14 +352,14 @@ def hooks(
     ``stop_reason="tool_deferred"`` and resumes once decided (see ``resumer``). Claude honors ``defer`` only in
     non-interactive runs with a single tool call in the turn, so with several calls in flight the hook waits instead.
     ``timeout`` (seconds) is passed to the SDK's matchers. Default: the longest approval timeout the gate's policy can
-    produce, plus 30 s, so a waiting hook outlives every approval it waits for (review M5). The SDK's own default is
+    produce, plus 30 s, so a waiting hook outlives every approval it waits for. The SDK's own default is
     600 s; we have not verified an upper cap or what the SDK does with a callback that times out, so keep approval
     timeouts within what your runtime allows and prefer ``mode="suspend"`` for long approvals. ``on_error`` is called
     with ``hitl.args_mismatch`` when PostToolUse shows the tool ran with args other than the approved ones (a PreToolUse
     hook registered after these returned its own ``updatedInput``; register these hooks last); the executed receipt
     then reads ``ok: false``. The default is recomputed
     per call from the tenant's current policy, and a waiting hook answers ``deny`` (``hitl.hook_timeout``) 10 s before
-    its registered timeout, so the decision is always the gate's, never the SDK's timeout (review N8).
+    its registered timeout, so the decision is always the gate's, never the SDK's timeout.
     """
     given_timeout = timeout
     if timeout is None:
@@ -402,7 +402,7 @@ def hooks(
                 "resume": resume,
                 "secrets_schema": state.schemas.get(call.tool_name),
             }
-            # N8: answer before the SDK's own timeout: the wait is bounded to the registered timeout (or this call's
+            # Answer before the SDK's own timeout: the wait is bounded to the registered timeout (or this call's
             # policy default, whichever is shorter) minus 10 s, on the gate's clock; on expiry the hook denies.
             tenant = act.get("tenant")
             per_call = given_timeout if given_timeout is not None else await _hook_timeout_for(gate, tenant)
@@ -477,7 +477,7 @@ def hooks(
         try:
             mismatch = _args_mismatch(auth, data.get("tool_input"), tuid)
             if mismatch is not None:
-                # M7-2: a later hook rewrote updatedInput, so what ran is not what was approved. Report it, and record
+                # A later hook rewrote updatedInput, so what ran is not what was approved. Report it, and record
                 # the execution as failed (the executed receipt reads ok: false); the side effect cannot be undone.
                 if on_error is not None:
                     call = ClaudeToolCall(
@@ -632,7 +632,7 @@ def _mcp_schema(input_schema: object) -> dict[str, Any]:
 
 def _args_mismatch(auth: Authorization, executed: object, tool_use_id: object) -> HitlError | None:
     """``hitl.args_mismatch`` when the input Claude reports it ran (PostToolUse ``tool_input``) does not digest to the
-    approved args (M7-2); None when they match or the input is not reported."""
+    approved args; None when they match or the input is not reported."""
     if executed is None:
         return None
     try:

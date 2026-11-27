@@ -1,17 +1,19 @@
 # Viewport HITL: design
 
-Status: approved design for v0.1 (M2), in build (see Build status at the end). Owner of this file: HITL package lead.
-Binding context: `../FOUNDATIONS.md` v2, `../CLAUDE.md`. HITL depends only on `core` (FOUNDATIONS 3.1).
-
 Viewport HITL puts a policy and, when needed, a human between an agent and its side effects. You declare in YAML
 what an agent may do alone, what needs a person, and what it may never do. HITL enforces it at the tool boundary,
 asks the right people through the right channel, survives process restarts while it waits, binds every approval
 to the exact arguments that were approved, and writes a tamper-evident receipt for all of it. It plugs into each
 agent framework's own interrupt and resume mechanism instead of fighting it.
 
+Two packages implement this one design with the same concepts, names, wire shapes and error codes: `@viewportai/hitl`
+(TypeScript) and `viewport-hitl` (Python, `from viewportai import hitl`). Both depend only on Viewport Core. Shared
+conformance vectors in `spec/conformance/` pin identical behavior. This document describes the design as built for
+v0.1 (unreleased); the user guide is in `docs/`.
+
 ---
 
-## 1. README quickstarts
+## 1. Quickstart shape
 
 ### 1.1 Python
 
@@ -193,13 +195,16 @@ policy tests, `explain` and conformance vectors call.
 |---|---|---|
 | `evaluate(action)` | Policy only. Async: loads facts, then calls the pure `policy.evaluate(action, facts)` | `Decision` |
 | `authorize(action, *, wait=...)` | Full lifecycle: evaluate, create or find the Approval, ask approvers, wait or suspend | `Authorization` (value) |
-| `respond(approval_id, review)` | Record one answer (from a channel callback, CLI, test). Compare-and-set, idempotent by `review.id` | `RespondResult` (`accepted`, `duplicate`, `conflict`, `not_found`) |
+| `redeem(action)` | The execution-time check: consume an approval that already exists for this exact action; never creates one (`hitl.not_approved`) | `Authorization` |
+| `settle(execution_key, ok)` | Commit or release an execution's reservations and write `executed`, once, from any process (section 10) | execution, `changed` |
+| `respond(approval_id, review)` | Record one answer (from a channel callback, CLI, test). Compare-and-set, idempotent by `review.id` | `RespondResult` (`accepted`, `duplicate`, `conflict`, `rejected`, `not_found`) |
 | `cancel(approval_id, reason)` | Cancel a pending approval | `Approval` |
 | `get(approval_id)` / `pending(...)` | Read approvals | `Approval` / async iterator |
 | `wrap(tool)` | ToolMiddleware: `(Tool) -> Tool` that authorizes then executes with the bound args | `Tool` |
 | `__call__` (Py decorator) / `tool({...})` (TS) | Gate a plain function or define a gated core Tool | gated callable + `.tool` |
 | `webhooks()` | Inbound handler for every configured channel (Slack, signed links, webhook replies) | ASGI app (Py) / `(Request) => Promise<Response>` (TS) |
-| `sweep()` | Expire overdue approvals and advance escalations. Lazy expiry makes it optional | count |
+| `sweep()` | Expire overdue approvals, pull missed answers from channels with status, settle overdue executions as unsettled. Lazy expiry makes it optional for expiry alone | count |
+| `policy_for(tenant)` | The policy a tenant's actions are evaluated with (section 11) | `Policy` |
 | `reload()` | Reload policies. Pending approvals are re-evaluated against the new policy when consumed (5.2) | `PolicyInfo` |
 
 `Authorization` is what a caller acts on:
@@ -218,7 +223,7 @@ auth.raise_for_status()   # raises ActionDenied / ApprovalPending when not grant
 `status == "pending"` only happens with `wait=False` (suspend mode, section 5). In wait mode `authorize` returns a
 terminal status.
 
-### 2.4 Errors (FOUNDATIONS section 6)
+### 2.4 Errors
 
 | Error | Code | When |
 |---|---|---|
@@ -305,7 +310,12 @@ keys), and they appear in decisions, receipts, events and spans.
 | `limit` | The rule applies only when this Action would exceed the limit (3.5) |
 | `reason` | Human sentence shown to approvers and returned to the model on refusal |
 | `approver` | `ask` only. A name or a list of names; each is a separate requirement that must be satisfied. Default: `default` (the terminal in development) |
-| `quorum`, `timeout`, `on_timeout`, `edits` | `ask` only. Override the approver's defaults. `on_timeout` defaults to `deny` |
+| `quorum`, `timeout`, `on_timeout` | `ask` only. Override the approver's defaults. `on_timeout` defaults to `deny` |
+| `edits` | `ask` only. `true` lets approvers approve edited arguments (4.4); `redacted` also allows it over a redacted request (section 13) |
+| `grants` | `false`: approvals for this rule are never remembered and grants never satisfy it (4.6) |
+
+A top-level `secrets:` mapping declares secret argument paths per tool pattern (section 13), and `invariants:` holds
+rules over history (section 12).
 
 The tool pattern is sugar the loader turns into core Matcher operators (`equals`, `glob`, `any_of`) over the
 action's `tool`. Everything under `when` and `unless` is plain core Matcher with its existing semantics (`gt`,
@@ -319,8 +329,7 @@ value is a bare effect string.
 ### 3.3 Combining: most restrictive wins
 
 Every rule is evaluated. The effect is the most restrictive among matching rules: **deny > ask > allow**. If no rule
-matches, `default` applies. This is Claude Code's precedence (deny, then ask, then allow) and Cedar's
-deny-overrides, and it has three properties first-match-wins lacks:
+matches, `default` applies. This is deny-overrides, and it has three properties first-match-wins lacks:
 1. Order does not matter, so files merge safely, and reordering cannot open a hole.
 2. A broad allow can never mask a narrow deny. Exceptions are explicit with `unless`.
 3. When several `ask` rules match, the approval needs **every** matched rule's requirements (finance for the
@@ -384,19 +393,18 @@ Indeterminate needs a tri-state result from core's Matcher (section 12).
 
 ### 3.7 Loading, linting, testing policies
 
-- Locations by convention: `policies/*.yaml` (FOUNDATIONS 7). A path, a folder, a list, an inline dict or object
+- Locations by convention: `policies/*.yaml`. A path, a folder, a list, an inline dict or object
   (still snake_case), shorthand, or `Policy.parse(yaml_text)` for edge runtimes without a filesystem.
 - Loaded with core's YAML loader, validated with the JSON Schema; errors carry file:line:col and "did you mean".
 - `viewport-hitl check`: schema plus lint (fail-open timeouts, `allow` rules a `deny` fully covers, `ask` without a
   reachable approver, `default: allow`, deny rules on paths no tool has). `check --tools tools.json` adds
   coverage: tools no rule mentions.
 - `viewport-hitl explain --tool issue_refund --args '{"amount": 900}'` prints the decision trace.
-- `viewport-hitl who-can allow delete_customer --context env=production` answers "which rules and grants could let
-  this through", by evaluating the rule set symbolically over tool patterns and literal conditions. The cheap,
-  useful slice of what Cedar's analysis offers.
-- `viewport-hitl init --tools <file|module>` writes a starter policy (reads allowed, writes ask, everything named).
+- `viewport-hitl explain ... --usage <rule>=<n>` supplies limit usage, and `tests:` blocks take `facts` (usage,
+  grants), so limit rules are testable offline.
+- `viewport-hitl init --tools <file>` writes a starter policy (reads allowed, everything else asks, every tool named).
 - `tests:` blocks and `policies/*.test.yaml` run with `viewport-hitl test` and are collected by the pytest plugin
-  and a vitest helper.
+  and Vitest matchers.
 - The policy digest (JCS of the merged normalized policy) is recorded on every Decision, approval and receipt.
 
 ---
@@ -412,7 +420,7 @@ Indeterminate needs a tri-state result from core's Matcher (section 12).
           ┌────────────────────  pending  ───────────────────┐
           │                   │        │                     │
   every requirement     any deny   now >= expires_at    cancel(reason)
-  met (quorum each)     (veto)     and no escalation          │
+  met (quorum each)     (veto)                               │
           │                   │        │                     │
           ▼                   ▼        ▼                     ▼
       approved             denied   expired              cancelled
@@ -420,8 +428,7 @@ Indeterminate needs a tri-state result from core's Matcher (section 12).
   consume(action_digest): re-evaluate, reserve limits, mark used once ── execution receipt
 ```
 
-- `pending` is the only non-terminal status. The status list is exactly FOUNDATIONS' list; single use is a field
-  (`consumed_at`), not a status.
+- `pending` is the only non-terminal status; single use is a field (`consumed_at`), not a status.
 - Every transition is a compare-and-set on `version` in the store. Two simultaneous answers cannot both win; the
   loser gets `conflict` with the current approval so the channel can render "Already approved by Dana".
 - `respond` is idempotent by `review.id` (Slack action ids, webhook ids, CLI-generated ids). A duplicate returns
@@ -432,14 +439,18 @@ Indeterminate needs a tri-state result from core's Matcher (section 12).
   (`(principal) -> canonical person id | None`, sync or async; a static mapping works too). A review whose resolved
   identity equals the actor's is rejected (`hitl.self_approval`). Without a resolver the check compares raw ids,
   and the docs say plainly that it is then best-effort. Opt out per approver with `self_approval: true`.
-- Membership: when an approver lists `members`, a review from anyone else is rejected (`hitl.not_a_member`) and
-  recorded on the receipt chain.
+- Membership: `members` is a list of channel identities, or `{ permission: "<name>" }`, which hands the decision to
+  the host's `reviewer(approver, identity, approval)` function. With a list, a review needs list membership and,
+  when a reviewer is set, its yes; with a permission, the reviewer decides, and a permission with no reviewer is a
+  `PolicyError` at construction. A reviewer or identity resolver that throws or times out rejects the review
+  (`hitl.not_a_member`, `hitl.identity_unavailable`). Rejections are recorded on the receipt chain.
+- One person counts once per approval: reviews are assigned to the approval's requirement slots by a maximum
+  bipartite matching in a deterministic order, and `Review.eligible_for` records which requirement a yes
+  satisfied. A webhook channel counts as one person; a signed link counts only for the approver it was issued to.
 - Approved-but-unused approvals have a `use_by`, by default the approver's `timeout` counted from the decision
   (4h for finance above). Consume after `use_by` fails and the action is asked again. It bounds how long a stale
   approval can be redeemed without looping in suspend mode when the resume is slow.
-- Escalation (designed now, ships in v0.2): an approver with `escalate: <name>` hands a timed-out step to the next
-  approver instead of applying `on_timeout`; the approval stays `pending` with a new `step_deadline`, applied lazily
-  on read and by `sweep()`.
+- Timed escalation is not in v0.1: `escalate:` on an approver is validated and reserved (section 19).
 
 ### 4.2 Approval record (`hitl/approval/v1`)
 
@@ -470,7 +481,7 @@ resume: { adapter: langgraph, thread_id: t-9, interrupt_id: "8f..." }   # what a
 trace: { traceparent: "00-..." }                                        # links spans across a suspend
 ```
 
-Unknown fields are preserved (machine record, FOUNDATIONS 1.3). A `redact` hook runs before `action.args` is
+Unknown fields are preserved (it is a machine record). Redaction (section 13) runs before `action.args` is
 persisted or sent to a channel; the digests are always over the unredacted frozen args.
 
 ### 4.3 Approvers and reviews
@@ -499,12 +510,12 @@ Helpers build reviews: `hitl.approve(by=..., reason=...)`, `hitl.deny(by=..., me
 
 Built-ins, all composable and all addressable by name from YAML:
 
-| Approver | Behavior | Ships |
-|---|---|---|
-| `human(channel, to=..., members=..., timeout=...)` | Delivers through a Channel, returns `Deferred`. What YAML `approvers:` entries construct | v0.1 |
-| `auto(fn)` | Code decides (`(request) -> Review`). For business checks that need IO the policy should not do | v0.1 |
-| `chain(a, b, ...)` | Asks in order; the first non-`escalate` review wins; all escalate means deny. The Inspect AI approver chain, made durable | v0.1 (in-process steps), v0.2 (timed escalation) |
-| `quorum(n, a, b, ...)` | Needs n approvals across the listed approvers; any deny vetoes | v0.1 |
+| Approver | Behavior |
+|---|---|
+| `human(channel, to=...)` | Delivers through a Channel, returns `Deferred`. What YAML `approvers:` entries construct |
+| `auto(name, fn)` | Code decides (`(request) -> Review`). For business checks that need IO the policy should not do |
+| `chain(name, *approvers)` | Asks in order, in process; the first non-`escalate` review wins; all escalate means deny |
+| `quorum(name, n, *approvers)` | Needs n approvals among code approvers; any deny vetoes. A quorum of people is YAML `quorum:` with `members` |
 
 LLM approvers (a model reviewing a tool call) fit the same interface and are left to users and a later version.
 
@@ -518,7 +529,8 @@ and digests the edited args and **re-evaluates the policy on them**:
   and the approval stays `pending` until they are met. An edit never inherits approval it did not earn.
 - `allow`: granted.
 
-Execution uses `granted_args`. Adapters pass edited args back through the native field (`updatedInput`, LangGraph
+Over a redacted request, edits are refused unless the rule sets `edits: redacted` (section 13). Execution uses
+`granted_args`. Adapters pass edited args back through the native field (`updatedInput`, LangGraph
 `edited_action`, `ToolApproved(override_args=...)`).
 
 ### 4.5 Messages to the model
@@ -530,10 +542,12 @@ unless the template asks for it.
 ### 4.6 Grants ("always allow")
 
 A review may carry `remember: { scope: session | thread | actor, ttl: 8h, match: exact | tool }`. The gate stores
-a Grant; later evaluations in that scope turn a matching `ask` into `allow` with `rules: [grant:<id>]`. Grants never
-override `deny` and never bypass limits. This is the portable form of Claude's `updatedPermissions` and OpenAI's
-`alwaysApprove`, so "approve for this session" behaves the same on every stack. Grants are revocable
-(`gate.grants.revoke(id)`) and partitioned by tenant.
+a Grant; later evaluations in that scope turn a matching `ask` into `allow` with `rules: [grant:<id>]`. A grant
+records the requirement the remembering reviewer's own review satisfied and applies only when every requirement of
+the new decision is among those, at quorum 1; raising a quorum voids it. Grants never override `deny`, never bypass
+limits, and never replace a call's own approval: a call that has its own approval consumes it (with any edit) even
+when a grant would also match. Rules can opt out with `grants: false`. "Approve for this session" therefore behaves
+the same on every stack. Grants are revocable (`gate.grants.revoke(id)`) and partitioned by tenant.
 
 ---
 
@@ -547,8 +561,8 @@ only pick a store.**
 **Wait (inline).** `authorize` creates the approval, delivers it, and awaits a terminal status with a timeout. The
 answer can arrive in-process (CLI prompt, fake) or from another process through the shared store (a Slack callback
 hits the web server, which calls `gate.respond`). Waiters learn about it through `store.watch(id)`: a push where
-the store supports it (Postgres `LISTEN/NOTIFY`, Redis pub/sub), exponential-backoff polling otherwise (memory is
-in-process notify). Cancellation: `AbortSignal` in TS, task cancellation in Python; cancelling the wait does not
+the store supports it (Postgres `LISTEN/NOTIFY`, in-process notify for memory), exponential-backoff polling on the
+gate's clock otherwise, plus status pull from channels that support it (section 6). Cancellation: `AbortSignal` in TS, task cancellation in Python; cancelling the wait does not
 cancel the approval. Good for CLIs, long-lived workers, and stacks without durable interrupts.
 
 **Suspend (durable).** `authorize(wait=False)` creates the approval, delivers it, and returns `status: "pending"`
@@ -558,7 +572,7 @@ the host resumes and the gate is asked again for the same action. It finds the s
 
 ```
 key = "<adapter>:<scope>:<call_id>:<action_digest>"
-scope = thread_id (LangGraph) | session_id (Claude) | trace or group id (OpenAI) | approval_id (AI SDK) | caller key
+scope = thread_id (LangGraph) | session_id (Claude) | the adapter's required scope (OpenAI, AI SDK, Pydantic AI) | caller key
 ```
 
 Re-execution after resume (LangGraph replays the node, OpenAI re-runs the approval function on the restored state,
@@ -577,7 +591,11 @@ Granting is not the end. Right before execution, in the same place for every mod
    filled, a grant was revoked). New requirements that did not exist when it was approved need their own reviews,
    and the approval returns to `pending`. Policy digest changes are recorded.
 3. Reserve limits (3.5).
-4. Compare-and-set `consumed_at`. A second consume fails (`hitl.already_used`).
+4. Compare-and-set `consumed_at`. A second consume fails (`hitl.already_used`), except a re-entry under the same
+   execution key, which returns the same grant (section 10).
+
+Execution wrappers use `redeem`, which runs these steps for an approval that must already exist and never creates
+one, so arguments tampered with after approval are refused (`hitl.not_approved`) without notifying anyone.
 
 Allowed actions without an approval go through steps 1 to 3 as well, so "check at decision, verify at execution"
 holds for everything.
@@ -586,260 +604,193 @@ holds for everything.
 
 The gate fires `on_decided(approval)` hooks after every terminal transition, wherever `respond` ran. The approval's
 `resume` field holds what the adapter needs, and each adapter ships a resumer that turns a decided approval into
-the framework's resume call (section 7). Resume payloads coming from clients are **not** trusted as decisions by
-default (section 10.5).
+the framework's resume call (section 7). Hooks run at least once, with retries on the gate's clock (section 10).
+Resume payloads coming from clients are **not** trusted as decisions by default (section 14).
 
 ---
 
-## 6. Channels
+## 6. Channels and webhook security
 
 ```ts
 interface Channel {
-  readonly name: string;                                            // "slack", "cli", "webhook", "web"
-  deliver(request: ApprovalRequest, ctx: DeliveryContext): Promise<Delivery>;   // show the request
-  update?(approval: Approval, delivery: Delivery): Promise<void>;  // reflect the final status in place
-  prompt?(request: ApprovalRequest, signal: AbortSignal): Promise<Review>;      // interactive (CLI) channels
-  receiver?(): Receiver;                                            // inbound callbacks, mounted by gate.webhooks()
+  readonly name: string;                                                   // what YAML `channel:` refers to
+  deliver?(request: ApprovalRequest, ctx: DeliveryContext): Promise<{ ref?: string } | undefined>;
+  update?(approval: Approval, deliveries: readonly Delivery[]): Promise<void>;   // reflect the outcome in place
+  prompt?(request: ApprovalRequest, signal: AbortSignal): Promise<ReviewInput | null>;  // interactive channels
+  receiver?(): Receiver;                                                   // inbound callbacks at gate.webhooks()
+  links?(request: ApprovalRequest): Promise<Record<string, string>>;      // signed response links (web)
+  status?(query: StatusQuery, ctx: DeliveryContext): Promise<readonly ReviewInput[]>;   // pull missed answers
 }
 interface Receiver {
-  verify(req: InboundRequest): Promise<Verified | Rejected>;        // signature, timestamp window, replay
-  parse(verified: Verified): Promise<Review>;                      // to a Review with a stable id and identity
+  verify(req: InboundRequest, now: number): Promise<Verified | Rejected>; // signature, timestamp window
+  parse(verified: Verified): Promise<Inbound>;                             // a Review with a stable id and identity
+  reply?(result: RespondResult, verified: Verified): Promise<InboundResponse>;
 }
 ```
 
-`ApprovalRequest` is what a channel renders: approval id, tool, redacted args, args digest (short form), risk, rule
-reasons, requester, expiry, allowed answers, whether edits are allowed, and per-approver response links.
+`ApprovalRequest` is what a channel renders: approval id, tool, redacted args and a `redacted` flag, the digest the
+reviewer must echo, risk, the rule reasons from the policy, requester, tenant, expiry, the approver and its
+destination, whether edits are allowed, and signed response links when a `web` channel is configured.
 
-| Channel | Delivery | Answers | Verification |
+| Channel | Delivery | Answers | Verification and identity |
 |---|---|---|---|
-| `cli()` | Prints a boxed summary with full args and digest | `prompt`: approve / deny / edit (opens `$EDITOR` on JSON) with reason. Identity `cli:$USER@host` | Local TTY only; refuses when stdin is not a TTY |
-| `slack(token, signing_secret)` | `chat.postMessage` Block Kit card with Approve / Deny buttons; `update` edits the card on decision | `block_actions` interaction payloads at `gate.webhooks()` | Slack signing: `v0=` HMAC-SHA256 over `v0:{timestamp}:{raw_body}`, 5 minute window, constant-time compare. Identity `slack:<user_id>` checked against `allow` |
-| `webhook(url, secret)` | POSTs the request as JSON signed per Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64 HMAC-SHA256>`) | The receiver POSTs a Review back to `gate.webhooks()`, signed the same way | Standard Webhooks both directions; `webhook-id` dedupes replays |
-| `web(base_url, secret)` | Sends nothing by itself; produces per-approver signed links other channels (email, chat) can include. The minimal approval page ships in v0.2 | The page posts back to `gate.webhooks()` | Link tokens: HMAC-SHA256 over `{approval_id, approver, action_digest, exp}`, single use via store CAS, short expiry |
+| `terminal()` | Prints a summary with full args and digest | `prompt`: approve, deny or edit (JSON in `$EDITOR`) with an optional reason | Local TTY only; refuses when stdin is not a terminal, so a piped agent can never be approved by stdin. Identity `cli:$USER@host` |
+| `slack({ token, signingSecret })` | `chat.postMessage` Block Kit card with Approve and Deny buttons; `update` edits the card | `block_actions` payloads at `gate.webhooks()` | Slack `v0=` HMAC-SHA256 over `v0:{timestamp}:{raw_body}`, 5 minute window, constant-time compare. Identity `slack:<user_id>` from the verified payload. Model-written text is escaped (no injected links or mentions) |
+| `webhook({ url, secret, inboundSecret })` | POSTs the request as JSON signed per Standard Webhooks | The receiver POSTs a review back, signed with the inbound secret (default: the same secret) | Standard Webhooks both ways; `webhook-id` is the review id, so a replay is a duplicate. The secret authenticates the channel, not a person: the reviewer is recorded as `webhook:<channel>:<by>` and can never pose as another channel's member. A webhook channel counts as one person, so quorum above 1 on it is a load error |
+| `web({ baseUrl, secret })` | Produces per-approver signed links other channels include; the approval page itself is not part of v0.1 | Link callbacks at `gate.webhooks()` | HMAC-signed JCS claims `{approval_id, approver, action_digest, exp}`, single use through the store, capped at the approval's expiry; a link review counts only for its own approver |
+| `console({ url })` | HMAC-signed, typed deliveries to Viewport Console, configured by `VIEWPORT_HITL_CONSOLE_URL` | Reviews signed by Console's Ed25519 key | The gate holds only Console's public key, so a reader of the app's environment can deliver requests but cannot forge answers. Identity forced to `console:<user>`; every message has a checked `type`. Python uses the `sign` extra for Ed25519; TypeScript uses WebCrypto |
 
-Secrets come from code or env (`VIEWPORT_HITL_SLACK_TOKEN`, `VIEWPORT_HITL_SLACK_SIGNING_SECRET`,
-`VIEWPORT_HITL_WEBHOOK_SECRET`), never from policy YAML. Channels register by name; YAML refers to the name.
-Channel failures surface as `hitl.channel_failed`; an approval that could not be delivered to any channel fails
-closed (`deny`, `hitl.no_approver`).
+Secrets come from code or the environment, never from policy YAML. Channels register by name and YAML refers to the
+name. A delivery failure surfaces as `hitl.channel_failed`; an approval no channel could deliver fails closed
+(`hitl.no_approver`). With no channels configured, the default approver uses Console when
+`VIEWPORT_HITL_CONSOLE_URL` is set, then the terminal on a TTY, else nothing: an environment variable never
+overrides channels configured in code.
 
-`gate.webhooks()` returns a framework-neutral handler: a Fetch API `(Request) => Promise<Response>` in TS (works in
-Next, Hono, Workers, Express via adapter) and an ASGI app in Python (FastAPI/Starlette mount; a plain
-`handle(method, path, headers, body)` for anything else). It always reads the raw body before parsing, as signature
-verification requires.
+`gate.webhooks()` is one inbound handler for every channel: a Fetch `(Request) => Promise<Response>` in TypeScript
+and an ASGI app in Python (plus `handle(method, path, headers, body)` for any server). It routes by the channel name
+in the path, reads the raw body before anything parses it, bounds its size, and verifies before parsing.
+
+**Status pull, both ways.** An answer can be missed (a webhook that never arrived). A channel may implement
+`status(query)`; the wait loop (every `statusInterval`, on the gate's clock) and `sweep()` pull reviews the gate has
+not seen, and a review is applied once whichever way it arrives. The reply must be signed by the peer and be about
+this approval. In the other direction, `gate.webhooks()` serves `GET <base>/<channel>/approvals/<id>`: only the
+channel that was asked may read, the read is signed (Ed25519 for Console, the inbound secret for webhooks), and the
+reply carries the lifecycle, never the arguments, signed with the outbound secret.
 
 ---
 
 ## 7. Framework integrations
 
 Principle: **use each framework's native pause and resume, and also enforce at execution.** The native hook gives
-the right UX (LangGraph interrupt, OpenAI interruptions, Claude defer). The execution wrapper is the security
-boundary: it verifies, right before the side effect, that the args about to run digest to an approved, unconsumed
-approval, and consumes it. Adapters install both whenever they own the tool definitions.
+the right experience (a LangGraph interrupt, OpenAI interruptions, a Claude hook decision). The execution wrapper is
+the security boundary: right before the side effect it redeems an approval that already exists for exactly the
+arguments about to run (`gate.redeem`, which never creates an approval), and consumes it. Adapters install both
+whenever they own the tool definitions.
 
-Each adapter exports the framework's own hook under the framework's own name, plus `tools(gate, tools)` where the
-framework has a tool list, plus a resumer.
+Each adapter exports the framework's own concept by name (`middleware`, `hooks`, `canUseTool`, `tools`, `approval`,
+`toolset`) plus a resumer where the framework has one. Adapters recognize an already gated tool and unwrap it, so a
+call is never gated twice.
 
-### 7.1 Summary table (versions verified 2026-11-25)
+**Executed equals approved.** Every adapter digests the value that will actually execute: the framework's validated
+arguments, with secret wrapper types revealed before canonicalization and non-JSON values refused. Granted arguments
+are validated again, and a call whose arguments change under validation is refused (`hitl.args_unstable`). A shared
+conformance suite in both languages proves, for every exported adapter entry point, that the arguments executed are
+the arguments approved (by JCS), including mutation cases, and fails CI if an adapter has no fixture.
 
-| Stack | Native mechanism | Exact APIs HITL uses | Durable across restarts | Verified version | Docs |
-|---|---|---|---|---|---|
-| LangGraph / LangChain v1 (Py) | `interrupt()` inside `AgentMiddleware.wrap_tool_call`, resume with `Command(resume={interrupt_id: value})`, checkpointer | `langchain.agents.middleware.AgentMiddleware.wrap_tool_call/awrap_tool_call(request: ToolCallRequest, handler)`, `langgraph.types.interrupt(value, response_schema=...)`, `Command`, `ToolMessage` short-circuit | Yes (checkpointer: `InMemorySaver`, `SqliteSaver`, `PostgresSaver`) | langgraph 1.2.24, langchain 1.5.2, langgraph-checkpoint 4.3.2 | docs.langchain.com/oss/python/langgraph/interrupts, /oss/python/langchain/human-in-the-loop, /oss/python/langchain/middleware |
-| LangGraph / LangChain v1 (JS) | same | `createMiddleware({ name, wrapToolCall })`, `interrupt(value, { responseSchema })`, `Command`, `isInterrupted` | Yes (`MemorySaver`, checkpoint-sqlite, checkpoint-postgres) | @langchain/langgraph 1.7.5, langchain 1.6.8 | docs.langchain.com/oss/javascript/langgraph/interrupts |
-| Claude Agent SDK (TS) | PreToolUse hook `permissionDecision: 'defer'` then `resume: sessionId`; or in-process `canUseTool` | `Options.hooks.PreToolUse[{ matcher, hooks, timeout }]`, `hookSpecificOutput.{permissionDecision, permissionDecisionReason, updatedInput}`, `CanUseTool(toolName, input, { signal, toolUseID, suggestions, ... }) => PermissionResult`, result `deferred_tool_use` | Yes with `defer` (one tool call per turn; session persisted on disk) | @anthropic-ai/claude-agent-sdk 0.3.332 | code.claude.com/docs/en/agent-sdk/permissions, /agent-sdk/hooks, /hooks#defer-a-tool-call-for-later |
-| Claude Agent SDK (Py) | same | `ClaudeAgentOptions(hooks={"PreToolUse": [HookMatcher(matcher, hooks, timeout)]})`, `can_use_tool(tool_name, input, ToolPermissionContext) -> PermissionResultAllow/Deny`, `ResultMessage.deferred_tool_use` | Yes with `defer` | claude-agent-sdk 0.2.189 | code.claude.com/docs/en/agent-sdk/python |
-| OpenAI Agents SDK (TS) | `needsApproval` then `result.interruptions`, `state.approve/reject`, `RunState.toString/fromString`, `run(agent, state)` | `tool({ needsApproval: (runContext, input, callId) => Promise<boolean> })`, `RunToolApprovalItem.rawItem.callId`, `state.reject(item, { message })`, tool input guardrails `defineToolInputGuardrail` | Yes (serialized RunState) | @openai/agents 0.22.0 | openai.github.io/openai-agents-js/guides/human-in-the-loop |
-| OpenAI Agents SDK (Py) | same | `function_tool(needs_approval=callable(ctx, args, call_id))`, `ToolApprovalItem.call_id`, `state.approve/reject(item, rejection_message=)`, `RunState.to_string / await RunState.from_string`, `@tool_input_guardrail` | Yes | openai-agents 0.26.0 (approvals since 0.8.0) | openai.github.io/openai-agents-python/human_in_the_loop |
-| Vercel AI SDK | call-level `toolApproval` returning `'user-approval'`; call ends with `tool-approval-request` parts; caller appends `tool-approval-response` and calls again | `generateText/streamText/ToolLoopAgent({ toolApproval, experimental_toolApprovalSecret })`, `ToolApprovalStatus`, `useChat().addToolApprovalResponse` | Yes (stateless: state is the message list) | ai 7.0.181 (tool-level `needsApproval` deprecated in v7) | ai-sdk.dev/docs/ai-sdk-core/tools-and-tool-calling |
-| Mastra (v0.2) | `requireToolApproval` (agent call option) / `requireApproval` (tool), stream chunk `tool-call-approval`, `approveToolCall/declineToolCall({ runId, toolCallId })` | as listed | Yes (Mastra storage, `recoverResume`) | @mastra/core 1.86.0 | mastra.ai/docs/agents/agent-approval |
-| Pydantic AI (Py, v0.2) | deferred tools: `ApprovalRequiredToolset`, run output `DeferredToolRequests`, resume with `DeferredToolResults(approvals={id: ToolApproved / ToolDenied})` | `ApprovalRequiredToolset(approval_required_func)`, `ToolApproved(override_args=)`, `ToolDenied(message=)`, `ctx.tool_call_approved` | Yes (message history) | pydantic-ai-slim 2.74.0 | ai.pydantic.dev/deferred-tools |
-| Any loop / plain functions | `gate.wrap(tool)`, `@gate`, `gate.authorize` | core `Tool` / `ToolMiddleware` | Suspend mode | n/a | this doc |
+| Stack | Native mechanism | Durable across restarts | Verified against |
+|---|---|---|---|
+| LangGraph / LangChain v1 (Python, TypeScript) | `interrupt()` inside `wrap_tool_call` middleware, resume with `Command(resume={interrupt_id: ...})`, checkpointer | Yes (checkpointer) | langgraph 1.2, langchain 1.5 (Python); @langchain/langgraph 1.7, langchain 1.6 (TypeScript) |
+| Claude Agent SDK (Python, TypeScript) | `PreToolUse` hook decisions (`allow`, `deny`, `defer`), `canUseTool`, wrapped SDK MCP tools | With `defer` (non-interactive, one call per turn) | claude-agent-sdk 0.2; @anthropic-ai/claude-agent-sdk 0.3 |
+| OpenAI Agents SDK (Python, TypeScript) | `needs_approval`, `result.interruptions`, `state.approve/reject`, serialized `RunState` | Yes (serialized state) | openai-agents 0.26; @openai/agents 0.22 |
+| Vercel AI SDK (TypeScript) | Call-level `toolApproval` returning `user-approval`; `tool-approval-request` / `tool-approval-response` parts | Yes (the message list is the state) | ai 7 |
+| Pydantic AI (Python) | Deferred tools: `ApprovalRequired`, `DeferredToolRequests`, `DeferredToolResults` | Yes (message history) | pydantic-ai-slim 2.7 |
+| Any loop or plain function | `gate.wrap(tool)`, `@gate` / `gate.tool({...})`, `gate.authorize` | Suspend mode | |
 
-Inspect AI (inspect-ai 0.3.292) is prior art, not an adapter target in v0.1. Its ordered approver chain with
-`escalate` and fail-closed default is what `chain()` generalizes, made durable and remote.
+### 7.1 LangGraph (`hitl.langgraph`, `@viewportai/hitl/langgraph`)
 
-### 7.2 LangGraph (`hitl.langgraph`, `@viewportai/hitl/langgraph`)
+- `middleware(gate)` is an `AgentMiddleware` with `wrap_tool_call` (and the async form). Per call it builds the
+  action from the tool call and the LangGraph config (`thread_id` becomes `context.thread_id`) and authorizes in
+  suspend mode. Allow runs the handler with the frozen arguments. Deny returns an error `ToolMessage` with the reason
+  and never calls the handler. Ask calls `interrupt(value)`, where the value is LangChain's per-call `tool_approval`
+  request plus a `viewport` key (approval id, digest, risk, rules, reason, expiry), so existing LangGraph UIs render
+  it. The approval is consumed in the same wrapper right before the tool runs.
+- On resume LangGraph replays the tool call; the idempotency key (`langgraph:<thread_id>:<tool_call_id>:<digest>`)
+  finds the same approval. The resume value is a wake-up by default and the decision is read from the store. With
+  `trust_resume=True` a native `approve | edit | reject | respond` decision is recorded as a review with
+  `decided_via: resume_payload`. Woken too early, it interrupts again with a new interrupt id; `resume()` reads the
+  latest ids.
+- `createAgent` in TypeScript accepts only LangChain tools, so core or gated tools go through `tools(gate, [...])`.
+  `tools` also serves custom graphs: the gate runs inside the tool, so `interrupt()` fires in `ToolNode`. With
+  several calls in one bare `ToolNode` task, LangGraph replays every call in the task on resume; gated calls are
+  safe to replay, other tools in that node must be idempotent. Prefer one `Send` per call.
+- `resumer(graph)` is an `on_decided` hook that resumes the right thread with a wake-up.
+- A checkpointer is required; without one the first gated call fails with `hitl.checkpointer_required` (in
+  TypeScript wrapped by LangChain as the `cause` of a `MiddlewareError`) rather than waiting in memory.
 
-```python
-agent = create_agent(model, tools, middleware=[hitl.langgraph.middleware(gate)], checkpointer=saver)
-result = agent.invoke({"messages": [...]}, config, version="v2")   # GraphOutput.interrupts holds pending approvals
-# later, after Slack approved it (any process):
-agent.invoke(hitl.langgraph.resume(result.interrupts), config)     # Command(resume={interrupt_id: {...}})
-```
+### 7.2 Claude Agent SDK (`hitl.claude_agent_sdk`, `@viewportai/hitl/claude-agent-sdk`)
 
-- `middleware(gate)` is an `AgentMiddleware` implementing `wrap_tool_call` / `awrap_tool_call` (per-call, the mode
-  LangChain recommends for new agents). Per call: build Action from `request.tool_call` (`id`, `name`, `args`) and
-  `request.runtime` (`config["configurable"]["thread_id"]` becomes `context.thread_id`), `authorize(wait=False)`.
-  - allow: `handler(request)` with args swapped for the frozen copy via `request.override(tool_call=...)`.
-  - deny: return `ToolMessage(content=auth.message, tool_call_id=..., status="error")` without calling the handler.
-  - pending: call `interrupt(value)` where `value` is a superset of LangChain's per-call `tool_approval` request
-    (`{"type": "tool_approval", "tool_call_id", "name", "args", "description"}`) plus a `viewport` key with the
-    approval id, digest, risk, rules and expiry. `response_schema` is the decision union, so LangGraph validates
-    resume values. Existing LangGraph UIs therefore render it.
-- On resume LangGraph replays `wrap_tool_call`; the idempotency key (`langgraph:<thread_id>:<tool_call_id>:<digest>`)
-  finds the same approval. The resume value is read as: `{"viewport_approval_id": id}` (wake-up, decision read from
-  the store, the default) or, with `trust_resume=True`, a native `approve | edit | reject | respond` decision recorded
-  as a Review with `decided_via: resume_payload`. LangChain's decision names map to Viewport's: `approve` to
-  approve, `edit` to approve with `edited_args`, `reject` to deny with message, `respond` to deny with message
-  returned as a normal (non-error) ToolMessage.
-- Still pending on resume (woken too early): interrupt again with the same value; LangGraph keeps it pending.
-- Parallel tool calls: `create_agent` sends one `Send` per call, so each gated call is its own task with its own
-  interrupt id; `resume(interrupts)` builds the id map.
-- Custom graphs: `hitl.langgraph.tools(gate, tools)` wraps `BaseTool`s so `interrupt()` fires inside `ToolNode`
-  (which re-raises `GraphBubbleUp`). Documented caveat from LangGraph: with several calls inside one bare
-  `ToolNode` task, every call in that task replays on resume; the gate's idempotency makes the replays safe but the
-  underlying non-gated tools must be idempotent too. Prefer `create_agent` or one `Send` per call.
-- `hitl.langgraph.resumer(graph)` registers an `on_decided` hook that resumes the right thread with
-  `Command(resume={interrupt_id: {"viewport_approval_id": id}})`, using `approval.resume`.
-- Requires a checkpointer; the middleware raises `HitlError("hitl.checkpointer_required")` at first use without one,
-  rather than silently waiting in memory.
+- `hooks(gate, only=...)` returns `PreToolUse`, `PostToolUse` and `PostToolUseFailure` hooks. `PreToolUse` is the only
+  layer that sees every call (calls approved by allow rules or the permission mode never reach `can_use_tool`), so it
+  is where the gate decides. `only` (globs) compiles to an anchored regex matcher and is re-checked with core's
+  `glob`; tools outside it stay under Claude's own permissions.
+- Allow answers `permissionDecision: "allow"` with `updatedInput` set to the frozen or edited arguments. Deny answers
+  with the reason. Ask waits in the hook by default; `mode="suspend"` answers `defer`, which Claude honors only in
+  non-interactive runs with one tool call per turn, so with several calls in flight the hook waits instead and never
+  fails open.
+- The hooks set `on_failure: block`, because the SDK otherwise lets a tool run when its hook throws. The hook timeout
+  defaults to the largest policy timeout plus a margin; each wait is bounded below it and then denies
+  (`hitl.hook_timeout`), so the SDK's timeout never decides.
+- `tools(gate, defs, server=...)` wraps SDK MCP tool handlers. Handlers get no tool use id, so the hook hands the
+  wrapper a ticket keyed by tool name, arguments digest and session; a call with no matching ticket is refused, and
+  identical calls waiting from several sessions on an unbound server are refused (`hitl.ticket_ambiguous`) unless
+  the server is bound to a session. Built-in tools have no wrapper: the hook consumes and the post hooks settle.
+- `can_use_tool(gate)` serves apps that use Claude's own permission prompt flow; it waits in process. Python needs
+  the SDK's keep-alive `PreToolUse` hook for it, which the adapter includes. `resumer()` resumes a deferred session.
 
-TS: `middleware(gate)` from `@viewportai/hitl/langgraph` is `createMiddleware({ name: "viewport-hitl", wrapToolCall })`, same behavior.
-The per-call request keys are snake_case in both LangChain languages (only batched mode differs), so one wire shape.
+### 7.3 OpenAI Agents SDK (`hitl.openai_agents`, `@viewportai/hitl/openai-agents`)
 
-### 7.3 Claude Agent SDK (`hitl.claude_agent_sdk`, `@viewportai/hitl/claude-agent-sdk`)
+- `tools(gate, tools, scope=..., action=...)` sets, per tool, `needs_approval` (true only while an approval is
+  pending), a tool input guardrail that refuses anything not granted (policy denials never reach a person or the
+  tool), and an execution wrapper that redeems right before the function runs. A `scope` or an `action` hook is
+  required, so approval keys never rest only on client-controlled ids (`hitl.scope_required`).
+- `run(agent, input, gate=...)` resolves each interruption from the gate: wait mode waits for each decision;
+  `wait=False` returns `Suspended(state, approvals)`. `resume(agent, saved, gate=...)` restores the state, which the
+  SDK documents as unauthenticated, ignores approvals written into it, and decides every pending item again from the
+  store without creating approvals. The TypeScript adapter binds the SDK-prepared input; the Python adapter parses
+  with the SDK's own function schema and refuses prebuilt tools that could change arguments.
+- Hosted MCP tools in TypeScript: `onApproval(gate)` waits for the decision and consumes it.
 
-```python
-options = ClaudeAgentOptions(hooks=hitl.claude_agent_sdk.hooks(gate, only="mcp__payments__*"))
-```
+### 7.4 Vercel AI SDK (`@viewportai/hitl/ai-sdk`)
 
-- `hooks(gate, only=None)` returns `{"PreToolUse": [HookMatcher(matcher=..., hooks=[...], timeout=...)]}`. `only`
-  (a glob or list) becomes the SDK matcher, so built-in tools outside it stay under Claude's own permissions;
-  without `only`, every tool is gated and the policy must cover built-ins (`viewport-hitl init --tools` writes them). PreToolUse is the
-  only layer that sees every call (calls approved by allow rules or the permission mode never reach
-  `can_use_tool`), so it is the default. Per call: Action from `tool_name`, `tool_input`, `tool_use_id`,
-  `session_id` (scope), then `authorize`:
-  - allow: `permissionDecision: "allow"` with `updatedInput` = frozen (or edited) args. Note: a hook allow does not
-    skip the SDK's own deny rules, which only makes things stricter.
-  - deny: `permissionDecision: "deny"` with `permissionDecisionReason` = `auth.message`.
-  - pending, suspend mode (default when a durable store is configured): `permissionDecision: "defer"`. The run ends
-    with `stop_reason: "tool_deferred"` and `deferred_tool_use`. Resume with `resume=session_id` and no prompt; the
-    hook fires again for the same `tool_use_id` and returns the stored decision. `hitl.claude_agent_sdk.resumer()`
-    does this and re-passes `permission_mode` (the SDK does not restore it).
-  - pending, wait mode (memory store, or `mode="wait"`): the hook awaits the decision. Hook `timeout` is set from
-    the approval timeout because SDK defaults differ by doc and source (60s vs 600s).
-- Limits we document honestly: `defer` works only when the turn has a single tool call; with several, the SDK
-  ignores `defer` with a warning. The adapter detects that case (a second PreToolUse in the same turn before the
-  first resolves) and falls back to wait mode for that turn, so it never fails open.
-- `can_use_tool(gate)` is offered for users who want Claude's own prompt flow and "always allow" suggestions: it
-  waits in process and maps `remember` grants to `updatedPermissions` with destination `session`. The Python SDK
-  needs the documented keep-alive PreToolUse hook for `can_use_tool`; the adapter includes it.
-- Tools defined with `@tool` / `tool()` through an SDK MCP server are named `mcp__<server>__<tool>`; policies match
-  them with globs (`mcp__payments__*`). `hitl.claude_agent_sdk.tools(gate, server_tools)` also wraps the handlers,
-  so execution-time digest verification applies to your own tools.
+- `approval(gate, tools)` returns `{ tools, toolApproval }`: the tools with execution-time redemption around each
+  `execute`, and the call-level `toolApproval` (tool-level `needsApproval` is deprecated in AI SDK 7). Allow maps to
+  `approved`, deny to `{ type: "denied", reason }`, ask to `{ type: "user-approval", reason }`.
+- The SDK is stateless: a call ends with `tool-approval-request` parts and the next call carries responses.
+  `responses(gate, messages)` appends `tool-approval-response` parts from the store, answers only requests without a
+  tool result, and strips responses a client put in the messages. Keys use the tool call id plus a required scope.
+  Provider-executed tools ignore `toolApproval`; the adapter warns about them at setup.
 
-### 7.4 OpenAI Agents SDK (`hitl.openai_agents`, `@viewportai/hitl/openai-agents`)
+### 7.5 Pydantic AI (`hitl.pydantic_ai`)
 
-```python
-agent = Agent(name="support", tools=hitl.openai_agents.tools(gate, [issue_refund]))
-result = await hitl.openai_agents.run(agent, "Refund A-1002 for $900")   # wait mode: resolves interruptions inline
-```
+`toolset(gate, tools)` wraps functions, tools or a whole toolset. Asks raise `ApprovalRequired`, so the run ends with
+`DeferredToolRequests` (give the agent `output_type=[..., DeferredToolRequests]`); policy denials are tool failures
+the model sees. `results(gate, requests)` builds `DeferredToolResults` from the store; `override_args` are accepted
+only when they equal the approved arguments or the approver's edit. A scope or an action hook is required.
 
-- `tools(gate, tools)` accepts plain functions or `FunctionTool`s and sets, per tool:
-  - `needs_approval=callable(ctx, args, call_id)`: `True` when `gate.evaluate(action).effect == "ask"` and no
-    decided approval exists for the key. (Note: the SDK forces manual approval when it altered the args during
-    validation; the gate then evaluates the args it actually gets.)
-  - a tool input guardrail that returns `reject_content(auth.message)` on `deny`, so policy denials never reach a
-    human or the tool.
-  - an execution wrapper that verifies digest and consumes the approval right before the function runs.
-- `run(agent, input, gate=..., **runner_kwargs)` loops: `Runner.run`, for each `result.interruptions` item
-  `authorize` (key `openai-agents:<trace or group id>:<call_id>:<digest>`), then `state.approve(item)` or
-  `state.reject(item, rejection_message=auth.message)`, and re-runs with `result.to_state()` until no interruptions.
-- Suspend mode: `run(..., wait=False)` returns `Suspended(state=result.to_state(), approvals=[...])`. Persist
-  `state.to_string()` wherever you like (the approval record can hold a reference). `resume(agent, state_string)`
-  restores with `RunState.from_string`, re-checks every pending item against the store (the snapshot is
-  unauthenticated per SDK docs), applies approve/reject, and continues.
-- TS mirrors it: `tool({ needsApproval })`, `defineToolInputGuardrail`, `state.approve(item)` /
-  `state.reject(item, { message })`, `RunState.fromString(agent, str)`.
-- Hosted MCP tools: `hostedMcpTool({ requireApproval: "always", onApproval: onApproval(gate) })` (wait mode;
-  `onApproval` from `@viewportai/hitl/openai-agents`), or leave `onApproval` unset so they flow through `interruptions` like function tools. Local MCP in Python:
-  `MCPServer(require_approval=hitl.openai_agents.require_approval(gate))` (callable form). Local MCP in TS has no
-  approval option in 0.22.0: the adapter wraps tools from `getAllMcpTools()` with `needsApproval`.
+### 7.6 Plain loops and any other stack
 
-### 7.5 Vercel AI SDK (`@viewportai/hitl/ai-sdk`)
-
-```ts
-const result = await generateText({ model, ...approval(gate, tools) });
-```
-
-- `approval(gate, tools)` returns `{ tools, toolApproval, experimental_toolApprovalSecret }`: the tools with
-  execution-time verification wrapped around each `execute`, plus the call-level approval option. `toolApproval` is the generic
-  function form: allow maps to `'approved'`, deny to `{ type: 'denied', reason }` (the model sees the reason), ask to
-  `{ type: 'user-approval', reason }`. Tool-level `needsApproval` is deprecated in v7, so the adapter uses the
-  call-level option.
-- The SDK is stateless: the call ends with `tool-approval-request` parts and the next call carries
-  `tool-approval-response` parts. The adapter keys approvals by `approvalId` and `toolCallId`, and
-  `responses(gate, messages)` appends `tool-approval-response` parts for approvals decided through any
-  channel. With `useChat`, `addToolApprovalResponse` from the UI is a resume payload: by default the server
-  re-checks the store (or the AI SDK signature plus the user's identity when the UI is the channel, via
-  `uiChannel()`).
-- Provider-executed tools
-  ignore `toolApproval` in the SDK; the adapter warns on them at setup.
-- To confirm while building: whether `toolApproval` may return a Promise. If it must be sync, the adapter evaluates
-  with pre-loaded facts and the execute wrapper stays the authoritative check.
-
-### 7.6 Mastra (`@viewportai/hitl/mastra`, v0.2)
-
-`agent.stream(input, { requireToolApproval: requireToolApproval(gate) })` plus `resumer(agent)` (both from
-`@viewportai/hitl/mastra`), which calls `agent.approveToolCall({ runId, toolCallId })` or
-`declineToolCall({ runId, toolCallId, reason })` when an approval is decided. `tools(gate, tools)` sets
-`requireApproval` and uses `beforeApproval` to reject policy denials before a human sees them.
-
-### 7.7 Pydantic AI (`hitl.pydantic_ai`, v0.2)
-
-`toolset(gate, tools)` returns an `ApprovalRequiredToolset` whose `approval_required_func` asks the gate, wrapping a
-toolset whose functions verify digests at execution. Runs end with `DeferredToolRequests`; `hitl.pydantic_ai.results(
-gate, requests)` builds `DeferredToolResults(approvals={tool_call_id: ToolApproved(override_args=...) |
-ToolDenied(message=...)})` from the store for the next `agent.run(..., deferred_tool_results=...)`.
-
-### 7.8 Plain loops and any other stack
-
-`gate.wrap(tool)` (ToolMiddleware) and `@gate` work anywhere a function runs. For hand-written tool-use loops on
-the Anthropic or OpenAI APIs, `authorize(wait=False)` returns `pending` and the loop returns a tool result such as
-"awaiting approval apr_..." or stops; the key is built from the provider's tool call id.
+`gate.wrap(tool)` (a core `ToolMiddleware`), `@gate` and `gate.tool({...})` work anywhere a function runs. For a
+hand-written tool loop, `authorize(action, wait=False)` returns `pending` and the loop returns a tool result such as
+"awaiting approval" or stops; the key is built from the provider's tool call id.
 
 ---
 
 ## 8. Stores
 
-```ts
-interface ApprovalStore {
-  createOrGet(approval: NewApproval, key: string): Promise<{ approval: Approval; created: boolean }>;
-  get(id: string): Promise<Approval | null>;
-  findByKey(key: string): Promise<Approval | null>;
-  update(id: string, expectedVersion: number, patch: ApprovalPatch): Promise<Approval | Conflict>;   // CAS
-  appendReview(id: string, expectedVersion: number, review: Review): Promise<Approval | Conflict | Duplicate>;
-  list(query: { status?; scope?; tool?; before?; limit; cursor? }): Promise<Page<Approval>>;
-  dueForExpiry(now: Date, limit: number): Promise<Approval[]>;
-  watch?(id: string, signal: AbortSignal): AsyncIterable<Approval>;   // optional push
-}
-interface LimitStore {
-  reserve(key: string, window: Window, amount: number, max: number, ttl: Duration, now: Date): Promise<Reservation | Exceeded>;
-  commit(reservationId: string): Promise<void>;
-  release(reservationId: string): Promise<void>;
-  usage(key: string, window: Window, now: Date): Promise<number>;
-}
-interface GrantStore { put(grant); find(scope, tool, now); revoke(id) }
-interface ReceiptStore {
-  append(entry: ReceiptEntry, expectedHead: Digest | null): Promise<Receipt | Conflict>;   // CAS on chain head
-  head(): Promise<{ seq: number; digest: Digest } | null>;
-  read(fromSeq?: number): AsyncIterable<Receipt>;
-}
-```
+A store holds everything the stateless gate needs: approvals, limit reservations, grants, invariant history,
+executions, a per-tenant secret for redaction where configured, and optionally receipts. One `HitlStore` object
+implements all of it; Python mirrors the TypeScript interfaces as async `Protocol`s.
 
-One `Store` object usually implements all four (`hitl.sqlite(path)` does). Python mirrors these as `Protocol`s
-with async methods.
+- **Approvals:** idempotent `create_or_get` by idempotency key; every transition is `update(next, expected_version)`
+  with the full record, compare-and-set on `version`; `watch(id)` pushes changes where the store can; reads filter
+  by tenant in the query itself.
+- **Limits:** atomic `reserve` over a sliding window, `commit` on success, `release` on failure, expiry after
+  `reservation_ttl`, and `hold` for reservations of a consumed execution that has not settled yet.
+- **Executions:** put-if-absent at consume, compare-and-set at settle, leases with renew and takeover (section 10).
+- **History:** bounded per scope, with write-ahead pending entries (section 12).
+- **Receipts:** compare-and-set append on each chain head, one chain per tenant, paged reads (section 9).
 
-| Store | Ships | Notes |
-|---|---|---|
-| `memory()` | v0.1, default | Process-local, in-process notify. Tests and single-process tools |
-| `sqlite(path)` | v0.1 | Default path `.viewport/hitl.sqlite`. WAL mode, `BEGIN IMMEDIATE` for CAS, `UNIQUE(idempotency_key)`. Python: stdlib `sqlite3` in a worker thread (no extra dep). TS: `node:sqlite` when available (Node >= 22.13, unflagged), else the optional peer `better-sqlite3` |
-| `postgres(dsn)` | v0.1 (pending owner yes, 17.1) | `UPDATE ... WHERE id = $1 AND version = $2`, `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING`, `LISTEN/NOTIFY` for `watch` |
-| `redis(url)` | v0.2 | Lua scripts for CAS and sliding-window limits, pub/sub for `watch`. Receipts stay in a durable store |
-| Files (receipts only) | v0.1 | `receipts="path.jsonl"`: append-only JSONL with an exclusive lock for CAS on the head |
+| Store | Notes |
+|---|---|
+| `memory()` | Default. Process-local, in-process notify. Tests and single-process tools |
+| `sqlite(path)` | Default path `.viewport/hitl.sqlite`. WAL mode, `BEGIN IMMEDIATE` for compare-and-set, `UNIQUE(idempotency_key)`. Python: stdlib `sqlite3` on a worker thread. TypeScript: `node:sqlite` when available (Node 22.13+), else the optional peer `better-sqlite3` |
+| `postgres(dsn)` | `UPDATE ... WHERE id = $1 AND version = $2`, `INSERT ... ON CONFLICT DO NOTHING RETURNING`, one shared `LISTEN` connection per store fanned out by approval id, lease arithmetic on the database clock. Python: psycopg 3; TypeScript: `pg` |
+| Files (receipts only) | `receipts="path.jsonl"`: append-only JSONL with an exclusive lock for compare-and-set on the head, per-tenant chains in a sibling folder |
 
-`hitl.testing.store_contract(make_store)` (Py) / `storeContract(makeStore)` (TS) is the public conformance suite
-for third-party stores: CAS races with many concurrent writers, idempotency, expiry, limit reservations under
-contention, receipt head conflicts.
+`readonly: true` opens SQLite or Postgres with no migrations and no writes (`hitl.read_only`), for dashboards. The
+public `store_contract(make_store)` / `storeContract(name, makeStore)` suite covers compare-and-set races with many
+concurrent writers, idempotency, expiry, reservations under contention, executions, history, tenant filters and
+receipt head conflicts. A store that cannot be reached denies (`hitl.store_unavailable`).
 
 ---
 
@@ -847,109 +798,257 @@ contention, receipt head conflicts.
 
 ### 9.1 Receipts (`hitl/receipt/v1`)
 
-One chain per receipt store. Entry kinds: `decision` (every evaluated action), `approval_requested`,
-`approval_response`, `approval_decided`, `executed` (ok or error type). The full lifecycle of any action can be
-reconstructed from the chain.
+Entry kinds: `decision` (every evaluation, with `phase: consume` when re-checked at consume), `approval_requested`,
+`approval_response` (accepted or rejected, with the code), `approval_decided`, `executed` (with the execution key and
+`ok` or the error type, including `hitl.unsettled`), and `operator_action` (`{ action, target, by }`: what an operator
+or control plane did, such as clearing tainted history). The full lifecycle of any action can be reconstructed from
+the chain.
 
 ```json
-{"$schema":"https://getviewport.com/schemas/hitl/receipt/v1.json","id":"rcp_01JDQ8...","seq":42,
- "kind":"approval_decided","at":"2026-11-25T10:41:12.004Z","approval_id":"apr_01JDQ7...",
- "action":{"tool":"issue_refund","call_id":"toolu_01","args_digest":"sha256:4f1c...","actor_id":"user:42"},
- "policy_digest":"sha256:77aa...","rules":["large-refunds"],"effect":"ask","risk":30,
- "status":"approved","decided_by":"slack:U01ABC",
+{"kind":"approval_decided","approval_id":"apr_01JDQ7...","tenant":"acme",
+ "action":{"tool":"issue_refund","call_id":"toolu_01","args_digest":"sha256:4f1c...","action_digest":"sha256:9a0b..."},
+ "policy_digest":"sha256:77aa...","rules":["large-refunds"],"effect":"ask","risk":30,"status":"approved",
+ "decided_by":"slack:U01ABC","id":"rcp_01JDQ8...","seq":42,"at":"2026-11-25T10:41:12.004Z",
  "prev_digest":"sha256:5e2d...","entry_digest":"sha256:c0ff..."}
 ```
 
-- Canonical JSON v1 rules (the `viewport.run_receipt/v1` rules, implemented in core): no floats, snake_case keys,
-  sorted keys, minimal escaping. `entry_digest = "sha256:" + sha256(canonical_json(entry without digests) +
-  (prev_digest ?? ""))`. This is why receipts store `args_digest` and never raw args: tool args contain floats and
-  arbitrary keys that canonical JSON v1 forbids. Args digests use RFC 8785 JCS instead.
-- Opt-in `include_args: true` stores redacted args as a JCS string field (`args_jcs`), so the receipt stays
-  canonical.
-- Money in receipts is `cost_micro_usd` integers; limits record `amount_micro` when the summed field is money
-  (declared `unit: usd`), else integer units.
-- Optional signer (`Ed25519`, v0.2) writes periodic `checkpoint` entries signing the head digest, so a third party can
-  pin the chain.
-- `viewport-hitl receipts verify <file|sqlite> [--anchor sha256:...] [--public-key ...]` recomputes every digest,
-  checks seq continuity, chain links, checkpoint signatures, and prints the head. Exit code non-zero on any break,
-  with the first bad seq. Both languages implement it; conformance vectors pin identical results.
+- Canonical JSON (core's receipt rules: no floats, sorted snake_case keys, minimal escaping);
+  `entry_digest = sha256(canonical(entry without digests) + (prev_digest or ""))`. Receipts store digests, never raw
+  arguments, so they stay canonical and carry no payload.
+- One chain per tenant, each with its own head, so tenants never serialize on one append and each verifies alone.
+  Actions without a tenant use the default chain.
+- Appends are compare-and-set on the head and idempotent by receipt id: a retry after a lost acknowledgement finds
+  the landed entry instead of appending twice.
+- Entries written before the side effect are required by default (`hitl.receipt_failed` denies). The `executed`
+  entry follows an effect that cannot be undone: it is retried on the gate's clock, then reported as
+  `hitl.receipt_lost`.
+- `verify_receipts` / `verifyReceipts` and `viewport-hitl receipts verify <file|sqlite|postgres> [--chain T]
+  [--anchor sha256:...]` recompute every digest and check sequence continuity and links; `--anchor` requires a
+  digest pinned earlier to be in the chain. Both languages implement it and conformance vectors pin identical
+  results.
 
 ### 9.2 Events to the ambient sink
 
-Every gated action emits one `approval` event (FOUNDATIONS 2.3) to core's ambient sink when it reaches a terminal
-outcome, so with Viewport Test installed, trajectories show it with zero config and cases can assert "the $900
-refund was asked and approved". Extended additively:
+Every gated action emits `approval` events to core's ambient sink, so a recorded trajectory shows them with no
+configuration and Viewport Evals can assert on them:
 
 ```yaml
 - type: approval
   approval_id: apr_01...        # absent when no human was needed
-  tool_call_id: evt_3
+  tool_call_id: evt_3           # the recorded tool call this action belongs to
   call_id: toolu_01
   tool_name: issue_refund
+  tenant: acme
   decision: ask                 # policy effect
-  status: approved              # allowed | approved | denied | expired | cancelled
+  status: approved              # pending | allowed | approved | denied | expired | cancelled
   rules: [large-refunds]
   reason: Refunds over $50 need finance sign-off
   risk: 30
-  decided_by: "slack:U01ABC"    # "policy" for allow/deny without a human
+  decided_by: "slack:U01ABC"    # "policy" for allow and deny without a human
   wait_ms: 41230
 ```
 
-Every API that emits also accepts `sink=` / `onEvent`. In suspend mode the event is emitted when the resumed call
-reaches its terminal outcome.
+A call that suspends emits `pending`; the resumed call emits the terminal status under the same `approval_id`.
+Events are deduplicated per adapter, scope, tool, call id and status in a process, so one ask yields at most one
+`pending` and one terminal event. "Asked" means `decision: ask` in both packages. Every API that emits also accepts
+`sink=`.
 
 ### 9.3 OpenTelemetry
 
-API only, optional (FOUNDATIONS 8.2). `viewport.hitl.gate` span per authorize, child of the active
-`execute_tool` span when present, attributes `gen_ai.tool.name`, `gen_ai.tool.call.id`, `viewport.hitl.effect`,
-`viewport.hitl.status`, `viewport.hitl.rules`, `viewport.hitl.risk`, `viewport.hitl.approval_id`,
-`viewport.hitl.policy_digest`. `viewport.hitl.approval.wait` child span in wait mode. Suspend mode records span
-events `viewport.hitl.approval.requested` and, on resume, links the new span to the original trace through the
-trace context stored on the approval. `error.type` on failures. Args are never span attributes.
+API only, optional. A `viewport.hitl.gate` span per authorize, child of the active tool span when present, with
+`gen_ai.tool.name`, `gen_ai.tool.call.id`, `viewport.hitl.effect`, `viewport.hitl.status`, `viewport.hitl.rules`,
+`viewport.hitl.risk`, `viewport.hitl.approval_id` and `viewport.hitl.policy_digest`; a `viewport.hitl.approval.wait`
+child span in wait mode. Suspend mode stores the trace context on the approval and links the resumed span to it.
+Arguments are never span attributes.
 
 ---
 
-## 10. Security model
+## 10. Durable execution
 
-Threats, in order of how likely they are to hurt someone.
+Durable runtimes run each step at least once and may recover a step in another process. HITL never assumes one run
+is one process: everything a step needs to finish lives in the store, reachable by a key.
 
-1. **Ungated paths.** The agent reaches the side effect through a tool that was never gated. Mitigation: adapters
-   gate every tool by default (opt out per tool, not in); the default policy is `deny`, so an unknown tool is
-   denied, not allowed; `viewport-hitl check --tools` lists tools with no matching rule.
-2. **TOCTOU between approval and execution.** Args change after approval (mutable dicts, a re-generated tool call,
-   a malicious middleware). Mitigation: args frozen at Action creation; approvals bound to `action_digest`; every
-   Review carries the digest the approver saw and is rejected if it differs; edited args re-digested and
-   re-evaluated with any new requirements enforced; the digest includes the context the policy reads, so a staging
-   approval cannot run in production; consume (5.2) recomputes the digest of what is about to run, re-evaluates the
-   current policy and marks the approval used with compare-and-set; `use_by` bounds stale approvals.
-3. **Replay.** An approval or callback is used twice. Mitigation: single-use approvals (`consumed_at` CAS), response
-   ids deduped, Slack 5 minute timestamp window, Standard Webhooks `webhook-id` dedupe, single-use link tokens.
-4. **Spoofed callbacks.** Someone POSTs "approve" to the webhook endpoint. Mitigation: every receiver verifies a
-   signature over the raw body with a constant-time compare before parsing; identities come from the verified
-   payload, never from fields the requester controls; per-approver `members` lists; self-approval refused through identity resolution.
-5. **Forged resume payloads.** In LangGraph, whoever can call `graph.invoke(Command(resume=...))` (often a frontend
-   via an API server) could send `{"type": "approve"}`. Mitigation: by default the gate treats the resume value only
-   as a wake-up and reads the decision from the store, where it arrived through an authenticated channel.
-   `trust_resume=True` opts in to accepting native decision payloads (LangGraph Studio, Agent Inbox style UIs) and
-   is recorded on receipts as `decided_via: resume_payload`. The same rule applies to OpenAI `RunState` strings,
-   which the SDK documents as unauthenticated: the adapter re-checks every approval in the store before applying it.
-6. **Prompt injection aimed at the approver.** Tool args crafted to look benign in a summary. Mitigation: channels
-   show full args (truncation is labeled with the digest), escape Slack mrkdwn and HTML, never render
-   model-written text as instructions or links, and show the rule reason from the policy, not from the model.
-7. **Race conditions.** Approve and deny land together, or two workers both execute. Mitigation: CAS transitions,
-   deny veto, single consume.
-8. **Tampering with history.** Mitigation: hash-chained receipts with policy digest, rule ids and decision
-   identities; signed checkpoints; `receipts verify`.
-9. **Approval fatigue and floods.** Mitigation: identical pending actions (same key) coalesce into one approval;
-   per-actor ask rate limits via `limit` rules on `ask`; grants for repetitive safe actions.
-10. **Secrets leakage.** Mitigation: `redact` hook before persistence and delivery; default redaction of obvious
-    secrets (FOUNDATIONS 8.3); receipts store digests; args never in logs at info level or in spans.
-11. **Clock games.** Mitigation: all time from the injected `Clock`; expiry checked on the server side at transition
-    time, not trusted from payloads.
+- **Execution keys.** `authorize(action, consume=True, execution_key=k)` (also on `redeem`) records an execution
+  under `k`, put-if-absent: action digest, approval id, reservations, status, timestamps. A later consume with the
+  same key and the same action digest returns the same granted `Authorization` (`consumed: true`) without reserving
+  again or failing the single-use check. The same key with a different digest is denied
+  (`hitl.execution_key_mismatch`); a consumed approval redeemed under another key is `hitl.already_used`.
+- **Derived keys and leases.** When an adapter and a call id are given, the gate derives
+  `<adapter>:<scope>:<call_id>:<action_digest>`. Derived keys are not freely re-entrant: an execution carries an
+  owner and a lease (`execution_lease`, 5 minutes by default). While the lease is live another caller is refused
+  (`hitl.execution_in_progress`, retryable); after it lapses exactly one caller takes it over by compare-and-set.
+  Wrappers renew the lease during long effects, settle is bound to the owner (`hitl.execution_lost` for a stale
+  one), and Postgres does lease arithmetic on the database clock. Keys a host passes explicitly are its own
+  identity and stay re-entrant.
+- **Settle.** `gate.settle(k, ok=..., error_type=None)` commits (ok) or releases the execution's reservations,
+  finalizes its history and writes the `executed` receipt, exactly once, from any process sharing the store. It
+  returns the execution and `changed`. An unknown key raises `hitl.unknown_execution`. `Authorization.succeeded()`
+  and `failed()` call it.
+- **Unsettled work.** Reservations of a consumed execution are held until it settles. `sweep()` settles an
+  execution only after the reservation TTL and a lapsed lease: it commits usage (the effect may have happened, so
+  this fails closed) and records `executed` with `error_type: "hitl.unsettled"`.
+- **Durable contract.** `durable_contract(make_gate, make_store=...)` / `durableContract(name, makeGate, ...)` injects
+  crashes before, between and after consume, effect and settle (a fresh gate on the same store models a new
+  process) and asserts: the effect is granted on recovery, reservations are committed exactly once, exactly one
+  `executed` receipt, nothing leaks after `sweep()`. Crash scenarios run as shared vectors in both languages.
+
+**What every effectful operation does when it runs twice:**
+
+| Operation | Runs twice | Idempotency key |
+|---|---|---|
+| `authorize` (evaluate, create the approval, deliver) | Same approval returned; deliveries recorded and not repeated; a decision receipt may repeat (it records an evaluation, not an effect) | Caller `key` or `adapter:scope:call_id`, plus the action digest |
+| `authorize(consume=True)` / `redeem` | Same granted Authorization, no second reservation | `execution_key` (owner and lease for derived keys) |
+| `settle` | No-op after the first | `execution_key` |
+| `respond` | `duplicate`, never a second transition | Review id (Slack action id, `webhook-id`, link token id) |
+| `cancel` | Returns the terminal approval | Approval id and `version` |
+| `sweep` | Changes nothing twice | Compare-and-set on approvals and executions |
+| Channel delivery | Skipped when already recorded for that channel | Approval id and channel name |
+| `on_decided` hooks | Retried with backoff on the gate's clock (`hook_retry`), then `hitl.hook_failed`; hooks must be idempotent and the shipped resumers are | Approval id |
+| Grant creation | Stored once per review | Review id |
+| Receipt append | A retry after a lost acknowledgement finds the landed entry | Receipt id |
+| Approval events | Deduplicated in process | Adapter, scope, tool, call id, status |
+
+Hook retries live in the process: a crash between a decision and its hook loses the retry, so hosts that need more
+call `sweep()` and resume from `pending()` or `get()`. `gate.idle()` waits for in-flight retries before shutdown.
+`ids=` takes core's `IdGenerator`; seeding it from the host's execution identity gives a retried step the same
+approval, receipt and event ids.
 
 ---
 
-## 11. Testing helpers
+## 11. Multi-tenancy
+
+`Action.tenant` partitions approvals, limits, grants, history, executions and idempotency keys. On top of that:
+
+- `policy_resolver=fn` / `policyResolver` resolves the policy per call from the tenant (`fn(tenant)` returns any
+  policy input, sync or async), with a timeout on the gate's clock. Parsed policies are cached by content, never by
+  tenant. A resolver that fails, times out or returns an invalid policy denies that tenant only
+  (`hitl.policy_unavailable`). Approvers and membership come from the approval's own tenant policy.
+- Tenant overlays (`policies/tenants/<tenant>/`) add rules for one tenant. The result is the most restrictive of the
+  base policy alone and base plus overlay, so an overlay can tighten but never loosen, and `on_timeout: allow` in an
+  overlay is a load error.
+- One receipt chain per tenant (`receipts verify --chain <tenant>`); channels, requests and events carry the tenant.
+- Reads filter by tenant in the store query (`pending(tenant=...)`, `list(tenant=[...])`), and read-only stores give
+  a dashboard role only the tenants it is handed. Execution keys and history remedies are checked against the
+  caller's tenant (`hitl.tenant_mismatch`).
+
+---
+
+## 12. Invariants
+
+Policies carry a top-level `invariants:` list of temporal rules, the same `invariant/v1` document Viewport Evals
+asserts after a run (the schema lives in core), enforced before each side effect, at authorize and again at consume
+with fresh history:
+
+```yaml
+invariants:
+  - name: one charge per booking
+    each: { tool: charge_card }
+    limit: { max: 1, by: $.args.booking_id }
+  - name: no sms without consent
+    each: { tool: send_sms }
+    after: { tool: record_consent }
+    same: { $.args.customer_id: $.args.customer_id }
+    effect: ask                # default deny
+```
+
+- Operators `never`, `after`, `not_after`, `limit { max, by?, per?, sum? }`; `same` as a path, a list or a map;
+  `scope` (`thread`, `session`, `actor`, `tenant`; default thread); `effect` (`deny` or `ask`). `followed_by` cannot
+  be enforced before the fact: it is a load error here and an after-the-run assertion in Evals. Decisions name
+  `invariant:<name>`.
+- `same: $.call_id` against approval events correlates by `call_id`, then `tool_call_id` (the recorded tool call),
+  then, for a call without an id, by order: the nearest earlier unmatched id-less approval for that tool. An approval
+  with an id never matches an id-less call by order. The gate's own outcome for the call counts.
+- Limit invariants count through the same atomic reservations as rule limits.
+- History records only the paths invariants reference, bounded per scope (`max_entries`, 10,000 by default, plus
+  optional retention), with the window `now - per <= at <= now`. It is write-ahead: a pending entry is written at
+  consume and finalized at settle; pending entries count for `not_after` and limits and never satisfy `after`.
+- Fails closed: a missing scope key, an unresolved `same` or `by` path, a non-numeric `sum`, or unavailable history
+  denies. When a history write is lost after retries, the scope is tainted: its history-based invariants deny
+  (`hitl.history_unavailable`) until an operator clears it (`clear_history_taint`), which is recorded as an
+  `operator_action` receipt.
+
+---
+
+## 13. Redaction
+
+Approval requests reach people and stores; arguments may hold secrets. Two layers, with different promises:
+
+- **The guarantee: declared secrets.** A field declared secret is always masked, in every shape (any scalar, whole
+  objects and arrays), in channel deliveries, stored approvals, reasons, traces, `explain` output, events and
+  receipts. Declare it in the tool's input schema (`"x-viewport-secret": true`; `"writeOnly": true` and
+  `"format": "password"` count too, through `$ref`, compositions, maps and tuples) or in the policy, with a top-level
+  `secrets:` mapping tool patterns to JSONPaths (`secrets: { "payments_*": ["$.args.card.number", "$.args.cvv"] }`).
+  Declared secrets are re-applied after a custom redactor. Adapters pass the framework's tool schema for this
+  purpose (`secrets_schema`).
+- **Defence in depth: heuristics.** The default redactor also masks secret-named keys (normalized: camelCase split,
+  lowercased), name/value pair shapes, `NAME=value` strings and whole-string credential tokens. This is best effort
+  and documented with the list of what it covers; free text that merely contains a token-like piece is shown.
+- **Markers.** Masked values become `[redacted hmac:<12 hex>]`, an HMAC-SHA256 under a per-tenant key derived from a
+  master key (`redact_key` / `VIEWPORT_REDACT_KEY`), with the derivation and marker format from core so HITL and core's
+  trajectory masking agree. A shared store with the default redactor and no key fails at construction
+  (`hitl.config_invalid`) unless the code opts into a key persisted in the store for development. Memory stores use a
+  per-gate key. Markers never feed digests: digests are over the unredacted frozen arguments.
+- **Edits over redacted requests.** A request whose arguments were redacted carries `redacted: true`, and edits to
+  it are refused (`hitl.edits_redacted`) unless the rule sets `edits: redacted`: an approver should not rewrite
+  fields they cannot see.
+- `redact=fn` replaces the default redactor; `redact=False` turns it off (declared secrets still apply).
+
+---
+
+## 14. Security model
+
+Threats, ordered by how likely they are to hurt someone, and how the design answers each.
+
+1. **Ungated paths.** The agent reaches a side effect through a tool that was never gated. Adapters gate every tool
+   they are given; the default effect is deny, so an unknown tool is denied; `viewport-hitl check --tools` lists
+   tools no rule mentions.
+2. **Approved is not what executes.** Arguments change between approval and execution (mutable objects, a
+   regenerated call, a middleware, a framework's own validation). Arguments are frozen when the action is built and
+   approvals bind to the action digest; every review carries the digest the reviewer saw and is rejected on a
+   mismatch; edits are re-digested and re-evaluated; consume recomputes the digest of what is about to run,
+   re-evaluates the current policy and marks the approval used by compare-and-set; adapters digest the validated
+   value that executes and refuse unstable arguments, proven per entry point by the executed-equals-approved suite;
+   `use_by` bounds stale approvals.
+3. **Replay.** Single-use approvals (`consumed_at` compare-and-set), review ids deduplicated, a 5 minute timestamp
+   window on every signature, Standard Webhooks `webhook-id` deduplication, single-use link tokens, execution leases
+   so one approval cannot be redeemed several times before it settles.
+4. **Spoofed answers.** Every receiver verifies a signature over the raw body with a constant-time compare before
+   parsing. Identities come from the verified payload, never from fields a requester controls, and are namespaced by
+   channel (`webhook:<channel>:<by>`, `console:<user>`), so a holder of one secret cannot pose as another channel's
+   member. `decided_via` is never taken from review input. Console answers need Console's private key.
+5. **Who may answer.** Membership lists or a host reviewer (a reviewer error rejects); self-approval refused through
+   identity resolution (a resolver error or timeout rejects, `hitl.identity_unavailable`); one person counts once per
+   approval, assigned to requirement slots by a maximum matching; a webhook channel counts as one person; a link
+   counts only for its own approver.
+6. **Grants that widen.** A grant covers only the requirement the remembering reviewer's own review satisfied, only
+   at quorum 1, never a deny rule, never a limit, and a call's own approval takes precedence over a grant. Rules can
+   forbid grants (`grants: false`).
+7. **Forged resume payloads.** A LangGraph resume value is a wake-up; the decision is read from the store unless the
+   host opts into `trust_resume`, which is recorded. OpenAI `RunState` strings and AI SDK messages are re-decided
+   from the store without creating approvals; client-sent approval responses are stripped.
+8. **Prompt injection aimed at the approver.** Channels show full arguments (truncation is labeled with the
+   digest), escape Slack mrkdwn, never render model-written text as links or instructions, and show the reason from
+   the policy, not from the model.
+9. **Races.** Compare-and-set transitions, deny as a veto, single consume, put-if-absent executions, owner-bound
+   settle.
+10. **Tampering with history.** Hash-chained receipts with the policy digest, rules and decision identities, per
+    tenant, verifiable offline; anchors pin a known head.
+11. **Secrets leakage.** Declared secrets always masked; heuristic masking by default; keyed markers; receipts hold
+    digests; arguments never in logs at info level or in spans; status reads never return arguments.
+12. **Floods and fatigue.** Identical pending actions coalesce into one approval; `limit` rules on `ask`; grants for
+    repetitive safe actions.
+13. **Tenant crossing.** Per-tenant policies, partitions, chains and keys; tenant-filtered reads in the query;
+    tenant checks on execution keys and remedies.
+14. **Clock games.** All time from the injected `Clock`; expiry checked at transition time, never trusted from a
+    payload.
+
+Fail-closed summary: errors, scorer and resolver timeouts, unknown approver results, store failures, missing
+approvers and lost history deny. An approval that times out denies unless its rule sets `on_timeout: allow`
+(flagged by `viewport-hitl check`).
+
+---
+
+## 15. Testing helpers
 
 `viewportai.hitl.testing` / `@viewportai/hitl/testing`. Fakes keep the **real** policy engine and lifecycle and
 replace only the humans, the store and the clock, so a test that passes means the policy really decides that way.
@@ -989,90 +1088,84 @@ test("large refunds are denied when finance says no", async () => {
 - `asked(...)`, `allowed(...)`, `denied(...)` take a tool and Matcher filters and return a core `MatchResult`:
   truthy when it passes, with a readable `repr` listing what was actually recorded when it fails, so plain `assert`
   reads well. Records: `approvals.requests`, `decisions`, `approvals.items`, `last`.
-- Policy-only tests without running a tool: `hitl.testing.decide(policy, action)` and vitest
+- Policy-only tests without running a tool: `hitl.testing.decide(policy, action)` and Vitest
   `expect(policy).toDecide(action, "ask")`. YAML `tests:` blocks and `policies/*.test.yaml` are collected by the
-  pytest plugin and a vitest helper.
+  pytest plugin.
 - Vitest: `expect.extend(hitlMatchers)` with `toHaveAsked`, `toHaveAllowed`, `toHaveDenied`, `toDecide`.
 - An explicit `fake_gate(policy, answer=...)` / `fakeGate({ policy, answer })` exists for code that builds gates
   per test.
-- Scripted model fakes per stack (FOUNDATIONS 9) so adapter examples run with no API keys: a LangGraph fake chat
-  model that emits a given tool call, an OpenAI Agents fake model, a Claude Agent SDK transport fake.
-- `store_contract(make_store)` (section 8) and channel test kits: `slack_request(...)` builds correctly signed Slack
-  interaction requests for testing a mounted `gate.webhooks()`.
+- Adapter tests and examples run against the real framework packages with each framework's own scripted model
+  fakes, so nothing needs an API key.
+- `store_contract(make_store)` (section 8), `durable_contract(make_gate)` (section 10), and signed request builders
+  for a mounted `gate.webhooks()`: `slack_request(...)`, `webhook_request(...)`, `status_request(...)`.
 
 ---
 
-## 12. What HITL needs from core
+## 16. What HITL takes from core
 
-Aligned with `core/DESIGN.md` (v0.1 design, Nov 25). Already provided there and used as is: sync `match` /
-`compileMatcher` with `MatchFailure { path, operator, message }`, the `fields` operator and the mixed-key load
-error (which closes a fail-open typo hole for policies), JSONPath subset, RE2, case folding, `loadYaml` with
-`locate(path)`, `parse`/`validate`/`defineValidator`, `ViewportError`/`SpecError`/`SpecIssue`, `newId`, `Clock`,
-`FakeClock`, `SequentialIds`, `canonicalJson`/`canonicalDigest` (receipt rules), sync SHA-256, `Tool`,
-`defineTool`/`@tool`, `ToolMiddleware`, `wrapTool`, `compose`, `emit`, `span`, `ApprovalEvent`.
+Viewport Core provides, in both languages: the Matcher with tri-state (Kleene) results so typed operators on the
+wrong JSON type are indeterminate rather than false; the `glob` operator; a compile-time operator allowlist (so
+`judge` is rejected in policies at load time); the JSONPath subset; RE2 regular expressions; the strict YAML loader
+with source locations; JSON Schema validation; `ViewportError` / `SpecError`; ids; `Clock` with `sleep`, `FakeClock`
+and `SequentialIds`; canonical JSON for receipts and RFC 8785 JCS digests for arguments; `Duration`; `Tool`,
+`defineTool` / `@tool`, `ToolMiddleware` and `ToolContext.call_id`; the ambient event sink, spans and `trace()`; the
+`invariant/v1` schema and its shared vectors; secret-key lists and the redaction key derivation and marker format;
+and a crash-conformance harness for durable scenarios.
 
-Asks (proposed additions to core v0.1):
-
-| Ask | Why | Shape proposed |
-|---|---|---|
-| **Tri-state matching** with Kleene logic | Fail-closed rules (3.6). Deriving it from failure kinds is unsound: `not: { gt: 50 }` on the string `"900"` would pass and an allow rule would match. `not(indeterminate)` must stay indeterminate; `any_of` is true if any is true, else indeterminate if any is indeterminate | `match(spec, value, { tristate: true })` returns `MatchResult` with `outcome: "match" \| "no_match" \| "indeterminate"` and `indeterminate: MatchFailure[]`. Indeterminate = a typed operator applied to the wrong JSON type, or a JSON-in-string parse failure. Missing keys stay `no_match` |
-| **RFC 8785 JCS** | Args digests. `canonicalJson(..., { strictKeys: false })` still rejects floats, and tool args have floats. JCS is a published standard, so third parties can verify digests | `jcs(value): string`, `jcsDigest(value): "sha256:<hex>"` (UTF-16 key order and ECMAScript number printing per RFC 8785) |
-| **Operator allowlist at compile time** | Reject `judge` in policies at load time with file:line, not at evaluation | `compileMatcher(spec, { at, operators?: Set<string> })` or `compiled.operators` |
-| **`glob` operator** | Tool name patterns (`mcp__github__*`); Test can use it for tool names too | `{ glob: "delete_*" }`: `*` any run of characters, `?` one, `[...]` class, anchored, strings only |
-| **`Duration`** | Human durations in authored YAML (`timeout: 4h`, `per: 24h`) | `parseDuration("4h") -> ms`, `formatDuration(ms)`, schema `duration/v1` (`^[0-9]+(ms\|s\|m\|h\|d)$`) |
-| `ApprovalEvent` additive fields | 9.2 | `call_id`, `rules`, `reason`, `risk`, `wait_ms`, status `allowed` in the generated type |
-| `ToolContext.call_id` | Idempotency keys and digests need the framework's tool call id when a middleware runs | field on `ToolContext` |
-
-OTel is out of scope in core, so HITL carries its own tiny optional tracer helper (no-op without
-`@opentelemetry/api` / `opentelemetry-api`). HMAC and Ed25519 use WebCrypto in TS (edge safe) and stdlib `hmac` /
-the `cryptography` extra in Python.
+OpenTelemetry stays outside core, so HITL carries a small optional tracer helper (a no-op without
+`@opentelemetry/api` / `opentelemetry-api`). HMAC and Ed25519 use WebCrypto in TypeScript (edge safe) and the stdlib
+`hmac` and the `cryptography` extra in Python.
 
 ---
 
-## 13. Module map
+## 17. Module map
 
 ```
 hitl/
-  spec/schemas/hitl/{policy,approval,review,receipt}/v1.json
-  spec/conformance/{policy-eval,lifecycle,receipts,signatures}/   # vectors both languages must pass
+  spec/schemas/hitl/{policy,approval,review,receipt,action}/v1.json
+  spec/conformance/{policy-eval,policy-invalid,digest,lifecycle,receipts,signatures,redact,durable}/
   ts/src/
-    index.ts                 Gate, Action, Decision, Authorization, Approval, Review, errors, types, approve/deny
-    policy/                  schema, load, normalize (sugar, shorthand, merge), evaluate (pure), limits, lint, explain, who-can, digest
-    approval/                lifecycle (pure state machine), requirements, reviews, consume, grants, idempotency, identities
-    approvers/               human, auto, chain, quorum
-    channel/                 Channel, Receiver, ApprovalRequest rendering helpers
-    store/                   interfaces, memory
-    receipts/                chain, writer (file), verify
-    crypto/                  hmac, link tokens, standard-webhooks (WebCrypto only: edge safe)
-    events.ts otel.ts
-    cli/                     viewport-hitl: init, check, explain, who-can, test, pending, approve, deny, receipts verify
-    sqlite/  postgres/  redis/                        @viewportai/hitl/{sqlite,postgres,redis}
-    cli-channel/ slack/  webhook/  web/                @viewportai/hitl/{cli,slack,webhook,web}  (channels)
-    langgraph/  claude-agent-sdk/  openai-agents/  ai-sdk/  mastra/
-    testing/                 fakeApprovals, fakeGate, decide, hitlMatchers, storeContract, slackRequest, scripted models
+    index.ts, node.ts          public entry (edge safe); node.ts adds policy file loading under the node condition
+    gate.ts, gate/             Gate (authorize, respond, redeem, settle, sweep, webhooks), options, receipts, tools,
+                               webhooks, schema, stable args
+    authorization.ts digest.ts errors.ts types.ts events.ts otel.ts runtime.ts scope.ts util.ts
+    policy/                    normalize (sugar, shorthand, merge, overlays), evaluate (pure), lint, tests, masked
+    approval/                  lifecycle (pure state machine), grants, request rendering
+    approvers/                 human, auto, chain, quorum, approve/deny/escalate
+    invariants/                schema, evaluate (pure), runtime (history, reservations)
+    redact.ts redact-declared.ts
+    receipts/                  chain, verify, file receipts
+    channel/                   Channel, Receiver, rendering helpers
+    store/                     interfaces, memory
+    crypto/                    HMAC, Standard Webhooks, Ed25519 webhooks, link tokens (WebCrypto only)
+    sqlite/ postgres/          @viewportai/hitl/{sqlite,postgres}
+    terminal/ slack/ webhook/ web/ console/        channels, one subpath each
+    langgraph/ claude-agent-sdk/ openai-agents/ ai-sdk/   adapters, one subpath each
+    cli/                       the viewport-hitl binary
+    testing/                   fakes, signed request builders, matchers, store and durable contracts
   python/src/viewportai/hitl/
-    __init__.py              same public surface; adapters and built-ins reachable lazily as hitl.langgraph, hitl.sqlite...
-    policy/ approval/ approvers/ channel.py store/ receipts/ crypto/ events.py otel.py _cli.py
-    sqlite.py postgres.py redis.py cli.py slack.py webhook.py web.py
-    langgraph.py claude_agent_sdk.py openai_agents.py pydantic_ai.py
+    __init__.py                the public surface: classes and plain factory functions (hitl.sqlite(), hitl.slack(),
+                               hitl.terminal(), ...); adapters load lazily (hitl.langgraph), with TYPE_CHECKING
+                               imports so type checkers see them
+    _gate.py _authorization.py _digest.py _errors.py _types.py _events.py _otel.py _webhooks.py _http.py ...
+    policy/ approval/ invariants/ receipts/ store/ approvers.py channel.py crypto.py redact.py redact_declared.py
+    _sqlite.py _postgres.py                        stores (optional dependencies load on first use)
+    _terminal.py _slack.py _webhook.py _web.py _console.py   channels
+    langgraph.py claude_agent_sdk.py openai_agents.py pydantic_ai.py   adapters, one module each
+    _cli.py                    the viewport-hitl binary
     testing.py pytest_plugin.py
 ```
 
-- Subpaths follow FOUNDATIONS slugs: `@viewportai/hitl/claude-agent-sdk` is `viewportai.hitl.claude_agent_sdk`.
-  Every adapter exports the framework's own concept by name (`middleware`, `hooks`, `canUseTool`, `tools`,
-  `approval`, `toolset`) plus `resumer`, so TS users write named imports and alias only when mixing adapters.
-- The CLI channel is `@viewportai/hitl/cli` (`viewportai.hitl.cli`); the command-line tool is internal and exposed
-  only as the `viewport-hitl` binary.
-- Python: lazy attribute access (`hitl.langgraph`, `hitl.sqlite`) through module `__getattr__`, plus
-  `if TYPE_CHECKING:` imports of every submodule in `__init__.py`, so pyright and mypy strict see them. Optional
-  deps load only when used. Extras: `viewport-hitl[slack,postgres,redis,langgraph,claude-agent-sdk,openai-agents,
-  pydantic-ai,otel,sign]`. TS SDKs are optional peers.
-- Main entry stays small and edge safe: no Node built-ins in `index.ts` (policy file loading is a Node-only helper
-  selected by the `node` export condition; edge users pass inline policies or `Policy.parse`).
+- Subpaths and modules share slugs: `@viewportai/hitl/claude-agent-sdk` is `viewportai.hitl.claude_agent_sdk`.
+- Optional dependencies load only when used. Python extras: `slack`, `postgres`, `sign`, `otel`, `langgraph`,
+  `claude-agent-sdk`, `openai-agents`, `pydantic-ai`. TypeScript framework SDKs, `pg` and `better-sqlite3` are
+  optional peers.
+- The main TypeScript entry has no Node built-ins: policy file loading is selected by the `node` export condition;
+  edge runtimes pass inline policies or `Policy.parse`.
 
 ---
 
-## 14. Parity table
+## 18. Parity table
 
 | Concept | Python | TypeScript |
 |---|---|---|
@@ -1082,427 +1175,68 @@ hitl/
 | Middleware | `gate.wrap(tool)` | `gate.wrap(tool)` |
 | Evaluate only | `await gate.evaluate(action)`; pure `policy.evaluate(action, facts)` | same |
 | Full lifecycle | `await gate.authorize(action, wait=False)` | `await gate.authorize(action, { wait: false })` |
+| Execution check | `await gate.redeem(action)`, `await gate.settle(key, ok=True)` | `await gate.redeem(action)`, `await gate.settle(key, { ok: true })` |
 | Answer | `await gate.respond(id, hitl.approve(by="slack:U1"))` | `await gate.respond(id, approve({ by: "slack:U1" }))` |
 | Denial error | `hitl.ActionDenied` | `ActionDenied` |
 | Policy from text | `hitl.Policy.parse(text)` | `Policy.parse(text)` |
 | Stores | `hitl.memory()`, `hitl.sqlite(path)`, `hitl.postgres(dsn)` | `memory()`, `sqlite(path)`, `postgres(dsn)` from subpaths |
-| Channels | `hitl.cli()`, `hitl.slack(...)`, `hitl.webhook(...)`, `hitl.web(...)` | same names from subpaths |
+| Channels | `hitl.terminal()`, `hitl.slack(...)`, `hitl.webhook(...)`, `hitl.web(...)`, `hitl.console(...)` | same names from subpaths |
 | Inbound | `gate.webhooks()` (ASGI) | `gate.webhooks()` (Fetch handler) |
-| Test scope | `approvals` fixture, `fake_approvals(...)` | `using approvals = fakeApprovals(...)` |
+| Sync code | `gate.sync.respond(...)` and friends | not needed |
+| Test scope | `approvals` fixture, `fake_approvals(...)` | `fakeApprovals(...)`, `fakeApprovals.run(opts, fn)` |
 | Assertions | `assert approvals.asked(...)` | `expect(approvals).toHaveAsked(...)` |
-| Options | snake_case kwargs (`deny_message`) | camelCase (`denyMessage`) |
+| Options | snake_case keyword arguments (`deny_message`) | camelCase (`denyMessage`) |
 | Wire, YAML, tool `input_schema` | snake_case in both | snake_case in both |
 
 ---
 
-## 15. Scope
+## 19. Scope
 
-**v0.1 ships:** policy engine (rules, shorthand, limits, named risk scorers, tenant overlays), lifecycle with
-consume, grants, identities, approvers `human`/`auto`/`chain` (in-process)/`quorum`, channels CLI, Slack, webhook,
-signed links (`web` primitive without the page), stores memory, SQLite, Postgres (Harrison needs it; pending owner
-yes, see 17), file and SQLite receipts with `verify`, adapters LangGraph (Py + TS), Claude Agent SDK (Py + TS),
-OpenAI Agents SDK (Py + TS), Vercel AI SDK, testing helpers, CLI.
+**v0.1:** the policy engine (rules, shorthand, limits, named risk scorers, tenant overlays, policy resolver,
+invariants, declared secrets), the approval lifecycle with consume and redeem, grants, edits, identities and host
+reviewers, approvers `human`, `auto`, `chain` (in process) and `quorum`, channels terminal, Slack, webhook, signed
+links (without the page) and Viewport Console, stores memory, SQLite and Postgres with read-only opening, receipts in
+files and stores with per-tenant chains and `verify`, durable execution, adapters for LangGraph and LangChain v1,
+Claude Agent SDK and OpenAI Agents SDK in both languages, Vercel AI SDK in TypeScript and Pydantic AI in Python,
+testing helpers, the CLI, and cross-language conformance vectors.
 
-**Designed now, ships in v0.2:** timed escalation, Redis store, Ed25519 checkpoint signing, the `web` approval page,
-Mastra and Pydantic AI adapters, one approval card for several parallel calls (`Channel.deliver` takes a batch),
-`ask_human(question, to=...)` for asking a person for input rather than approval (same channels, store and
-receipts; the HumanLayer `human_as_tool` idea), `viewport-hitl mcp-proxy` (gate any MCP server with no code changes,
-reaching stacks without an adapter), stateless signed approvals for edge deployments where the UI is the channel
-(AI SDK `experimental_toolApprovalSecret` style).
+**Later:** timed escalation (`escalate:` is validated and reserved), a Redis store, signed receipt checkpoints,
+receipts with redacted arguments, the `web` approval page, a Mastra adapter, one approval card for several parallel
+calls, `ask_human` (asking a person for input rather than approval), `viewport-hitl mcp-proxy` (gating an MCP server
+with no code changes), stateless signed approvals for edge deployments where the UI is the channel, a `who-can` query
+over the rule set, and a durable outbox for `on_decided` hooks.
 
 **Out of scope:**
-- Hosted approval inbox or SaaS.
-- LLM approvers, email and Microsoft Teams channels (the interfaces support them; users can write them).
-- A general authorization language (Rego, Cedar). HITL policies are Matchers on purpose: readable by the people
-  who approve. An `auto` approver can call OPA or Cedar.
-- Output guardrails (checking tool results). HITL gates side effects before they happen.
-- Gating model calls themselves (prompts). Only tool calls and explicit `authorize` calls.
+- A hosted approval inbox.
+- LLM approvers, email and chat channels beyond those listed (the interfaces support them).
+- A general authorization language. Policies are Matchers on purpose, readable by the people who approve; an `auto`
+  approver can call an external authorization service.
+- Output guardrails (checking tool results): HITL gates side effects before they happen.
+- Gating model calls themselves; only tool calls and explicit `authorize` calls.
 
 ---
 
-## 16. Deviations from FOUNDATIONS and proposed changes
+## 20. Design decisions
 
-1. **`approval` event extended** with `call_id`, `rules`, `reason`, `risk`, `wait_ms`, and status `allowed`;
-   `approval_id` optional. One event per gated action, including policy-only outcomes, so Test can assert on
-   allows and denials too. Additive within trajectory v1. Proposed: update 2.3's example.
-2. **`ActionDenied` (`hitl.denied`) replaces the `ApprovalDenied` example** in FOUNDATIONS 6: policy denials have
-   no approval, so the name follows the action. `ApprovalPending` (`hitl.approval_pending`) is the second raised
-   carrier of an outcome, for the same reason 6 allows one: a gated callable must stop. Proposed: update 6's example.
-3. **Decision carries `effect` and all winning `rules`**, not one rule id: several ask rules combine (3.3).
-   In YAML the effect is the rule's key (`ask: issue_refund`), so there is no `decision:` key to disagree with.
-4. **"Response" is called Review** (`answer` field), to avoid the Fetch `Response` clash in TS and Test's `Verdict`.
-5. **Receipts store `args_digest`, not args**, and HITL needs RFC 8785 JCS from core next to canonical JSON v1.
-6. **Core asks** (section 12): tri-state Matcher with Kleene logic, RFC 8785 JCS, `glob` operator, operator
-   allowlist at compile time, `Duration`, `ToolContext.call_id`, additive `ApprovalEvent` fields. Proposed: add to
-   3.1.
-7. **Approval single use is a field** (`consumed_at`), keeping FOUNDATIONS' status list unchanged.
-8. **`tenant`** joins the Action as a first-class optional field (FOUNDATIONS 2.2 lists actor, resource, context).
-9. **TS SQLite** needs Node >= 22.13 for unflagged `node:sqlite`, or the `better-sqlite3` optional peer. FOUNDATIONS
-   says Node >= 22. Proposed: keep >= 22 and document the store's requirement.
-
----
-
-## 17. Open decisions
-
-1. Postgres in v0.1 (recommended, for Harrison) or v0.2. **Decided: v0.1 (packages lead approved, Nov 25; owner can veto).**
-2. `viewport-hitl` CLI in both packages (recommended: Python-only shops need `receipts verify` without Node; one
-   command set pinned by conformance) or TS only, as the reviewer suggested.
-3. `gate.tool({ input_schema })` follows core's `defineTool` key; the reviewer preferred `inputSchema`. Decide once
-   with core, for every package.
-4. Code-defined rules (`@gate(ask=lambda amount, **_: amount > 50)`, OpenAI `needsApproval` style). Convenient, but
-   policies stop being data (no `explain`, `who-can` or digest coverage). Deferred unless the owner wants it.
-
----
-
-## Review log
-
-**api-designer pass 1 (2026-11-25).** Findings and resolutions:
-
-| Finding | Resolution |
-|---|---|
-| Quickstart YAML taught complementary `lte`/`gt` rules; examples referenced an undefined `payments` | Rewrote: broad `allow`, narrow `ask`; runnable bodies (1.1, 1.2) |
-| `decision:` in YAML vs `Decision.effect` in code | Effect is the rule key (`allow:` / `ask:` / `deny:` a tool pattern); rules are a map keyed by id (3.1, 3.2) |
-| Invented TS namespace aliases (`hitlLangGraph`...) | Named imports from subpaths; adapters export framework-native names (1.2, 13) |
-| `new Gate("path")` missing in TS; `input` vs core's `input_schema` | Both accept a positional path; `input_schema` per core (open decision 17.3) |
-| Already gated tools passed to adapters would double-gate | Adapters detect and unwrap gated tools (1.2) |
-| Claude one-liner denies built-in tools under default deny | `only=` filter and `viewport-hitl init --tools` (1.2, 3.7) |
-| `evaluate` claimed sync but needs store IO | `gate.evaluate` async; pure `policy.evaluate(action, facts)` (2.2) |
-| `Response` type clashes with Fetch; `verdict` clashes with Test | Merged into `Review { answer }` (4.3) |
-| `ApprovalDenied` raised for policy denials | `ActionDenied` (`hitl.denied`) (2.4, 16.2) |
-| Lazy `hitl.langgraph` invisible to type checkers | `TYPE_CHECKING` imports (13) |
-| No zero-arg convention, no inline policy | `Gate()` loads `policies/`; shorthand mapping (1.1, 3.2) |
-| `approvers.allow` reads like an effect | Renamed `members` (3.1) |
-| Multi-file merge unspecified | Union, duplicates are errors, most restrictive default, tenant overlays only tighten (3.3) |
-| No dynamic approver routing | `to: $.context.account_owner` (3.1) |
-| Summed matcher risk over-built | Cut; named scorers only (3.4) |
-| **Fail-open:** resume grants without re-evaluating | Consume re-evaluates current policy, reserves limits, single use (5.2) |
-| **Fail-open:** edits could inherit approval for a different rule | New requirements from an edit must be met (4.4) |
-| **Fail-open:** digest excluded context | Digest includes the context the policy reads (2.1) |
-| Self-approval compared different id namespaces | `identities` resolver; best-effort documented without it (4.1) |
-| Calls without `call_id` coalesce | Per-invocation nonce in wait mode; `key=` required in suspend mode (2.1, 5.1) |
-| `use_by` 15m loops in suspend mode | Defaults to the approver timeout from decision (4.1) |
-| Receipt failure after execution undefined | Pre-execution entries fail closed; `executed` retried then `hitl.receipt_lost` (3.6) |
-| Tests could not swap the import-time gate | Context-local `approvals` fixture / `fakeApprovals` (11) |
-| `asked()` returned a bare bool | Returns core `MatchResult` (11) |
-| Missing analysis like Cedar / `opa test` | `who-can` query, policy tests (3.7) |
-| Scope: Ed25519, timed escalation, web page, Mastra, Pydantic AI over-scoped | Moved to v0.2, designed now (15) |
-| Under-scoped: ask_human, tenants, batch cards, reload, mcp-proxy, init | Tenants and reload in v0.1; others designed for v0.2 (15) |
-| AI SDK `toolApproval` async support unverified | Kept as a build-time check with a sync fallback (7.5) |
-| Code-defined rules (`@gate(ask=...)`) | Deferred, open decision 17.4 |
-
----
-
-## Build amendments (from the build, Nov 25)
-
-Recorded here because the build found better shapes than the design text; each keeps the security properties.
-1. `respond` also returns `rejected` (non-member, self-approval, digest mismatch, already expired). Not an
-   exception: the channel renders it.
-2. Store CAS is `update(next, expected_version)` with the full record, no `appendReview`/patch shape. Simpler for
-   third-party stores and the contract suite covers races.
-3. Consume-time re-evaluation is a `decision` receipt with `phase: consume`; the receipt kinds stay those of 9.1.
-4. Approvals carry `bound_paths`, `nonce`, `superseded_by`. A stale `use_by` creates a new approval linked through
-   `superseded_by`. Exact grants bind a match digest that excludes the call id.
-5. `quorum()` in code counts code approvers; a quorum of people is YAML `quorum:` with `members`.
-6. An unregistered risk scorer scores 100 at runtime (fail closed); it is a load error when `scorers` is passed to
-   the constructor. Link tokens sign JCS-encoded claims so tokens are byte-identical across languages.
-7. `who-can` is not in v0.1 (moved to v0.2): it could not be built honestly yet.
-8. `authorize(..., consume=False)` is the hook mode used by adapters: decide only; the execution wrapper consumes.
-
-9. Args are validated by core before any middleware when a tool has a JSON Schema `input_schema` (core c0ec5dc):
-   a gated tool with bad args raises core's `SpecError` (`core.tool_args_invalid`) before the gate runs.
-   `hitl.invalid_args` (deny before any rule) still applies to direct `authorize(..., input_schema=...)` calls.
-10. Every timed wait (wait-mode expiry, store polling, scorer timeouts, receipt retries) sleeps on the injected
-    `Clock` (`clock.sleep`), so a `FakeClock` drives long-horizon approvals with no real waiting.
-11. Adapters, verified against the real SDKs (Nov 25: @langchain/langgraph 1.7.5, langchain 1.6.8,
-    @anthropic-ai/claude-agent-sdk 0.3.332, @openai/agents 0.22.0, ai 7.0.182):
-    - LangGraph: `createAgent` accepts only LangChain tools, so core or gated tools go through
-      `tools(gate, [...])` first (the middleware skips tools that gate themselves). LangChain wraps middleware errors
-      in `MiddlewareError`; `hitl.checkpointer_required` is its `cause`. A re-interrupt after an early wake-up gets
-      a new interrupt id; `resume()` reads the latest ids. `resumer(graph)` returns an `on_decided` hook.
-    - Claude Agent SDK: `defer` is honored only in non-interactive runs with one tool call per turn; otherwise the
-      call falls through to Claude's own permission flow. **Wait mode is the default**; `mode: "suspend"` is opt-in
-      and falls back to wait when two calls are in flight. Hooks set `onFailure: "block"` (the SDK default lets a
-      throwing hook's tool run: fail open). Hook timeout default is 600s in SDK and CLI. The SDK matcher is an exact
-      string or unanchored regex, so `only` globs compile to anchored regexes and are re-checked with core `glob`.
-      SDK MCP handlers get no `tool_use_id`: `tools(gate, defs, { server })` binds through a ticket keyed by tool
-      name and args digest; a call with no matching ticket is refused. Built-in tools have no wrapper, so the hook
-      consumes and PostToolUse / PostToolUseFailure settle limits and the `executed` receipt.
-    - OpenAI Agents: tool input guardrails run after approval (unless `preApprovalInputGuardrails`), so
-      `needsApproval` is true only while an approval is pending and the guardrail refuses anything not granted.
-      Approval key scope defaults to `-` plus the call id (`scope` overrides). `onApproval` (hosted MCP) settles on
-      approve, so its `executed` receipt records the hand-off.
-    - Vercel AI SDK: call-level `toolApproval` exists and may be async; approval keys use `toolCallId` (`approvalId`
-      is not visible inside `toolApproval`). `responses()` answers only requests without a tool result, strips
-      client-sent approval responses and writes the store's decision. `uiChannel()` moves to v0.2.
-
-12. **Invariants** (additive, packages lead approved; one document shared with Evals `expect.invariants`, schema
-    `invariant/v1` owned by core). Policies gain a top-level `invariants:` list of temporal rules enforced before
-    each side effect, at authorize and again at consume/redeem with fresh history:
-    ```yaml
-    invariants:
-      - name: one charge per booking
-        each: { tool: charge_card }
-        limit: { max: 1, by: $.args.booking_id }
-      - name: no sms without a grant
-        each: { tool: send_sms }
-        after: { tool: record_grant }
-        same: { $.args.customer_id: $.args.customer_id }
-        effect: ask                # default deny
-    ```
-    Operators `never`, `after`, `not_after`, `limit { max, by?, per?, sum? }`; `same` (string, list or map),
-    `scope` (`thread | session | actor | tenant`, default thread), `effect` (`deny | ask`). `followed_by` cannot be
-    enforced before the fact: a load error in HITL (`invariant_not_enforceable`), asserted after the run by Evals.
-    Decisions name `invariant:<name>`. Fail closed: missing scope key, unresolved `same`/`by` paths (also when both
-    sides lack the path), non-numeric `sum`, unavailable history. Limit invariants count through atomic limit
-    reservations; `after`/`not_after` read a `HistoryStore` that records only the paths invariants reference,
-    bounded per scope (`max_entries`, default 10,000, plus optional retention). Windows: `now - per <= at <= now`.
-    HITL counts its own allow and consumed approvals as `allowed`/`approved` approval events, exactly the events it
-    emits into trajectories, so Evals and HITL see the same facts. Shared conformance vectors in
-    `spec/conformance/invariants/` give the same verdict in both packages.
-13. `gate.redeem(action)` redeems an existing approval and never creates one (`hitl.not_approved`); execution
-    wrappers use it, so tampered args are refused without notifying approvers. One `approval` event per outcome
-    (deduplicated by adapter, scope, tool, call id and status); `tool_call_id` comes from core `currentSpanId()`.
-
-
-14. Scope cuts found while documenting (v0.1 docs describe only what exists): receipts `include_args` /
-    `args_jcs` move to v0.2; `receipts verify --public-key` and signed checkpoints are v0.2 (as planned); timed
-    escalation (`escalate:`) is validated and reserved, not active; `init --tools` takes a file, not a module;
-    Python `openai_agents.require_approval(gate)` is not built because the SDK's local MCP `require_approval`
-    callable never sees args or a call id (pass MCP tools through `tools(gate, ...)` instead), and a Python hosted-MCP
-    `on_approval` is v0.2. The CLI one-off form is `npx @viewportai/hitl <command>`; it works from a packed tarball
-    once `@viewportai/core` is a published version (today a `link:` dependency).
-
-## Durable execution (Harrison feedback, Nov 25; additive)
-
-Durable runtimes (DBOS, LangGraph, Temporal) run each step at least once and recover in other processes. HITL
-therefore never assumes one run is one process. These are additive and built in both languages with conformance.
-
-**D1. Re-entrant consume and settle by id (CR-HITL-1).**
-- `authorize(action, consume=True, execution_key=k)` / `{ consume: true, executionKey: k }` (also on `redeem`).
-  Consume records an **execution** under `k` in the store, put-if-absent: `{ key, approval_id?, action_digest,
-  reservations, status: consumed | settled, ok?, error_type?, consumed_at, settled_at? }`. A later consume with the
-  same `k` and the same action digest returns the same granted `Authorization` (`consumed: true`) without reserving
-  again or re-checking single use. Same `k` with a different digest: denied `hitl.execution_key_mismatch`. A consumed
-  approval redeemed under a different `k`: `hitl.already_used` (unchanged).
-- `gate.settle(k, ok=..., error_type=None)` / `settle(k, { ok, errorType })`: idempotent; commits (ok) or releases
-  (failed) the reservations recorded under `k`, appends invariant history and writes the `executed` receipt exactly
-  once. Works from any process that shares the store. Unknown `k`: `HitlError("hitl.unknown_execution")`.
-  `Authorization.succeeded()` / `failed()` call `settle` under the hood; without an explicit key the gate generates
-  one, and adapters derive a deterministic key `<adapter>:<scope>:<call_id>:<action_digest>`.
-- Unsettled executions keep their reservations until `reservation_ttl`, then `sweep()` releases them and records
-  `executed` with `error_type: "hitl.unsettled"`.
-- Stores gain execution records (memory, sqlite, postgres); `storeContract` covers put-if-absent races and
-  idempotent settle. `hitl.testing.durable_contract(make_gate)` / `durableContract(makeGate)` injects crashes before,
-  between and after consume, effect and settle (a fresh gate on the same store models a new process) and asserts:
-  the effect is reported granted on recovery, reservations are committed exactly once, exactly one `executed`
-  receipt, no leaked reservations.
-- Conformance: `spec/conformance/durable/` scenario vectors (ordered steps: authorize/consume with key, crash, new
-  gate, consume again, settle, settle again; expected outcomes, usage and receipt kinds).
-
-**At-least-once behaviour of every effectful operation (FOUNDATIONS 12.1).** Each row says what a repeat does and
-which key makes it safe. Nothing that must survive a step boundary lives only in a closure: an `Authorization`'s
-settle is reachable by `execution_key` from any process.
-
-| Operation | Runs twice | Idempotency key |
-|---|---|---|
-| `authorize` (evaluate, create approval, deliver) | Same approval returned (`create_or_get`), deliveries recorded and not repeated, decision receipt may repeat (it records an evaluation, not an effect) | `<key or adapter:scope:call_id>:<action_digest>` |
-| `authorize(consume=True)` / `redeem` | With a host `execution_key` (a durable identity such as `<workflow_id>:<step_id>`, never client data): the same granted `Authorization`, no second reservation, settle by key. With a key the gate derives: refused `hitl.execution_in_progress` (retryable) while the first consume's lease is live; the holder renews it (`renew` / `keep_alive`, every lease/3 while the tool runs; wrappers do this automatically); after a lapse exactly one caller takes over (CAS on owner); lease time comes from the store's clock (Postgres `clock_timestamp()`); settle is owner-bound, so a stale holder's settle is refused (`hitl.execution_lost`). Settled keys: `hitl.already_used`. Keys are checked against the tenant | `execution_key` |
-| `settle` | No-op after the first; commit or release and the `executed` receipt happen once | `execution_key` |
-| `respond` | `duplicate`, never a second transition | `review.id` (Slack action id, `webhook-id`, link token id) |
-| `cancel` | Returns the terminal approval; no second transition | approval id + CAS `version` |
-| `sweep` | Expiry and takeover transitions are CAS; an overdue unsettled execution is settled once with its usage committed (fail closed) and `executed` ok false `hitl.unsettled`; a repeated sweep changes nothing | approval id / execution key + `version` |
-| Channel delivery | Skipped when a delivery for that channel is already recorded on the approval | approval id + channel name |
-| `on_decided` hooks | At-least-once within the process (retried with backoff on the injected clock, `hook_retry`; Python sync callers retry on a background loop after one inline attempt); hooks must be idempotent; the shipped resumers are (they send a wake-up, the decision is read from the store). A process crash between decision and hook loses the retry in v0.1; a durable outbox retried by `sweep()` is v0.2. Hosts that need it today call `sweep()` and resume from `pending`/`get` | approval id |
-| Grant creation (`remember`) | Stored once per review | `review.id` |
-| Receipt append | CAS on the chain head; a retried append after a lost ack is detected by entry id | receipt id |
-| Approval events to the sink | Deduplicated per (adapter, scope, tool, call id, status) in process; across processes, ids are deterministic when the host seeds them | event id |
-
-Deterministic ids: `Gate(ids=...)` takes core's `IdGenerator`; hosts seed it from their execution identity
-(`workflow_id`, `step_id`) so approvals, receipts and events created on a retried step get the same ids.
-
-**Multi-tenancy (FOUNDATIONS 12.2) and CR-HITL-6.** `Action.tenant` partitions approvals, limits, grants, history
-and idempotency keys today. CR-HITL-6 completes it: `Gate(policy_resolver=fn)` (`fn(tenant) -> Policy | path |
-document`, sync or async) resolves the policy per tenant, cached by policy digest (never by mutable tenant state;
-a tenant whose resolver fails is denied, `hitl.policy_unavailable`); receipt chains are keyed by tenant (one head
-per tenant, so tenants never serialize on one append), with `receipts verify --chain <tenant>`; channels and events
-carry `tenant`. Tested with two tenants on one worker: different policies, independent chains that verify alone, no
-cross-tenant reads.
-
-- Superseded by review fix C1 (b7362c9): derived keys are leased, not re-entrant; only host keys are. Original D1 note: when `adapter` and a call id are given, the gate derives the execution key
-  `<adapter>:<scope>:<call_id>:<action_digest>` itself, so a framework re-firing the same call before it settles gets
-  the same grant (indistinguishable from a crash retry, by design), and a key whose execution is already settled is
-  refused (`hitl.already_used`), so a replay after the effect never runs twice. Effects that can run twice across a
-  crash should key their own idempotency on `Authorization.execution_key`. `HitlStore` now includes
-  `ExecutionStore` (required for third-party stores; unreleased, so not a break). Reviewer signature takes an
-  `ApproverRef { name, permission?, members? }`; `Review.eligible_for` records which requirement a reviewer's yes
-  satisfies. Webhook reviews are recorded as `webhook:<channel>:<by>`; `inbound_secret` verifies inbound reviews.
-
-**D2. Pending approval event (CR-HITL-3).** At suspension (`wait=False` returning `pending`) the gate emits an
-`approval` event with `status: pending`, `approval_id`, `decision: ask`, `rules`, `reason`. The terminal event on
-resume carries the same `approval_id`. Dedupe stays per status, so one ask yields at most one `pending` and one
-terminal event.
-
-**D3. Reviewer eligibility from the host (CR-HITL-2).** `Gate(reviewer=fn)` / `new Gate({ reviewer })`,
-`fn(approver_name, identity, approval) -> bool | Awaitable[bool]`. YAML `members` may be a list (as today) or
-`{ permission: "<string>" }`, which is passed to the reviewer (as `approver.permission`). Rules: with a list, a review
-needs list membership AND (when set) the reviewer's yes; with a permission, the reviewer decides; a permission with no
-`reviewer` configured is a `PolicyError` at construction (never a runtime allow). A reviewer that throws or times
-out rejects the review (`hitl.not_a_member`). Self-approval and digest checks stay in HITL and run first.
-
-**D4. Streams (CR-EVALS-2, agreed with Evals).** In trajectories, "approvals" means `approval` events with
-`decision: ask` (a human was asked, any status incl. `pending`; count asks by `approval_id`). "Gated" means every
-`approval` event. HITL's testing helpers use the same meanings (`asked()` is decision ask).
-
-### Backlog from Harrison (planned; v0.1 builds what fits after D1-D4)
-- CR-HITL-4 (v0.1): facts in policy tests (`facts: { usage: {...}, grants: [...] }` in `tests:` blocks) and
-  `explain --usage <rule>=<n>`, so `limit` rules are testable offline instead of indeterminate.
-- CR-HITL-6 (v0.1, required by FOUNDATIONS 12.2; shape above): `Gate(policy_resolver=fn)` keyed by tenant, cached by policy digest; receipt chains
-  keyed by tenant (`receipts verify --chain <tenant>`), so tenants do not serialize on one chain head.
-- CR-HITL-7 (v0.1 if time): `gate.previewer(tool, fn)` producing `ApprovalRequest.preview`, bound into the action
-  digest so the approver approves what they saw.
-- CR-HITL-5 (v0.2): batch approvals (`authorize_many`, one card, one decision, per-action digests and consumes).
-- CR-HITL-8 (v0.2): `ask_human` (already designed in section 15).
-- CR-HITL-9 (v0.1, measure only): benchmark `gate.sync` against Postgres; add a long-lived loop runner if one
-  `asyncio.run` per call is the bottleneck.
-
-## Console requests (console/DESIGN.md 15.3, reviewed Nov 25; approved by the packages lead; all additive, scheduled after D1-D4 and invariants)
-
-| Req | Verdict | Reason and shape |
-|---|---|---|
-| H1 receipt kind `operator_action` `{ action, target, by }` | Accept | One chain format for gate decisions and operator actions is what auditors want. Additive kind in `hitl/receipt/v1`; `receipts verify` treats it like any entry |
-| H2 read-only stores and paged reads | Accept | `sqlite(path, readonly=True)` / `postgres(dsn, readonly=True)`: no migrations, no writes (writes raise `hitl.read_only`); `ReceiptStore.read(from_seq=, limit=)` pages in both languages |
-| H3 public Standard Webhooks helpers | Already done | `@viewportai/hitl/crypto` and `viewportai.hitl.crypto` export sign and verify |
-| H4 `@viewportai/hitl/console` `consoleChannel()` from `VIEWPORT_HITL_CONSOLE_URL` | Adapt | Ships as a `console` channel. The default approver uses it only by FOUNDATIONS 7 precedence: explicit channels, then `VIEWPORT_HITL_CONSOLE_URL`, then the terminal on a TTY, else fail closed (`hitl.no_approver`). An env var never overrides code |
-| H5 Ed25519-verified reviews, `by` namespaced, typed messages | Accept, and generalize now | Security fix in v0.1 for every inbound path: a receiver never trusts a `by` it did not authenticate. `webhook` forces `by` into `webhook:<channel name>:<id>` so a holder of the shared secret cannot impersonate `slack:` members; inbound and outbound secrets are separate options (`secret` and `inbound_secret`, defaulting to the same value). Console reviews verify against Console's Ed25519 public key (WebCrypto in TS, the `[sign]` extra in Python), `by` is forced to `console:<user>`, and every message carries a checked `type` |
-| H6 `ApprovalRequest.redacted: boolean`; edits as a patch | Accept the flag, reject the patch for v0.1 | The flag is additive. Patch edits over redacted args would let an approver change fields they cannot see; edits stay full `edited_args`, re-digested and re-evaluated, and are refused when the request was redacted unless the rule opts in (`edits: redacted`). Revisit patches over visible paths in v0.2 |
-| H7 status pull both ways | Adapt | Console asks the gate: `gate.webhooks()` serves a signed `GET <base>/approvals/<id>` status. The gate asks Console: optional `Channel.status(delivery)` used by the wait loop and `sweep()`. `on_decided` deliveries retry with backoff on the injected clock instead of firing once |
-| H8 tenant filters on store reads | Accept (part of CR-HITL-6) | `list(tenant=...)` / `pending(tenant=...)` filter approvals by tenant (one or a list); receipts are read per tenant chain (`read(chain=tenant, from_seq=, limit=)`). With H2 read-only opening, a Console role sees only the tenants it is given. Filters run in the store query (SQL `WHERE tenant = ANY(...)`), never after fetching |
-
-
-## Adversarial review round 1 (Nov 25): fixes
-
-Every finding was reproduced in both languages and fixed with a regression test and, where observable at the gate
-API, a shared vector. TS commits listed; Python mirrors each with zero conformance divergence.
-
-| Finding | Fix |
-|---|---|
-| C1 one approval redeemable N times before settle (derived execution keys re-entrant; AI SDK client replays) | Execution records carry `owner`, `lease_until`, `reentrant`. Host-passed `execution_key` stays re-entrant; derived keys are refused `hitl.execution_in_progress` (retryable) while the lease (`execution_lease`, default 5m) is live, then taken over by exactly one caller (`takeover_execution` CAS). Execution keys are checked against the tenant; `settle(key, tenant=)`. (b7362c9) |
-| H1 tool grants escalated across rules, approvers and quorum | `Grant.requirements` records the rule x approver pairs satisfied; a grant applies only when every pair of the new decision is in it; rule `grants: false`. (853e1e9) |
-| H2 one review satisfied several requirements; web links ignored their approver | Requirements merge per approver (`Requirement.rules`, max quorum); one person (`Review.identity`) counts once per approval toward the first unsatisfied eligible requirement; link reviews count only for `for_approver`; links attach only to the issuing channel's approvers; lint `hitl.shared_secret_quorum` for quorum > 1 on webhook channels. (2dacaa5) |
-| H3 `decided_via` trusted from review input | `ReviewInput` keeps only id, answer, by, reason, message, edited_args, remember, digest; `decided_via` only from `RespondOptions.via` / `trusted`. (987eb97) |
-| H4 identity resolver failure failed open on self-approval; hang | Resolver error, bad result or timeout (`identities_timeout_ms`, 5s on the clock) rejects the review `hitl.identity_unavailable`. (297db33) |
-| M1 limits forgot in-flight effects after the reservation TTL | Reservations of a consumed execution are held until settled (`hold`); `commit` upserts; sweep of an overdue unsettled execution commits usage (fail closed) and records `hitl.unsettled`. (e1901b9) |
-| M2 tenant overlays loosened default deny | Result is the most restrictive of base-only (with its default) and base+overlay; overlay `on_timeout: allow` is a load error. (0cc33af) |
-| M3 no default secret redaction | Default `redact` masks secret-named keys and token-shaped values with `[redacted]` in deliveries and persisted args; digests stay over the frozen args; `redact: false` opts out. Shared vector suite `redact/`. (0e7a817) |
-| M4 client-controlled ids in AI SDK / Pydantic AI | Adapters require `scope` or an `action` hook (`hitl.scope_required`). (60c1767) |
-| M5 Claude hook timeout below approver timeouts | Default hook timeout = max policy timeout + 30s; docs no longer claim unverified SDK timeout behavior. (848b3e2) |
-| Low | `gate.wrap` ignores per-call consume/key options; byte-bounded streamed webhook bodies (413); `args: null` is `{}`; integers beyond +/-(2^53-1) are `hitl.invalid_args`; JCS partition keys; invariant history writes retry then `hitl.history_lost`; docs say host UIs must pass the digest the reviewer saw. (10de5ee, 2dbbdef) |
-
-New codes: `execution_in_progress`, `identity_unavailable`, `scope_required`, `history_lost`,
-`shared_secret_quorum`, `overlay_on_timeout_allow`. New options: `execution_lease`, `identities_timeout_ms`,
-`hook_retry`, `status_interval`, `policy_resolver`. New optional store methods: `takeover_execution`, `hold`,
-`find_by_key_prefix`.
-
-
-## Adversarial review round 2 (Nov 25): fixes
-
-| Finding | Fix |
-|---|---|
-| N1 (high) a remembering reviewer's grant covered requirements others satisfied, incl. quorum > 1 | A grant covers only the requirement the remembering person's own review counted toward, and only quorum-1 requirements (`{rule, approver, quorum: 1}`); raising quorum voids it. (459cce4) |
-| N2 lease lapsed during a long effect; stale owner could settle | `renew` / `keep_alive` (wrappers renew every lease/3); settle owner-bound for derived keys (`hitl.execution_lost`). (e417b44) |
-| N3 lease expiry on per-process clocks | Postgres does lease arithmetic in SQL on `clock_timestamp()`; stores take `lease_ms`. (806db09) |
-| N4 value redaction hid attacker text; missed secrets | Only whole-string credential tokens are masked; masks are `[redacted sha256:<12 hex>]`; wider key list with `_password`/`_secret`/`_token` suffixes; userinfo URLs mask only the password. (6fd6818) |
-| N5 greedy assignment deadlock | Maximum bipartite matching of people to requirement slots, deterministic order. (21643ef) |
-| N6 shared-secret webhook quorum | A webhook channel is one person; quorum > 1 on a webhook channel is a `PolicyError` (`shared_secret_quorum`). (2b406ad) |
-| N7 OpenAI adapter scope | `scope` or `action` required (`hitl.scope_required`). (dec8fd9; Python 08cf021) |
-| N8 Claude hook timeout | Wait bounded per call to min(hook timeout, tenant policy timeout) - 10s, then deny `hitl.hook_timeout`. (7437b11) |
-| N9 sweep vs takeover | Due executions need both the reservation TTL and a lapsed lease. (0a24e5f) |
-
-
-## Adversarial review round 3 (Nov 25): fixes
-
-No approval bypass remained; every round 1 and 2 repro fixed in both languages.
-
-| Finding | Fix |
-|---|---|
-| R1 (high) redaction marker was an unsalted SHA-256 prefix (crackable for low-entropy secrets) | Markers are `[redacted hmac:<12 hex>]` with HMAC-SHA256. Key: explicit `redact_key` / `VIEWPORT_HITL_REDACT_KEY` (production) > a key persisted per store and tenant (`hitl_secrets`, put-if-absent; stable across processes) > a per-gate random key for stores without secret support (warned). Explicit rotation only; the key never leaves the store. Markers never feed digests (digests are over the unredacted frozen args). (29bb1aa) |
-| R2 one failed renewal ended keep-alive | Renewal errors retry with backoff until the tracked lease end; stop only on a definite loss. Python runs keep-alive on a background loop so blocking sync tools cannot starve it. (7ddb92d; Python ecafc32) |
-| R3 Postgres wait-mode pool deadlock | One shared LISTEN connection per store, fanned out by approval id, reconnecting with backoff while waiters poll. (72ec1dc) |
-| R4 history_lost failed open | The affected scopes are tainted (in process and in the store); `after` / `not_after` / limit invariants there deny `hitl.history_unavailable` until `clear_history_taint(scope, by)`, recorded as an operator_action receipt. (5ddbfb3) |
-| R5 key-name masking hid free text | Under secret keys only whitespace-free strings up to 512 code points, numbers and booleans are masked; objects are walked; with an input schema, suffix matches apply only to declared keys. (77f1efe) |
-| R6 rule-level quorum over a webhook approver | Same `shared_secret_quorum` PolicyError. (710c122) |
-| R7 sweep raced a takeover | Sweep settles only after the lease has lapsed (store clock) or for host keys; docs: derived keys settle through the Authorization. (de2bba3) |
-
-
-## Adversarial review round 4 (Nov 25): fixes
-
-Every earlier repro held except one regression from round 3's R5 rule.
-
-| Finding | Fix |
-|---|---|
-| F1 (high, regression) secrets containing whitespace under secret keys were shown | Final redaction rules, pinned by vector cases built from every redaction repro of rounds 1-4: exact secret keys (password, authorization, cookie, token, pin, ...) mask any scalar and walk structures; suffix keys (`_password`, `_secret`, `_token`) behave as exact when the tool's input schema declares them, else mask only secret-shaped strings; whole-string credential tokens masked by value; free text containing token-like pieces is shown. (44a6744) |
-| F2 store readers could read the HMAC key | Production key: explicit master key (`redact_key` / `VIEWPORT_HITL_REDACT_KEY`), per-tenant keys derived by HMAC, nothing stored. A shared store with the default redactor and no key fails at construction (`hitl.config_invalid`) unless `redact_key: "store"` opts into the persisted dev fallback (warned). Read-only stores refuse secrets. Memory stores use a per-gate key. (68e16b2) |
-| F3 taint lost when the outage also blocked the taint write | Write-ahead history: a pending entry per scope is written at consume and finalized at settle; pending counts for `not_after`/limits and never satisfies `after`; failed taint writes retry in the background. (ac0b983) |
-| Low: OpenAI forged RunState could mint approval requests | `resume` decides restored interruptions with `create: false`. (cc6f50e) |
-| Low: Claude tickets across sessions | Tickets carry their session; an unbound server refuses `hitl.ticket_ambiguous` when identical calls from several sessions wait; `tools(..., session=)` binds per-session servers. (Python 4c56610, TS b0b046e) |
-| Low: suffix keys without a schema | Accepted and documented: declare tool input schemas. |
-
-
-## Redaction guarantee and the review closing rule (packages lead, Nov 25)
-
-- **Guarantee: declared secrets.** A field declared secret is always masked, in every shape (any scalar, and whole
-  objects or arrays), in channel deliveries and persisted approvals. Declare it in the tool's input schema
-  (`"x-viewport-secret": true`, also honored: `"writeOnly": true`, `"format": "password"`) or in the policy
-  (top-level `secrets:` mapping a tool pattern to core JSONPath paths, for example
-  `secrets: { "payments_*": ["$.args.card.number", "$.args.cvv"] }`). This is the documented way to guarantee
-  masking.
-- **Defence in depth: heuristic detection** (secret key names after normalization, name/value pair shapes,
-  `NAME=value` strings, whole-string credential tokens). Best effort, documented with the published list of what
-  it covers.
-- **Review severity from round 6 on:** a finding that is only "heuristic X misses pattern Y" is medium, provided
-  declared secrets cover it and the docs say so. Highs stay highs for anything that bypasses a declared secret, an
-  approval or a digest, or crosses tenants. The review closes when no high or critical remains under this rule.
-
-
-## Adversarial review round 5 (Nov 25): fixes
-
-No bypass; every round 1-4 repro fixed.
-
-| Finding | Fix |
-|---|---|
-| G1 (high, heuristic coverage) camelCase secret keys not masked | Keys normalized (camelCase/PascalCase split, lowercase, non-alphanumeric runs to `_`) before matching; `session_token`, `security_token`, `secret_key`, `signing_key`, `encryption_key`, `master_key`, `private_key_pem` added to the exact list. (b871610, 3d655f1) |
-| G2 secrets as name/value data | `[name, value]` pairs, `{name or key, value}` records and `NAME=value` strings use the name's key rules. (b871610) |
-| Guarantee | Declared secrets: schema `x-viewport-secret` / `writeOnly` / `format: password` and policy `secrets:` paths, masked in every shape, re-applied after custom redactors. (f50365a) |
-| Lows | Master key >= 32 bytes, env value `store` refused (code-only dev mode), equality-oracle caveat documented (1f47110); Claude bound servers take only their own session's tickets (Python 16a6628, TS 058c930); `clear_pending_history` operator remedy with an operator_action receipt (c504f33). |
-
-
-## Adversarial review round 6 (Nov 25): fixes, under the closing rule
-
-| Finding | Fix |
-|---|---|
-| H6-3 (critical: approved args differed from executed) Pydantic AI digested `SecretStr` as `**********`, so a swapped card was charged | Adapters digest the validated value that executes (secrets revealed before JCS; non-JSON values refused), re-validate granted args and refuse `hitl.args_unstable` if they change; OpenAI TS binds the SDK-prepared input (feature-detected, peers pinned) and Python parses with the SDK's own function schema, prebuilt tools that could change args are refused. Core fixed `SecretStr` masking before middleware (core f492e12) and double validation (core 820bf83). A shared adapter conformance invariant in both languages proves executed == approved by JCS for every exported adapter, with mutation cases, and fails CI if an adapter lacks a fixture. (Python 409f452, 502ae72, 55c7b04; TS 3880a4e, 6040a3a) |
-| H6-1 schema walker missed `$ref`, `anyOf`, maps, tuples | Local `$ref` with cycle guard (unresolvable = secret), any composition branch, if/then/else, properties/patternProperties/additionalProperties/unevaluatedProperties/dependentSchemas, prefixItems/items/contains. (TS eab049c; Python 621c065) |
-| H6-2 adapters never passed tool schemas | `secrets_schema` (masking only) on authorize and redeem from every adapter. (Python 0c7b88b; TS 3880a4e) |
-| H6-4 declared secrets leaked through reasons | Failure lines for masked paths are rebuilt without values (type only), across reasons, traces, explain, requests, stored approvals, events, receipts. (TS 37c9607) |
-| Lows | Master key >= 16 distinct bytes; `clear_pending_history` scopes must match the caller's tenant (`hitl.tenant_mismatch`); docs for the secrets path subset and the custom-redactor caveat. (1975a78, 0e228d5) |
-| Shared key (packages lead) | Redaction key decoding, per-tenant derivation (`viewport.redact:` label) and markers come from core (`decodeRedactKey` / `deriveRedactKey` / `redactionMarker`, core ade43ef), one scheme with core's trajectory masking; env `VIEWPORT_REDACT_KEY`, `VIEWPORT_HITL_REDACT_KEY` a deprecated alias. (TS 45b4a23) |
-
-## Build status
-
-Kept current by the HITL package lead. State at d9f2b01 (core 0e86e63), Nov 25: v0.1 complete to the definition of done.
-
-- [x] DESIGN.md approved (api-designer reviewed); build amendments recorded above
-- [x] TS core: Gate, consume, grants, edits, approvers, stores (memory, sqlite, postgres), channels (cli, slack, webhook, web, console), crypto, receipts, events, otel, testing, CLI
-- [x] Python core: full parity (same SQL tables, wire shapes, codes)
-- [x] Invariants (shared `invariant/v1` with Evals, schema in core), history store, write-ahead history
-- [x] Durable execution D1-D4 (execution keys, leases, settle, durable_contract, crash vectors via core's harness)
-- [x] Multi-tenancy (policy resolver, per-tenant receipt chains, tenant-filtered reads, read-only stores)
-- [x] Console H1-H8
-- [x] Adapters TS: langgraph, claude-agent-sdk, openai-agents, ai-sdk; Py: langgraph, claude_agent_sdk, openai_agents, pydantic_ai; executed == approved invariant suite per entry point, both languages
-- [x] Redaction: declared secrets (guarantee) + documented heuristics; keys from core
-- [x] Conformance: 194 cases, TS and Python agree (0 divergence), plus core's invariant/secrets vectors
-- [x] Infra: Makefile, hygiene files, CI (shared layout), release-please (manual only)
-- [x] Examples: 28 (14 TS, 14 Python), no keys; README quickstarts; docs/ 22 pages; CHANGELOG
-- [x] Adversarial review: 7 rounds; round 7 has no critical or high under the closing rule; its mediums fixed
-- [x] `make check` green (TS 639 tests 92.1% statements; Python 653 tests 94%)
-- [x] Harrison acceptance: green at current HEADs (patches routed through `_work/harrison-diffs/`)
+1. **Most restrictive wins, not first match.** Order-independent merging, no masking of a narrow deny by a broad
+   allow, and all matched ask rules' requirements combine (3.3).
+2. **Approvals bind to a digest, and the digest covers the context rules read.** A staging approval never runs in
+   production, while volatile context does not break a resume (2.1).
+3. **Single use is a field** (`consumed_at`), so the status list stays `pending | approved | denied | expired |
+   cancelled`.
+4. **Decisions are values; two outcomes raise.** `authorize` never raises for denied, expired or pending.
+   `ActionDenied` (`hitl.denied`, named for the action because policy denials have no approval) and
+   `ApprovalPending` are raised only by gated callables, which must stop.
+5. **A Decision carries the effect and every winning rule**, because several ask rules combine; in YAML the effect is
+   the rule's key, so there is no separate field to disagree with.
+6. **"Review", not "Response"**, to avoid the Fetch `Response` clash in TypeScript.
+7. **Receipts store digests, not arguments**, so they stay canonical, carry no payload, and third parties can verify
+   argument digests with the published RFC 8785 JCS.
+8. **Resume payloads are wake-ups, not decisions**, by default in every adapter.
+9. **The `approval` event covers every gated action**, including policy-only allows and denials and `pending`, so
+   trajectories can assert on all of them.
+10. **`tenant` is a first-class Action field**, partitioning every store and chain.
+11. **Code-defined rules are not supported.** A predicate in code would stop policies being data: no `explain`, no
+    digest coverage, no lint. An `auto` approver covers checks that need code.
+12. **TypeScript SQLite** uses `node:sqlite` (Node 22.13+) and falls back to the optional `better-sqlite3` peer, so the
+    Node 22 floor holds.

@@ -1,5 +1,5 @@
 /**
- * Default secret redaction (DESIGN 10.10, reviews M3, N4, R1): what the gate stores and shows when no `redact` hook is
+ * Default secret redaction: what the gate stores and shows when no `redact` hook is
  * given. Digests always cover the unredacted args; this only changes what is persisted and delivered.
  *
  * Masking must never hide an attacker-chosen value from the approver, so values are masked only when the WHOLE string
@@ -91,7 +91,7 @@ const USERINFO_URL = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s:/@]*:)([^\s@/]+)(@\S*)$
 
 const KEYS = new Set(SECRET_KEYS);
 /**
- * Key normalization (G1): split camelCase and PascalCase (`accessToken` -> `access_token`, `APIKey` -> `api_key`),
+ * Key normalization: split camelCase and PascalCase (`accessToken` -> `access_token`, `APIKey` -> `api_key`),
  * lowercase, map every run of non-alphanumerics to one `_`, trim `_`.
  */
 export function normalizeKey(k: string): string {
@@ -103,7 +103,7 @@ export function normalizeKey(k: string): string {
     .replace(/^_+|_+$/g, "");
 }
 /**
- * How a key is treated (F1): `exact` (an exact secret key, or a suffix key the tool's schema declares) masks any
+ * How a key is treated: `exact` (an exact secret key, or a suffix key the tool's schema declares) masks any
  * scalar; `shaped` (a suffix key in a free-form map or not declared) masks only a secret-shaped string; `none`.
  */
 const keyKind = (k: string, declared: ReadonlySet<string> | undefined): "exact" | "shaped" | "none" => {
@@ -144,7 +144,7 @@ export function redactSecrets(
 ): unknown {
   const declared = options.inputSchema === undefined ? undefined : declaredKeys(options.inputSchema);
   const mark = (v: string) => redactionMarker(v, key);
-  // F1: an exact secret key masks any scalar whatever it contains (a passphrase has spaces); objects and arrays under
+  // An exact secret key masks any scalar whatever it contains (a passphrase has spaces); objects and arrays under
   // it are walked. A suffix key without a declaring schema masks only a secret-shaped string (no whitespace, at most
   // 512 code points), so attacker free text under such a key stays visible.
   const maskExact = (v: unknown): unknown => {
@@ -165,7 +165,7 @@ export function redactSecrets(
     const kind = keyKind(k, declared);
     return kind === "exact" ? maskExact(v) : kind === "shaped" ? maskShaped(v) : walk(v);
   };
-  // G2: `NAME=value` with a secret NAME masks the value (exact names any value; suffix names a secret-shaped value).
+  // `NAME=value` with a secret NAME masks the value (exact names any value; suffix names a secret-shaped value).
   const envString = (s: string): string | undefined => {
     const m = /^([^\s=]+)=([\s\S]*)$/.exec(s);
     if (!m) return undefined;
@@ -181,14 +181,14 @@ export function redactSecrets(
       return t !== v ? t : (envString(v) ?? v);
     }
     if (Array.isArray(v)) {
-      // G2: a [name, value] pair with a secret name.
+      // A [name, value] pair with a secret name.
       if (v.length === 2 && typeof v[0] === "string" && keyKind(v[0], declared) !== "none")
         return [v[0], byKind(v[0], v[1])];
       return v.map(walk);
     }
     if (v && typeof v === "object") {
       const o = v as Record<string, unknown>;
-      // G2: { name | key, value } records (HAR headers, k8s env) with a secret name.
+      // { name | key, value } records (HAR headers, k8s env) with a secret name.
       const named = typeof o.name === "string" ? o.name : typeof o.key === "string" ? o.key : undefined;
       if (named !== undefined && "value" in o && keyKind(named, declared) !== "none") {
         const out: Record<string, unknown> = {};

@@ -89,7 +89,8 @@ async def main() -> None:
     method, url, headers, body = fake.received[0]  # what Console received
     assert verify_standard_webhook(DELIVERY_SECRET, headers, body, clock.now()).ok  # HMAC, the delivery secret
     request = json.loads(body)["data"]
-    print(request["redacted"], request["args"]["card"])  # True ****: Console never sees the card number
+    print(f"redacted: {request['redacted']}, card shown as {request['args']['card']}")
+    # redacted: True, card shown as ****
     # endregion
     assert (method, url) == ("POST", "https://console.example/base/hooks/hitl/hsrc_1")
 
@@ -98,7 +99,8 @@ async def main() -> None:
     reply = await webhooks.dispatch(answer)
     approved = await gate.get(refund.id)
     assert approved is not None
-    print(reply.status, approved.status, approved.decided_by)  # 200 approved console:dana
+    print(f"review: HTTP {reply.status}, {approved.status} by {approved.decided_by}")
+    # review: HTTP 200, approved by console:dana
     # endregion
     assert (approved.status, approved.decided_by) == ("approved", "console:dana")
 
@@ -114,7 +116,7 @@ async def main() -> None:
     )
     forged = standard_webhook_headers(DELIVERY_SECRET, "msg_forged", int(clock.now() // 1000), text)
     refused = await webhooks.dispatch(InboundRequest("POST", "/hitl/console", forged, text))
-    print(refused.status)  # 401
+    print(f"forged review: HTTP {refused.status}")  # forged review: HTTP 401
     # endregion
     assert refused.status == 401
     still = await gate.get(second.id)
@@ -125,13 +127,15 @@ async def main() -> None:
     # Dana cannot see the card, so she may not rewrite a refund's args...
     edit = fake.review(second.id, second.action_digest, "msg_edit", edited_args={"order_id": "A-8", "amount": 30})
     refused_edit = json.loads((await webhooks.dispatch(edit)).body)
-    print(refused_edit["status"], refused_edit["code"])  # rejected hitl.edits_redacted
+    print(f"refund edit: {refused_edit['status']} ({refused_edit['code']})")
+    # refund edit: rejected (hitl.edits_redacted)
     # ...unless the rule opts in with `edits: redacted`, as card updates do.
     card = await ask("update_card", {"customer_id": "C-1", "card": "4111111111111111", "limit": 500}, "call_3")
     lower_limit = {"customer_id": "C-1", "card": "4111111111111111", "limit": 300}
     ok = fake.review(card.id, card.action_digest, "msg_edit_card", edited_args=lower_limit)
     accepted = json.loads((await webhooks.dispatch(ok)).body)
-    print(accepted["status"], accepted["approval_status"])  # accepted approved
+    print(f"card edit: {accepted['status']}, approval {accepted['approval_status']}")
+    # card edit: accepted, approval approved
     # endregion
     assert (refused_edit["status"], refused_edit["code"]) == ("rejected", "hitl.edits_redacted")
     card_after = await gate.get(card.id)
@@ -144,7 +148,7 @@ async def main() -> None:
     path = f"/hitl/console/approvals/{second.id}"
     read = await webhooks.dispatch(InboundRequest("GET", path, fake.sign(status_request_payload(second.id), "m1"), ""))
     assert verify_standard_webhook(DELIVERY_SECRET, read.headers, read.body, clock.now()).ok
-    print(json.loads(read.body)["data"]["status"])  # pending
+    print(f"status read by Console: {json.loads(read.body)['data']['status']}")  # status read by Console: pending
     # endregion
     assert "4111" not in read.body
 
@@ -157,7 +161,7 @@ async def main() -> None:
     pulled = await gate.sweep()
     recovered = await gate.get(second.id)
     assert recovered is not None
-    print(pulled, recovered.status)  # 1 approved
+    print(f"pulled from Console: {pulled}, approval {recovered.status}")  # pulled from Console: 1, approval approved
     # endregion
     assert (pulled, recovered.status) == (1, "approved")
 

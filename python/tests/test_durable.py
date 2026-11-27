@@ -1,4 +1,4 @@
-"""Durable execution (DESIGN D1): re-entrant consume under execution keys, cross-process settle, sweep."""
+"""Durable execution: re-entrant consume under execution keys, cross-process settle, sweep."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ async def test_durable_contract_sqlite(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(DSN is None, reason="VIEWPORT_HITL_TEST_POSTGRES_DSN is not set")
 async def test_durable_contract_postgres() -> None:
-    from viewportai.hitl.postgres import PostgresStore
+    from viewportai.hitl._postgres import PostgresStore
 
     async def drop(store: hitl.HitlStore) -> None:
         assert isinstance(store, PostgresStore)
@@ -48,7 +48,7 @@ async def test_adapters_derive_a_deterministic_execution_key() -> None:
     action = {"tool": "send", "call_id": "toolu_1", "args": {"to": "a"}}
     a = await gate.authorize(action, adapter="langgraph", scope="t-9")
     assert a.execution_key is not None and a.execution_key.startswith("langgraph:t-9:toolu_1:sha256:")
-    # A derived key is leased (C1): a second consume while the first is live is refused, retryable.
+    # A derived key is leased: a second consume while the first is live is refused, retryable.
     again = await gate.redeem(action, adapter="langgraph", scope="t-9")
     assert (again.granted, again.code, again.retryable) == (False, "hitl.execution_in_progress", True)
     await a.succeeded()
@@ -114,7 +114,7 @@ def test_a_sync_host_consumes_in_one_process_and_settles_in_another(tmp_path: Pa
     assert [a.id for a in host.sync.pending()] == [hook.approval.id]
     host.sync.respond(hook.approval.id, hitl.approve(by="inbox:dana"))
     # A durable host passes its own execution key (a workflow step id): it settles by key from any process.
-    # Keys the gate derives are leased and owner-bound instead (review N2).
+    # Keys the gate derives are leased and owner-bound instead.
     auth = host.sync.redeem(action, adapter="worker", scope="q", execution_key="wf-1:step-1")
     assert auth.status == "approved" and auth.execution_key == "wf-1:step-1"
 

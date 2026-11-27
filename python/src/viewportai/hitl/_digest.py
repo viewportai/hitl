@@ -1,4 +1,4 @@
-"""Freezing args and the digests approvals bind to (DESIGN 2.1). JCS (RFC 8785) via core, so any implementation in
+"""Freezing args and the digests approvals bind to. JCS (RFC 8785) via core, so any implementation in
 any language can recompute them."""
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ class FrozenArgs:
     digest: str
     secret_paths: tuple[str, ...] = ()
     """JSONPaths (over the Action document, ``$.args...``) of values that arrived as ``SecretStr``: revealed for the
-    digest, so approvals bind the real value, and always masked when shown (review H6-3)."""
+    digest, so approvals bind the real value, and always masked when shown."""
 
     @property
     def args(self) -> Any:  # noqa: ANN401 - args are any JSON
@@ -56,7 +56,7 @@ def _check_integers(v: object, path: str) -> None:
 
 def _reveal(v: object, path: str, secrets: list[str]) -> object:
     """Pydantic ``SecretStr`` values become their real text (recorded in ``secrets``), so the digest covers what will
-    execute; a masked ``**********`` would let any value redeem the approval (review H6-3). ``SecretBytes`` and other
+    execute; a masked ``**********`` would let any value redeem the approval. ``SecretBytes`` and other
     values JSON cannot represent are left for JCS to refuse."""
     get = getattr(v, "get_secret_value", None)
     if callable(get) and type(v).__name__ in ("SecretStr", "SecretBytes"):

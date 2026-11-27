@@ -16,11 +16,11 @@ Console channel's Ed25519 reviews), `otel`, and one per framework (`langgraph`, 
 (`@viewportai/hitl/slack`, `@viewportai/hitl/console`, ...) with the frameworks as optional peer dependencies.
 
 This page walks through [`examples/*/refund-threshold`](https://github.com/viewportai/hitl/tree/main/examples). Run
-it yourself with no keys, from a checkout after `make setup build`:
+it yourself with no keys, from a checkout after `make setup build-ts` (see the README for cloning `core` next to it):
 
 ```sh
 uv run --project python python examples/python/refund-threshold/main.py
-cd examples/ts/refund-threshold && node --experimental-strip-types main.ts
+cd examples/ts/refund-threshold && node --experimental-strip-types --no-warnings main.ts
 ```
 
 ## 1. Write the policy

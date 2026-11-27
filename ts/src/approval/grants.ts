@@ -31,7 +31,7 @@ export function scopeKeys(action: Action): string[] {
 
 /**
  * Build the grant a `remember` review asks for, or null when the action has no key for that scope or there is
- * nothing to grant. `requirements` are the requirements this reviewer's own review satisfied (N1); only quorum-1
+ * nothing to grant. `requirements` are the requirements this reviewer's own review satisfied; only quorum-1
  * ones are grantable, each pair recorded with `quorum: 1`.
  */
 export function grantFrom(

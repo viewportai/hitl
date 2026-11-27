@@ -1,4 +1,4 @@
-/** Receipt entries the gate writes (DESIGN 9.1). Pure builders. */
+/** Receipt entries the gate writes. Pure builders. */
 
 import { freezeArgs } from "../digest.js";
 import type { Decision } from "../policy/evaluate.js";

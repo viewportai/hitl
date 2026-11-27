@@ -61,8 +61,8 @@ const config = { configurable: { thread_id: "support-7" } };
 const first = await agent.invoke({ messages: [{ role: "user", content: "Refund A-1002, it arrived broken" }] }, config);
 
 const pending = first.__interrupt__?.[0]?.value as ViewportInterruptValue;
-console.log(pending.type, pending.name, pending.viewport.reason);
-// tool_approval issue_refund Refunds over $50 need a support lead
+console.log(`interrupted: ${pending.name}, ${pending.viewport.reason}`);
+// interrupted: issue_refund, Refunds over $50 need a support lead
 // #endregion
 assert.deepEqual(refunded, [], "nothing runs before a human approves");
 assert.equal(pending.tool_call_id, "call_1");
@@ -87,7 +87,7 @@ const click = await slackRequest({
 await handler(click);
 
 const final = (await resumed) as Awaited<ReturnType<typeof agent.invoke>>;
-console.log(final.messages.at(-1)?.content); // Your refund of $900 is on its way.
+console.log(`agent: ${final.messages.at(-1)?.content}`); // agent: Your refund of $900 is on its way.
 // #endregion
 assert.deepEqual(refunded, [{ order_id: "A-1002", amount: 900 }], "the refund ran exactly once");
 const toolMessage = final.messages.find((m) => ToolMessage.isInstance(m));

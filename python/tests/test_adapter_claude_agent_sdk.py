@@ -143,7 +143,7 @@ def test_hooks_shape_fails_closed_and_compiles_only_to_an_anchored_regex(world: 
     h = cas.hooks(world.gate, only=["mcp__payments__*", "Ba?h", "x[ab]y", "a\\*b", "k[!\\]]z", "q[]]"])
     pre = h["PreToolUse"][0]
     assert pre.on_failure == "block"
-    # The finance approver waits up to 4h: the hook outlives it by 30 s (review M5).
+    # The finance approver waits up to 4h: the hook outlives it by 30 s.
     assert pre.timeout == 14_430
     assert cas.hooks(world.gate, timeout=60)["PreToolUse"][0].timeout == 60
     assert cas.default_hook_timeout_s(hitl.Gate({"x": "ask"}, default_timeout="10m")) == 630
@@ -515,7 +515,7 @@ async def test_resumer_background_errors_and_foreign_approvals() -> None:
     assert errors == ["cli missing"]
 
 
-# ---------------------------------------------------------------- hook timeout (review N8)
+# ---------------------------------------------------------------- hook timeout
 
 
 async def test_a_waiting_hook_denies_with_hook_timeout_ten_seconds_before_its_timeout(world: World) -> None:
@@ -532,7 +532,7 @@ async def test_a_waiting_hook_denies_with_hook_timeout_ten_seconds_before_its_ti
     assert "hitl.hook_timeout" in out["permissionDecisionReason"]
 
 
-# ---------------------------------------------------------------- tickets carry their session (review round 4)
+# ---------------------------------------------------------------- tickets carry their session
 
 
 async def test_identical_calls_from_two_sessions_are_refused_by_an_unbound_server(world: World) -> None:
@@ -567,7 +567,7 @@ async def test_a_server_bound_to_a_session_takes_only_its_sessions_ticket(world:
 
 
 async def test_a_bound_server_never_takes_a_session_less_ticket(world: World) -> None:
-    """Review round 5: tickets from can_use_tool carry no session, so only an unbound server takes them."""
+    """Tickets from can_use_tool carry no session, so only an unbound server takes them."""
     allow = cas.can_use_tool(world.gate)
     cas.hooks(world.gate, only="mcp__payments__*")  # the tool is covered, so a call without a ticket is refused
     [bound] = cas.tools(world.gate, [world.refund_def], server="payments", session="s-a")
