@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/viewportai/hitl/security/advisories/new
+    about: Report vulnerabilities privately, never in a public issue (see SECURITY.md).
+  - name: Docs
+    url: https://docs.getviewport.com/hitl
+    about: Concepts, guides and API reference for Viewport HITL.
+  - name: Question or idea for Viewport as a whole
+    url: mailto:hello@getviewport.com
+    about: For anything that is not a bug or a feature request for this package.

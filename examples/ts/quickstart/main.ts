@@ -21,12 +21,12 @@ const issueRefund = gate.tool({
   execute: async ({ order_id, amount }) => `Refunded $${amount} on ${order_id}`,
 });
 
-await issueRefund({ order_id: "A-1001", amount: 20 }); // policy allows it: runs now
+console.log(await issueRefund({ order_id: "A-1001", amount: 20 })); // policy allows it: runs now
 // #endregion
 
 // #region ask
 try {
-  await issueRefund({ order_id: "A-1002", amount: 900 }); // asks you in the terminal first
+  console.log(await issueRefund({ order_id: "A-1002", amount: 900 })); // asks you in the terminal first
 } catch (e) {
   if (!(e instanceof ActionDenied)) throw e;
   console.log(e.status, e.message); // your "no", or no terminal to ask: denied

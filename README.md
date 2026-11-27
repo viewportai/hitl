@@ -1,24 +1,16 @@
 # Viewport HITL
 
-Human approval and policy gates before agent side effects, for Python and TypeScript.
+[![ci](https://github.com/viewportai/hitl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/viewportai/hitl/actions/workflows/ci.yml)
 
-**Status: In development.** Nothing is published yet: the install lines below work once the first release ships.
-Until then, build from this repository (`make setup build`).
+Human approval and policy gates in front of an agent's side effects, for teams shipping agents in TypeScript or
+Python.
 
-You declare in YAML what an agent may do alone, what needs a person, and what it may never do. The gate enforces it
-at the tool boundary, asks the right people through the right channel (Slack, a signed webhook, the terminal, your
-own), keeps the request durable while it waits, binds the answer to the exact arguments that were approved, and
-writes a hash-chained receipt for every step. Everything fails closed.
+## What it does
 
-```sh
-pip install viewport-hitl          # Python 3.11+, import: from viewportai import hitl
-npm install @viewportai/hitl       # Node 22+
-```
-
-Python extras: `slack`, `postgres`, `sign` (Ed25519 for the Viewport Console channel), `otel`, and one per
-framework (`langgraph`, `claude-agent-sdk`, `openai-agents`, `pydantic-ai`), e.g. `pip install "viewport-hitl[sign]"`.
-
-## 30-second quickstart
+You write in YAML what an agent may do alone, what needs a person, and what it may never do. The gate enforces it at
+the tool boundary, asks the right people (Slack, a signed webhook, the terminal, Viewport Console or your own
+channel), binds each answer to the exact arguments that were approved, and writes a hash-chained receipt for every
+step. Errors, timeouts and missing approvers all deny.
 
 ```yaml
 # policies/refunds.yaml
@@ -30,7 +22,7 @@ rules:
     reason: Refunds over $50 need a human
 ```
 
-### Python
+Python:
 
 <!-- include: examples/python/quickstart/main.py#quickstart -->
 ```python
@@ -44,20 +36,18 @@ def issue_refund(order_id: str, amount: float) -> str:
     return f"Refunded ${amount:g} on {order_id}"
 
 
-issue_refund("A-1001", 20)  # policy allows it: runs now
+print(issue_refund("A-1001", 20))  # policy allows it: runs now
 ```
-
-The $900 refund asks you in the terminal. With no terminal and no channel configured, the ask fails closed:
 
 <!-- include: examples/python/quickstart/main.py#ask -->
 ```python
 try:
-    issue_refund("A-1002", 900)  # asks you in the terminal first
+    print(issue_refund("A-1002", 900))  # asks you in the terminal first
 except hitl.ActionDenied as denied:
     print(denied.status, denied.message)  # your "no", or no terminal to ask: denied
 ```
 
-### TypeScript
+TypeScript:
 
 <!-- include: examples/ts/quickstart/main.ts#quickstart -->
 ```ts
@@ -75,72 +65,133 @@ const issueRefund = gate.tool({
   execute: async ({ order_id, amount }) => `Refunded $${amount} on ${order_id}`,
 });
 
-await issueRefund({ order_id: "A-1001", amount: 20 }); // policy allows it: runs now
+console.log(await issueRefund({ order_id: "A-1001", amount: 20 })); // policy allows it: runs now
 ```
 
 <!-- include: examples/ts/quickstart/main.ts#ask -->
 ```ts
 try {
-  await issueRefund({ order_id: "A-1002", amount: 900 }); // asks you in the terminal first
+  console.log(await issueRefund({ order_id: "A-1002", amount: 900 })); // asks you in the terminal first
 } catch (e) {
   if (!(e instanceof ActionDenied)) throw e;
   console.log(e.status, e.message); // your "no", or no terminal to ask: denied
 }
 ```
 
-These blocks are copied from [`examples/*/quickstart`](./examples), which `make examples` runs with no API keys;
-`make docs` fails if they drift.
+Output of both, run with no terminal attached (as in CI). On a terminal, the $900 refund asks you to approve it
+first:
 
-## Any agent stack
-
-Each adapter uses the framework's own pause and resume, and checks the approved arguments again right before the
-tool runs.
-
-| Stack | Python | TypeScript | Guide |
-|---|---|---|---|
-| LangGraph / LangChain v1 | `hitl.langgraph.middleware(gate)` | `middleware(gate)` from `@viewportai/hitl/langgraph` | [docs](./docs/guides/langgraph.mdx) |
-| Claude Agent SDK | `hitl.claude_agent_sdk.hooks(gate)` | `hooks(gate)` from `@viewportai/hitl/claude-agent-sdk` | [docs](./docs/guides/claude-agent-sdk.mdx) |
-| OpenAI Agents SDK | `hitl.openai_agents.tools(gate, [...], scope=...)` | `tools(gate, [...], { scope })` from `@viewportai/hitl/openai-agents` | [docs](./docs/guides/openai-agents.mdx) |
-| Vercel AI SDK | | `approval(gate, tools, { scope })` from `@viewportai/hitl/ai-sdk` | [docs](./docs/guides/ai-sdk.mdx) |
-| Pydantic AI | `hitl.pydantic_ai.toolset(gate, [...], scope=...)` | | [docs](./docs/guides/pydantic-ai.mdx) |
-| Any loop | `@gate`, `gate.authorize(action)` | `gate.tool({...})`, `gate.authorize(action)` | [docs](./docs/concepts/approvals.mdx) |
-
-## Examples
-
-Every example runs end to end with no keys (fakes and a `FakeClock`), in both languages, and asserts its own
-outcome:
-
-| Example | Shows |
-|---|---|
-| [quickstart](./examples/python/quickstart/main.py) | The 30-second gate, failing closed with no approver |
-| [refund-threshold](./examples/python/refund-threshold/main.py) | Refunds over $50 wait for a person; receipts verified in code and with the CLI |
-| [marketing-send](./examples/python/marketing-send/main.py) | Slack and a signed webhook must both approve; a forged answer is rejected |
-| [approval-expires](./examples/python/approval-expires/main.py) | A 4 hour approval expires on a fake clock, in wait and suspend mode |
-| [grants-and-edits](./examples/python/grants-and-edits/main.py) | An approver edits the args and grants "always allow"; a deny rule still wins |
-| [invariants](./examples/python/invariants/main.py) | One charge per booking, no text without consent |
-| [durable-settle](./examples/python/durable-settle/main.py) | A step crashes and recovers in another process; settled once, counted once |
-| [multi-tenant](./examples/python/multi-tenant/main.py) | Two tenants, two policies, two receipt chains that verify alone |
-| [console-review](./examples/python/console-review/main.py) | Viewport Console: Ed25519-signed reviews, a forged one refused, redacted edits, status pulled both ways |
-| [rbac-reviewer](./examples/python/rbac-reviewer/main.py) | Your app decides who may approve (`members: { permission }`); self-approval refused; events in a trace |
-| [langgraph](./examples/python/langgraph/main.py), [claude-agent-sdk](./examples/python/claude-agent-sdk/main.py), [openai-agents](./examples/python/openai-agents/main.py), [pydantic-ai](./examples/python/pydantic-ai/main.py), [ai-sdk](./examples/ts/ai-sdk/main.ts) | An agent behind the gate |
-
-TypeScript versions live under [`examples/ts`](./examples/ts).
-
-## Documentation
-
-[Quickstart](./docs/quickstart.mdx) · [Concepts](./docs/concepts/actions-and-policies.mdx) ·
-[Durable execution](./docs/concepts/durable-execution.mdx) · [Tenants](./docs/concepts/tenants.mdx) ·
-[Guides](./docs/guides/langgraph.mdx) · [Reference](./docs/reference/gate-api.mdx) · CLI:
-`viewport-hitl` (Python) and `npx @viewportai/hitl` (TypeScript), see [CLI](./docs/reference/cli.mdx).
-
-## Development
-
-```sh
-make setup      # pnpm install and uv sync
-make check      # lint, types, tests, conformance, build, examples, docs
+<!-- output: examples/python/quickstart/main.py examples/ts/quickstart/main.ts -->
+```text
+Refunded $20 on A-1001
+denied No approver or channel is available for "default"
+quickstart: ok
 ```
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md). Questions: hello@getviewport.com.
+The small refund runs. The large one needs a person, and with nobody to ask, the gate fails closed.
+
+## Install
+
+Not yet on npm or PyPI; the first release lands December 11, 2026. Until then, install from source (next section).
+Once published:
+
+```sh
+npm install @viewportai/hitl       # Node 22+
+pip install viewport-hitl          # Python 3.11+, import: from viewportai import hitl
+```
+
+Python extras add optional pieces: `slack`, `postgres`, `sign` (Ed25519 for the Viewport Console channel), `otel`,
+and one per framework (`langgraph`, `claude-agent-sdk`, `openai-agents`, `pydantic-ai`). In TypeScript the same
+pieces are subpath imports (`@viewportai/hitl/slack`, `@viewportai/hitl/langgraph`, ...) with the frameworks as
+optional peer dependencies.
+
+## Getting started in 5 minutes
+
+You need Node 22+ with corepack (for pnpm), Python 3.11+, uv, git and make. No API keys. Until
+`@viewportai/core` is published, HITL builds against a `core` checkout next to it:
+
+```sh
+mkdir viewport && cd viewport
+git clone https://github.com/viewportai/core.git
+git clone https://github.com/viewportai/hitl.git
+(cd core && make setup-ts build-ts)       # build @viewportai/core for TypeScript
+cd hitl
+make setup build-ts                       # pnpm install, uv sync, build @viewportai/hitl
+
+uv run --project python python examples/python/quickstart/main.py
+(cd examples/ts/quickstart && node --experimental-strip-types main.ts)
+```
+
+With no terminal attached, each prints the output above. On a terminal, it first asks you about the $900 refund:
+answer `a` to approve or `d` to deny. Then run every example in both languages, or the full gate:
+
+```sh
+make examples     # 28 examples, TypeScript and Python, no keys
+make check        # lint, strict types, tests, conformance, build, examples, docs
+```
+
+## Use cases
+
+- **Refunds over a threshold.** Refunds up to $50 run; larger ones wait for someone on the support desk, and every
+  step is verified in the receipt chain: [Python](./examples/python/refund-threshold/main.py),
+  [TypeScript](./examples/ts/refund-threshold/main.ts).
+- **A campaign send that needs two teams.** Marketing approves on a Slack card, compliance through a signed webhook;
+  a forged answer is rejected: [Python](./examples/python/marketing-send/main.py),
+  [TypeScript](./examples/ts/marketing-send/main.ts).
+- **An agent framework, paused natively.** A LangGraph agent interrupts at the approval and resumes from its
+  checkpointer once a lead clicks Approve on Slack: [Python](./examples/python/langgraph/main.py),
+  [TypeScript](./examples/ts/langgraph/main.ts). Claude Agent SDK, OpenAI Agents SDK, Vercel AI SDK and Pydantic AI
+  have their own examples in [examples/](./examples).
+- **Durable runtimes.** A step crashes after its approval was consumed, recovers in another process with the same
+  execution key, and is settled exactly once: [Python](./examples/python/durable-settle/main.py),
+  [TypeScript](./examples/ts/durable-settle/main.ts).
+- **One worker, many tenants.** Two tenants with their own policies and their own receipt chains that verify alone:
+  [Python](./examples/python/multi-tenant/main.py), [TypeScript](./examples/ts/multi-tenant/main.ts).
+
+## How it fits with Viewport
+
+Viewport is a set of open-source packages for building agents that act. HITL is the gate in front of side effects.
+It is built on Viewport Core and works without the rest; Evals and Console are its closest siblings.
+
+| Package | What it is | With HITL today |
+|---|---|---|
+| core | Shared runtime: schemas, Matcher, errors, Tool, clock, event sink | HITL is built on it in both languages |
+| evals | Declarative evals for agent trajectories | Same `invariant/v1` document; both packages run core's shared invariant vectors |
+| hitl | Human approval and policy gates before side effects | This repository |
+| context | Progressive skill and context loading | No integration yet |
+| daemon | Run and supervise coding agents on your own machines | No integration yet |
+| relay | Connect daemons on many machines to one place | No integration yet |
+| console | Self-hostable control plane and dashboard | HITL ships a Console channel, tested against a fake Console |
+
+## Docs
+
+- [docs.getviewport.com](https://docs.getviewport.com), and the HITL section at
+  [docs.getviewport.com/hitl](https://docs.getviewport.com/hitl).
+- The same pages live in [docs/](./docs): [quickstart](./docs/quickstart.mdx),
+  [concepts](./docs/concepts/actions-and-policies.mdx), [guides](./docs/guides/langgraph.mdx),
+  [reference](./docs/reference/gate-api.mdx). Every code sample there is pulled from a tested example.
+- The design, with every decision and review round: [DESIGN.md](./DESIGN.md).
+
+## Background
+
+Viewport started in early 2026. These packages are the v0.1 rebuild: a set of small, composable primitives for
+building agents that act, distilled from patterns the author built while leading an agent platform. Viewport HITL
+is one of them, designed to work alone or together with the others.
+
+## Status
+
+v0.1, unreleased.
+
+| Area | Status |
+|---|---|
+| Policy engine (rules, limits, risk, tenant overlays, invariants) | Built |
+| Approvals, grants, edits, receipts, CLI | Built |
+| Stores: memory, SQLite, Postgres | Built |
+| Channels: terminal, Slack, webhook, signed links, Viewport Console | Built |
+| Adapters: LangGraph, Claude Agent SDK, OpenAI Agents SDK, Vercel AI SDK (TS), Pydantic AI (Python) | Built |
+| Durable execution and multi-tenancy | Built |
+| Presentation review (README, docs, first-run check) | In review |
+| Mastra adapter, Redis store, timed escalation, approval web page, signed receipt checkpoints | Planned |
 
 ## License
 

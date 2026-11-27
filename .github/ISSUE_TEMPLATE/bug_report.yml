@@ -14,3 +14,13 @@ body:
     id: expected
     attributes: { label: Expected and actual behavior }
     validations: { required: true }
+  - type: dropdown
+    id: language
+    attributes: { label: Language, options: [TypeScript, Python, Both] }
+    validations: { required: true }
+  - type: input
+    id: environment
+    attributes: { label: Environment, description: "Node or Python version, OS, store (memory, sqlite, postgres), adapter if any" }
+  - type: markdown
+    attributes:
+      value: "Security issue (an approval, digest, signature or tenant boundary that can be bypassed)? Do not file it here; see SECURITY.md."

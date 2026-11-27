@@ -48,9 +48,9 @@ examples:
 	cd ts && $(PNPM) exec tsup --silent
 	node scripts/run-examples.mjs
 
-# Docs honesty: code only through <include> of example regions, README blocks equal to their regions, links,
+# Docs honesty: code only through <include> of example regions, README blocks equal to their regions, README output
+# blocks equal to a real run of their examples (needs ts/dist, built by make build or make examples), links,
 # frontmatter, meta.json, status label, no em dashes.
-
 docs:
 	node scripts/check-docs.mjs
 

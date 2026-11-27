@@ -9,17 +9,20 @@
 //    nested markers skipped, common indentation removed), so what is checked here is what the site renders.
 // 2. README.md cannot include files on GitHub, so each of its ts/python blocks is preceded by
 //    `<!-- include: examples/<lang>/<name>/main.<ext>#<region> -->` and must equal that region byte for byte.
-//    A ts/python block without the marker fails.
+//    A ts/python block without the marker fails. A block preceded by
+//    `<!-- output: examples/<lang>/<name>/main.<ext> [more ...] -->` must equal, byte for byte, the stdout of running
+//    each listed example (stdin closed, no API keys), so README output is real output.
 // 3. Relative links (markdown links and href attributes) resolve to files in the repo.
 // 4. Every MDX page has a `title` and `description`; every page is listed in its folder's meta.json and every listed
 //    page exists; docs/index.mdx carries a status label (Available, Beta, In development, Planned).
 // 5. No em dash (U+2014) anywhere in README, CHANGELOG, docs or examples.
 // 6. Every example exists in both languages unless listed in ONE_LANGUAGE with the reason, and files the two twins
 //    share by name outside main.* (policies) are identical, so both languages run the same policy.
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { fail, log, repoRoot } from "./lib/proc.mjs";
+import { fail, keylessEnv, log, repoRoot } from "./lib/proc.mjs";
 
 // Frontmatter is parsed with core's YAML loader (the same strict loader policies use), so invalid YAML such as an
 // unquoted ": " in a value fails here instead of in the docs site sync.
@@ -126,6 +129,28 @@ function resolveInclude(where, baseDir, spec) {
 
 const pages = [join(repoRoot, "README.md"), ...walk(join(repoRoot, "docs"), (p) => /\.mdx?$/.test(p))];
 let includes = 0;
+let outputs = 0;
+
+/** Run one example as `make examples` does (stdin closed, keyless) and return its trimmed stdout. */
+function runExample(path) {
+  const abs = join(repoRoot, path);
+  if (!existsSync(abs)) return { error: "file does not exist" };
+  const ts = path.endsWith(".ts");
+  const cmd = ts ? process.execPath : "uv";
+  const args = ts
+    ? ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "main.ts"]
+    : ["run", "--project", join(repoRoot, "python"), "--all-extras", "python", abs];
+  const res = spawnSync(cmd, args, {
+    cwd: ts ? dirname(abs) : repoRoot,
+    env: keylessEnv(),
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  if (res.status !== 0)
+    return { error: `exit ${res.status}: ${(res.stderr ?? "").trim().split("\n").slice(-3).join(" | ")}` };
+  return { stdout: res.stdout.replace(/\s+$/, "") };
+}
 let readmeBlocks = 0;
 
 for (const file of pages) {
@@ -175,6 +200,20 @@ for (const file of pages) {
             );
           }
         }
+      }
+    }
+    const output = isReadme ? /^<!--\s*output:\s*(.+?)\s*-->\s*$/.exec((lines[i - 1] ?? "").trim()) : null;
+    if (output) {
+      const block = lines.slice(i + 1, end).join("\n");
+      for (const example of output[1].split(/\s+/)) {
+        const where = `${rel(file)}:${i + 1}: <!-- output: ${example} -->`;
+        const got = runExample(example);
+        if (got.error) problems.push(`${where}: ${got.error}`);
+        else if (got.stdout !== block) {
+          problems.push(
+            `${where}: README output differs from the example's stdout\n      example: ${JSON.stringify(got.stdout)}`,
+          );
+        } else outputs++;
       }
     }
     i = end;
@@ -315,5 +354,5 @@ if (problems.length) {
   process.exit(1);
 }
 log(
-  `docs OK (${pages.length} pages, ${includes} includes and ${readmeBlocks} README blocks match their example regions)`,
+  `docs OK (${pages.length} pages, ${includes} includes and ${readmeBlocks} README blocks match their example regions, ${outputs} README outputs match a run)`,
 );
