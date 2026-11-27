@@ -3,6 +3,9 @@ title: Testing
 description: Fakes that keep the real policy engine and lifecycle and replace only the humans, the store and the clock.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 The testing helpers swap three things: the people who answer (a script), the store (memory) and the clock (a
 `FakeClock`). The policy engine, the approval lifecycle and the gated functions stay real, so a passing test means
 your production policy really decides that way.
@@ -12,8 +15,8 @@ your production policy really decides that way.
 Inside a fake scope, every gate answers asks from the script instead of a channel. The quickstart's last region
 proves the approve path without a terminal:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/quickstart/main.py#test</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/quickstart/main.ts#test</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/quickstart/main.py (excerpt)"'>../../examples/python/quickstart/main.py#test</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/quickstart/main.ts (excerpt)"'>../../examples/ts/quickstart/main.ts#test</include>
 
 - `answer` is `"approve"`, `"deny"`, `"timeout"`, a review (`approve(edited_args=...)`), a function of the request,
   a list consumed in order, or a mapping by tool name.
@@ -38,8 +41,8 @@ and calls `approvals.answer("deny")`. Outside pytest, use `with hitl.testing.fak
 Every timed wait in the gate (approval timeouts, store polling, scorer timeouts, receipt retries) sleeps on the
 injected clock. Pass a `FakeClock` and advance it: a four hour approval expires instantly.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#wait</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#wait</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/approval-expires/main.py (excerpt)"'>../../examples/python/approval-expires/main.py#wait</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/approval-expires/main.ts (excerpt)"'>../../examples/ts/approval-expires/main.ts#wait</include>
 
 ## Signed requests
 

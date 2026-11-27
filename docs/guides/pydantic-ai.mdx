@@ -3,6 +3,9 @@ title: Pydantic AI
 description: Gate Pydantic AI tools with a toolset; approvals use Pydantic AI's deferred tools and resume from the message history.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 Python only.
 
 ```sh
@@ -21,12 +24,12 @@ approval ends the run instead of failing it.
 tenant: tool call ids come from the model's client, so an approval is only ever redeemed inside the scope it was asked
 in. Without either, `toolset()` raises `hitl.scope_required`.
 
-<include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#agent</include>
+<include lang="python" meta='title="examples/python/pydantic-ai/main.py (excerpt)"'>../../examples/python/pydantic-ai/main.py#agent</include>
 
 Per call: allowed calls run; policy denials are tool failures the model sees, never a person's problem; asks raise
 Pydantic AI's `ApprovalRequired`, so the run ends with `DeferredToolRequests`.
 
-<include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#defer</include>
+<include lang="python" meta='title="examples/python/pydantic-ai/main.py (excerpt)"'>../../examples/python/pydantic-ai/main.py#defer</include>
 
 ## Resume
 
@@ -35,7 +38,7 @@ the toolset's scope and action hook: `ToolApproved()` for granted calls, `ToolDe
 nothing for calls still pending (`wait=True` waits instead). The next run redeems each approval right before the
 function runs.
 
-<include lang="python" meta='title="main.py"'>../../examples/python/pydantic-ai/main.py#resume</include>
+<include lang="python" meta='title="examples/python/pydantic-ai/main.py (excerpt)"'>../../examples/python/pydantic-ai/main.py#resume</include>
 
 `DeferredToolResults` come from the caller, so they are never trusted as decisions. An approver's edits are applied
 from the store; `override_args` are accepted only when they are exactly the approved arguments or the approver's

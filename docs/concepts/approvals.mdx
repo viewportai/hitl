@@ -3,6 +3,9 @@ title: Approvals
 description: The approval lifecycle, wait and suspend modes, consume, edits, expiry and who may answer.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 When the policy says `ask`, the gate creates an **Approval**: a durable record bound to the action digest, with one
 requirement per approver the matched rules named. It delivers the request to each approver's channel and records
 every answer as a **Review**.
@@ -54,16 +57,16 @@ or async.
 
 <include lang="yaml" meta='title="policies/refunds.yaml"'>../../examples/python/rbac-reviewer/policies/refunds.yaml</include>
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/rbac-reviewer/main.py#reviewer</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/rbac-reviewer/main.ts#reviewer</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/rbac-reviewer/main.py (excerpt)"'>../../examples/python/rbac-reviewer/main.py#reviewer</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/rbac-reviewer/main.ts (excerpt)"'>../../examples/ts/rbac-reviewer/main.ts#reviewer</include>
 
 Dana holds the permission; Omar does not; the directory fails for a third; Sam holds it but the refund is his own:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/rbac-reviewer/main.py#answers</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/rbac-reviewer/main.ts#answers</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/rbac-reviewer/main.py (excerpt)"'>../../examples/python/rbac-reviewer/main.py#answers</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/rbac-reviewer/main.ts (excerpt)"'>../../examples/ts/rbac-reviewer/main.ts#answers</include>
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/rbac-reviewer/main.py#no-reviewer</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/rbac-reviewer/main.ts#no-reviewer</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/rbac-reviewer/main.py (excerpt)"'>../../examples/python/rbac-reviewer/main.py#no-reviewer</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/rbac-reviewer/main.ts (excerpt)"'>../../examples/ts/rbac-reviewer/main.ts#no-reviewer</include>
 
 Each review records which requirement it satisfied (`eligible_for`), so a person who belongs to two approvers is
 counted where they were eligible.
@@ -74,8 +77,8 @@ counted where they were eligible.
 can come from the same process or from another one through the shared store. The quickstart's refund waits while
 the support desk answers:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#large</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#large</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../../examples/python/refund-threshold/main.py#large</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../../examples/ts/refund-threshold/main.ts#large</include>
 
 **Suspend**: `authorize(action, wait=False)` (or `mode="suspend"` on the gate) returns `pending` at once. Your host
 saves its state and stops. After someone answers, the host asks again for the same action and the gate finds the
@@ -83,8 +86,8 @@ same approval by its idempotency key (adapter, scope, call id and action digest)
 nothing waits in memory. Suspend mode needs a call id or a caller `key`; without one the gate refuses to guess
 (`hitl.key_required`). Each [framework guide](../guides/langgraph) shows the native version of this.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#suspend</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#suspend</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/approval-expires/main.py (excerpt)"'>../../examples/python/approval-expires/main.py#suspend</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/approval-expires/main.ts (excerpt)"'>../../examples/ts/approval-expires/main.ts#suspend</include>
 
 ## Consume: the last check
 
@@ -99,16 +102,16 @@ Right before the side effect, the gate **consumes** the approval:
 Allowed actions go through steps 1 to 3 as well. In the marketing example the resumed call consumes the approval and
 sends; the example then repeats the same call and the gate refuses it, because the approval was used.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#send</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#send</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#send</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#send</include>
 
 ## Edits
 
 A rule with `edits: true` lets an approver approve different arguments (`edited_args`). The edit is a new action:
 the policy evaluates it, and the tool runs with exactly the edited arguments, never the proposed ones.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/grants-and-edits/main.py (excerpt)"'>../../examples/python/grants-and-edits/main.py#edit</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/grants-and-edits/main.ts (excerpt)"'>../../examples/ts/grants-and-edits/main.ts#edit</include>
 
 **Declared secrets are always masked.** This is the guarantee: declare a field secret and it is masked in every
 channel delivery and every persisted approval, whatever its shape (scalars by value, objects and arrays whole).
@@ -171,14 +174,14 @@ When the request shown to approvers was redacted (the gate's `redact` hook chang
 open): an approver cannot rewrite fields they cannot see. A rule opts in with `edits: redacted`. In the Console
 example, card numbers are redacted; refunds refuse edits and card updates opt in:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/console-review/main.py#redacted-edits</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/console-review/main.ts#redacted-edits</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#redacted-edits</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#redacted-edits</include>
 
 An edit cannot escape the policy. If the edited arguments hit a `deny` rule, the approval is denied; if they need
 another approver, it stays `pending` until that approver answers.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#edit-escapes</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#edit-escapes</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/grants-and-edits/main.py (excerpt)"'>../../examples/python/grants-and-edits/main.py#edit-escapes</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/grants-and-edits/main.ts (excerpt)"'>../../examples/ts/grants-and-edits/main.ts#edit-escapes</include>
 
 ## Redeem
 
@@ -187,8 +190,8 @@ approval that already exists for this exact action and never creates one: argume
 refused with `hitl.not_approved`, without a new pending approval and without notifying anyone. Allowed actions still
 pass and reserve limits.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/grants-and-edits/main.py#redeem</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/grants-and-edits/main.ts#redeem</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/grants-and-edits/main.py (excerpt)"'>../../examples/python/grants-and-edits/main.py#redeem</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/grants-and-edits/main.ts (excerpt)"'>../../examples/ts/grants-and-edits/main.ts#redeem</include>
 
 ## Events
 
@@ -198,8 +201,8 @@ when it resumes, under the same `approval_id`. One ask yields at most one `pendi
 Evals reads the same events from trajectories: "asked" means `decision: ask`. The trace around the answers above holds exactly
 two:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/rbac-reviewer/main.py#events</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/rbac-reviewer/main.ts#events</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/rbac-reviewer/main.py (excerpt)"'>../../examples/python/rbac-reviewer/main.py#events</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/rbac-reviewer/main.ts (excerpt)"'>../../examples/ts/rbac-reviewer/main.ts#events</include>
 
 ## Expiry
 
@@ -208,8 +211,8 @@ it, the approval is `expired` and `on_timeout` applies (`deny` by default). Expi
 approval is read, and `gate.sweep()` expires overdue approvals in bulk. Every timed wait sleeps on the gate's clock,
 so a `FakeClock` moves four hours in a test with no real waiting:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#wait</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#wait</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/approval-expires/main.py (excerpt)"'>../../examples/python/approval-expires/main.py#wait</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/approval-expires/main.ts (excerpt)"'>../../examples/ts/approval-expires/main.ts#wait</include>
 
 An approved but unused approval also has a `use_by` deadline (the approver's timeout from the decision). Consuming
 after it asks again, with the new approval linked through `superseded_by`.

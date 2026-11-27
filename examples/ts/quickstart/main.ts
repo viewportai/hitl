@@ -1,10 +1,8 @@
 // The 30-second quickstart: a policy file, a gated tool, two calls. Small refunds run; a large one asks you in the
 // terminal first. With no terminal to ask (CI, `make examples`), the ask fails closed: denied, `hitl.no_approver`.
-import assert from "node:assert/strict";
-import type { Authorization } from "@viewportai/hitl";
+// The region below is a complete program; what follows it checks the outcome.
 // #region quickstart
 import { ActionDenied, Gate } from "@viewportai/hitl";
-import { fakeApprovals } from "@viewportai/hitl/testing";
 
 const gate = new Gate(`${import.meta.dirname}/policies/refunds.yaml`);
 
@@ -19,9 +17,7 @@ const issueRefund = gate.tool({
 });
 
 console.log(await issueRefund({ order_id: "A-1001", amount: 20 })); // policy allows it: runs now
-// #endregion
 
-// #region ask
 try {
   console.log(await issueRefund({ order_id: "A-1002", amount: 900 })); // asks you in the terminal first
 } catch (e) {
@@ -29,6 +25,10 @@ try {
   console.log(e.status, e.message); // your "no", or no terminal to ask: denied
 }
 // #endregion
+
+const assert: typeof import("node:assert").strict = (await import("node:assert")).strict;
+const { fakeApprovals } = await import("@viewportai/hitl/testing");
+type Authorization = import("@viewportai/hitl").Authorization;
 
 if (!process.stdin.isTTY) {
   // No terminal and no channel: the same call is denied with hitl.no_approver, every time.

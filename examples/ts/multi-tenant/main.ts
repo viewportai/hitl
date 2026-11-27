@@ -3,7 +3,7 @@
 // A read-only view of the store (what a dashboard opens) filters by tenant in the query.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,9 @@ import { type ApprovalRequest, approve, type Channel, Gate, type Receipt, verify
 import { sqlite } from "@viewportai/hitl/sqlite";
 import { FakeClock } from "@viewportai/hitl/testing";
 
-const DB = join(mkdtempSync(join(tmpdir(), "hitl-tenants-")), "hitl.sqlite");
+const SCRATCH = mkdtempSync(join(tmpdir(), "hitl-tenants-"));
+process.on("exit", () => rmSync(SCRATCH, { recursive: true, force: true }));
+const DB = join(SCRATCH, "hitl.sqlite");
 const requests: ApprovalRequest[] = [];
 const desk: Channel = {
   name: "desk",

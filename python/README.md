@@ -8,8 +8,8 @@ a tamper-evident receipt for all of it.
 Status: in development (v0.1). Python >= 3.11. The TypeScript twin is `@viewportai/hitl`; both pass the same
 conformance vectors.
 
-Not on PyPI yet (first release planned for December 2026). Until then, run it from a checkout, next to a `core`
-checkout it builds against:
+Not yet on npm or PyPI; the first release is planned for December 2026. Until then, run it from a checkout, next to
+a `core` checkout it builds against:
 
 ```sh
 mkdir viewport && cd viewport
@@ -51,6 +51,11 @@ def issue_refund(order_id: str, amount: float) -> str:
 
 
 print(issue_refund("A-1001", 20))  # policy allows it: runs now
+
+try:
+    print(issue_refund("A-1002", 900))  # asks you in the terminal first
+except hitl.ActionDenied as denied:
+    print(denied.status, denied.message)  # your "no", or no terminal to ask: denied
 ```
 
 ```yaml
@@ -66,16 +71,6 @@ rules:
 The most restrictive matching rule wins (deny > ask > allow), so a broad allow can never mask a narrow deny. Anything
 no rule mentions is denied. Sync functions stay sync, async functions stay async; `issue_refund.tool` is a core `Tool`
 for any adapter.
-
-A call the policy asks about waits for a person. With no terminal and no channel it fails closed:
-
-<!-- include: examples/python/quickstart/main.py#ask -->
-```python
-try:
-    print(issue_refund("A-1002", 900))  # asks you in the terminal first
-except hitl.ActionDenied as denied:
-    print(denied.status, denied.message)  # your "no", or no terminal to ask: denied
-```
 
 ## Production shape
 

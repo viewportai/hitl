@@ -1091,7 +1091,9 @@ test("large refunds are denied when finance says no", async () => {
 - Policy-only tests without running a tool: `hitl.testing.decide(policy, action)` and Vitest
   `expect(policy).toDecide(action, "ask")`. YAML `tests:` blocks and `policies/*.test.yaml` are collected by the
   pytest plugin.
-- Vitest: `expect.extend(hitlMatchers)` with `toHaveAsked`, `toHaveAllowed`, `toHaveDenied`, `toDecide`.
+- Vitest: `expect.extend(hitlMatchers)` with `toHaveAsked`, `toHaveAllowed`, `toHaveDenied`, `toDecide`. The
+  vitest-dependent helpers (matchers, `storeContract`, `durableContract`) live in `@viewportai/hitl/vitest`, so
+  `@viewportai/hitl/testing` never imports vitest and plain Node scripts can use the fakes.
 - An explicit `fake_gate(policy, answer=...)` / `fakeGate({ policy, answer })` exists for code that builds gates
   per test.
 - Adapter tests and examples run against the real framework packages with each framework's own scripted model

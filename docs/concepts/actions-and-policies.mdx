@@ -3,6 +3,9 @@ title: Actions and policies
 description: What the gate reviews (an Action) and how a YAML policy decides allow, ask or deny.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 ## Action
 
 An Action is one proposed side effect. The gate builds it from a tool call: the gated function, an adapter
@@ -40,8 +43,8 @@ risk }`: `gt`, `gte`, `lt`, `contains`, `regex`, `any_of`, `not` and the rest. A
 Inline policies are the same document. This gate from the [approval-expires](https://github.com/viewportai/hitl/tree/main/examples)
 example declares its approver and rule in code:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/approval-expires/main.py#gate</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/approval-expires/main.ts#gate</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/approval-expires/main.py (excerpt)"'>../../examples/python/approval-expires/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/approval-expires/main.ts (excerpt)"'>../../examples/ts/approval-expires/main.ts#gate</include>
 
 A mapping whose values are all bare effects is shorthand for one rule per entry:
 `{"lookup_*": "allow", "issue_refund": "ask"}`.

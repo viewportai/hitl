@@ -3,6 +3,9 @@ title: Invariants
 description: Rules over the whole conversation, such as one charge per booking or no text without consent, enforced before each side effect.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 A rule looks at one call. An **invariant** looks at what already ran: "at most one charge per booking", "no text
 message before the customer consented", "never refund after the order was cancelled". Invariants live in the same
 policy file, under `invariants:`, and use the `invariant/v1` document that Viewport Evals asserts after a run, so a
@@ -13,19 +16,19 @@ rule you test in Evals is a rule the gate enforces in production.
 The tools are ordinary gated tools. Adapters pass the framework's call id and thread; invariants are scoped to the
 thread by default.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/invariants/main.py#tools</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/invariants/main.ts#tools</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/invariants/main.py (excerpt)"'>../../examples/python/invariants/main.py#tools</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/invariants/main.ts (excerpt)"'>../../examples/ts/invariants/main.ts#tools</include>
 
 A text before consent is refused; after consent for that customer it runs; consent for one customer does not cover
 another:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/invariants/main.py#consent</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/invariants/main.ts#consent</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/invariants/main.py (excerpt)"'>../../examples/python/invariants/main.py#consent</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/invariants/main.ts (excerpt)"'>../../examples/ts/invariants/main.ts#consent</include>
 
 A second charge for the same booking is refused, even with a new call id:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/invariants/main.py#charge</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/invariants/main.ts#charge</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/invariants/main.py (excerpt)"'>../../examples/python/invariants/main.py#charge</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/invariants/main.ts (excerpt)"'>../../examples/ts/invariants/main.ts#charge</include>
 
 Decisions name the invariant as `invariant:<name>`, in `decision.rules`, in `explain()` and on receipts.
 
@@ -54,8 +57,8 @@ an id for that tool. An approval with an id never matches an id-less call by ord
 The gate's own outcome for the call counts, so a policy allow or a consumed approval satisfies it. The third invariant in the policy above asks a person for every refund call; one
 approval covers one call, and the next refund call is asked again:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/invariants/main.py#correlation</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/invariants/main.ts#correlation</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/invariants/main.py (excerpt)"'>../../examples/python/invariants/main.py#correlation</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/invariants/main.ts (excerpt)"'>../../examples/ts/invariants/main.ts#correlation</include>
 
 ## Fails closed
 

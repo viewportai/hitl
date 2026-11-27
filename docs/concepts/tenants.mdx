@@ -3,6 +3,9 @@ title: Tenants
 description: "One worker, many tenants: per-tenant policies, approvals, limits and grants, one receipt chain per tenant, and tenant-filtered reads."
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 An action's `tenant` partitions everything the gate keeps: approvals, limits, grants, invariant history and
 idempotency keys. Set it per action (`tenant` on the action) or for a whole gate (`tenant=` / `{ tenant }`).
 
@@ -16,11 +19,11 @@ A resolver that throws, returns something invalid or times out (`policy_resolver
 `hitl.policy_unavailable`. `gate.policy_for(tenant)` / `gate.policyFor(tenant)` returns the resolved policy.
 Approvers and membership come from the approval's own tenant policy.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/multi-tenant/main.py#gate</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/multi-tenant/main.ts#gate</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/multi-tenant/main.py (excerpt)"'>../../examples/python/multi-tenant/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/multi-tenant/main.ts (excerpt)"'>../../examples/ts/multi-tenant/main.ts#gate</include>
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/multi-tenant/main.py#tenants</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/multi-tenant/main.ts#tenants</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/multi-tenant/main.py (excerpt)"'>../../examples/python/multi-tenant/main.py#tenants</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/multi-tenant/main.ts (excerpt)"'>../../examples/ts/multi-tenant/main.ts#tenants</include>
 
 Channels see the tenant on every request, and `approval` events carry it.
 
@@ -29,8 +32,8 @@ Channels see the tenant on every request, and `approval` events carry it.
 With receipts in the store, each tenant has its own hash chain, with its own sequence and head. Tenants never wait on
 one another's appends, and each chain verifies alone. Actions without a tenant go on the default chain.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/multi-tenant/main.py#chains</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/multi-tenant/main.ts#chains</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/multi-tenant/main.py (excerpt)"'>../../examples/python/multi-tenant/main.py#chains</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/multi-tenant/main.ts (excerpt)"'>../../examples/ts/multi-tenant/main.ts#chains</include>
 
 From a shell:
 

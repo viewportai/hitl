@@ -3,6 +3,9 @@ title: Claude Agent SDK
 description: Gate Claude Agent SDK tool calls with a PreToolUse hook, and verify your own MCP tools right before they run.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 ```sh
 pip install "viewport-hitl[claude-agent-sdk]"                  # claude-agent-sdk >= 0.2.189
 npm install @viewportai/hitl @anthropic-ai/claude-agent-sdk     # >= 0.3.300
@@ -23,8 +26,8 @@ Two pieces:
 - `tools(gate, [...], server=...)` wraps your SDK MCP tool handlers, so right before a handler runs, its arguments
   must be the ones the hook approved, and the approval is consumed once.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/claude-agent-sdk/main.py#options</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/claude-agent-sdk/main.ts#options</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/claude-agent-sdk/main.py (excerpt)"'>../../examples/python/claude-agent-sdk/main.py#options</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/claude-agent-sdk/main.ts (excerpt)"'>../../examples/ts/claude-agent-sdk/main.ts#options</include>
 
 Policies name SDK MCP tools as Claude sees them: `mcp__<server>__<tool>`.
 
@@ -34,16 +37,16 @@ Policies name SDK MCP tools as Claude sees them: `mcp__<server>__<tool>`.
 - **deny**: `permissionDecision: "deny"` with the reason, which Claude sees.
 - **ask**: in wait mode (the default) the hook waits for the decision, then answers allow or deny.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/claude-agent-sdk/main.py#hook</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/claude-agent-sdk/main.ts#hook</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/claude-agent-sdk/main.py (excerpt)"'>../../examples/python/claude-agent-sdk/main.py#hook</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/claude-agent-sdk/main.ts (excerpt)"'>../../examples/ts/claude-agent-sdk/main.ts#hook</include>
 
 ## The execution-time check
 
 The SDK then calls your MCP handler with `updatedInput`. The wrapper accepts exactly the approved call and refuses
 anything else, so arguments changed between the hook and the handler never run:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/claude-agent-sdk/main.py#handler</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/claude-agent-sdk/main.ts#handler</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/claude-agent-sdk/main.py (excerpt)"'>../../examples/python/claude-agent-sdk/main.py#handler</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/claude-agent-sdk/main.ts (excerpt)"'>../../examples/ts/claude-agent-sdk/main.ts#handler</include>
 
 **Hook order.** Register the gate's hooks last among your `PreToolUse` hooks. A hook that runs after the gate and
 returns its own `updatedInput` changes what a built-in tool runs (wrapped MCP tools still refuse it: their ticket is

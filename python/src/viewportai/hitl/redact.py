@@ -91,7 +91,7 @@ _ENV: Final = re.compile(r"([^\s=]+)=(.*)", re.DOTALL)
 
 
 def normalize_key(k: str) -> str:
-    """Key normalization (G1): split camelCase and PascalCase (``accessToken`` -> ``access_token``, ``APIKey`` ->
+    """Key normalization: split camelCase and PascalCase (``accessToken`` -> ``access_token``, ``APIKey`` ->
     ``api_key``), lowercase, map every run of non-alphanumerics to one ``_``, trim ``_``."""
     s = _CAMEL.sub(r"\1_\2", k)
     s = _ACRONYM.sub(r"\1_\2", s)
@@ -177,7 +177,7 @@ def redact_secrets(args: Any, key: bytes | str, *, input_schema: object = None) 
         return s
 
     def env_string(s: str) -> str | None:
-        """G2: ``NAME=value`` with a secret NAME masks the value (exact names any value; suffix names a secret-shaped
+        """``NAME=value`` with a secret NAME masks the value (exact names any value; suffix names a secret-shaped
         value)."""
         m = _ENV.fullmatch(s)
         if m is None:
@@ -197,13 +197,13 @@ def redact_secrets(args: Any, key: bytes | str, *, input_schema: object = None) 
             return env if env is not None else v
         if isinstance(v, list | tuple):
             items: list[Any] = list(cast("list[Any]", v))
-            # G2: a [name, value] pair with a secret name.
+            # A [name, value] pair with a secret name.
             if len(items) == 2 and isinstance(items[0], str) and _key_kind(items[0], declared) != "none":
                 return [items[0], masked(items[0], items[1])]
             return [walk(x) for x in items]
         if isinstance(v, dict):
             o = cast("dict[Any, Any]", v)  # type: ignore[redundant-cast]
-            # G2: { name | key, value } records (HAR headers, k8s env) with a secret name.
+            # { name | key, value } records (HAR headers, k8s env) with a secret name.
             named = (
                 o.get("name")
                 if isinstance(o.get("name"), str)

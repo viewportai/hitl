@@ -2,7 +2,7 @@
 // gate.respond, then every step is checked in the hash-chained receipts file, in code and with the CLI.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,10 @@ import {
 import { FakeClock } from "@viewportai/hitl/testing";
 
 const POLICY = join(import.meta.dirname, "policies/refunds.yaml");
-const RECEIPTS = join(mkdtempSync(join(tmpdir(), "hitl-refunds-")), "receipts.jsonl");
+const SCRATCH = mkdtempSync(join(tmpdir(), "hitl-refunds-"));
+const RECEIPTS = join(SCRATCH, "receipts.jsonl");
+// KEEP_RECEIPTS=1 keeps the file to try the CLI on it.
+if (!process.env.KEEP_RECEIPTS) process.on("exit", () => rmSync(SCRATCH, { recursive: true, force: true }));
 
 // #region desk
 // Your own channel: every approval request becomes a ticket on the support desk.
@@ -112,10 +115,13 @@ const cli = (file: string) => {
 };
 assert.equal(cli(RECEIPTS).code, 0);
 
-// Rewrite history (someone else approved the $900 refund) and both checks fail.
-writeFileSync(RECEIPTS, readFileSync(RECEIPTS, "utf8").replace('"by":"desk:dana"', '"by":"desk:omar"'));
-assert.equal((await verifyReceipts(new FileReceipts(RECEIPTS).read())).ok, false);
-const tampered = cli(RECEIPTS);
+console.log(`receipts written to ${RECEIPTS}`);
+
+// Rewrite history in a copy (someone else approved the $900 refund) and both checks fail on it.
+const forged = join(SCRATCH, "tampered.jsonl");
+writeFileSync(forged, readFileSync(RECEIPTS, "utf8").replace('"by":"desk:dana"', '"by":"desk:omar"'));
+assert.equal((await verifyReceipts(new FileReceipts(forged).read())).ok, false);
+const tampered = cli(forged);
 assert.equal(tampered.code, 1);
 assert.match(tampered.out, /BROKEN at seq/);
 

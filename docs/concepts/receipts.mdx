@@ -3,11 +3,14 @@ title: Receipts
 description: A hash-chained, tamper-evident record of every decision, request, answer and execution, and how to verify it.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 Turn receipts on with `receipts=` when you build the gate: a JSONL file path, a receipt store, or `true` to use the
 approval store's own receipts table (SQLite and Postgres have one).
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#gate</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#gate</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../../examples/python/refund-threshold/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../../examples/ts/refund-threshold/main.ts#gate</include>
 
 ## What is recorded
 
@@ -29,8 +32,8 @@ for the large one.
 People and control planes act outside the gate too. Append those as `operator_action` entries with a `ReceiptLog`
 over the same store; the example's lead flags the refunded order, the ninth entry:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#operator</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#operator</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../../examples/python/refund-threshold/main.py#operator</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../../examples/ts/refund-threshold/main.ts#operator</include>
 
 Entries carry digests, never raw arguments: the action's `args_digest` and `action_digest`, the policy digest, the
 rules, the effect, the risk, and who decided. Each entry's `entry_digest` is a SHA-256 over its canonical JSON plus
@@ -50,8 +53,8 @@ clock and then reported as `hitl.receipt_lost` through `on_error` / `onError`; t
 
 In code:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#verify</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#verify</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../../examples/python/refund-threshold/main.py#verify</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../../examples/ts/refund-threshold/main.ts#verify</include>
 
 From a shell, for a JSONL file, a SQLite store or a Postgres DSN:
 

@@ -3,6 +3,9 @@ title: LangGraph and LangChain
 description: Gate a LangChain v1 agent with one middleware; pending approvals are native LangGraph interrupts that resume from the checkpointer.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 ```sh
 pip install "viewport-hitl[langgraph]"                               # langchain >= 1.5, langgraph >= 1.2
 npm install @viewportai/hitl langchain @langchain/core @langchain/langgraph
@@ -17,8 +20,8 @@ Verified against langchain 1.5.2 and langgraph 1.2.24 (Python), langchain 1.6.8 
 pauses the graph and the thread must survive until someone answers. Without one, the first gated call fails with
 `hitl.checkpointer_required` instead of waiting in memory.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/langgraph/main.py#agent</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/langgraph/main.ts#agent</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/langgraph/main.py (excerpt)"'>../../examples/python/langgraph/main.py#agent</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/langgraph/main.ts (excerpt)"'>../../examples/ts/langgraph/main.ts#agent</include>
 
 <include lang="yaml" meta='title="policies/support.yaml"'>../../examples/python/langgraph/policies/support.yaml</include>
 
@@ -32,8 +35,8 @@ Per call, the middleware builds an action from the tool call (the LangGraph `thr
 
 ## The interrupt
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/langgraph/main.py#interrupt</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/langgraph/main.ts#interrupt</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/langgraph/main.py (excerpt)"'>../../examples/python/langgraph/main.py#interrupt</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/langgraph/main.ts (excerpt)"'>../../examples/ts/langgraph/main.ts#interrupt</include>
 
 The approval request is already on its way to Slack.
 
@@ -43,8 +46,8 @@ The approval request is already on its way to Slack.
 the CLI, `gate.respond`), it finds the thread's interrupt and resumes it with a wake-up. The tool call replays, the
 gate finds the same approval, consumes it and runs the tool once.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/langgraph/main.py#resume</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/langgraph/main.ts#resume</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/langgraph/main.py (excerpt)"'>../../examples/python/langgraph/main.py#resume</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/langgraph/main.ts (excerpt)"'>../../examples/ts/langgraph/main.ts#resume</include>
 
 To resume yourself instead, pass `resume(result)` as the next input: it builds
 `Command(resume={interrupt_id: {"viewport_approval_id": ...}})` for every pending Viewport interrupt. Resumed too

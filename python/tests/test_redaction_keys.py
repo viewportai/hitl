@@ -111,7 +111,7 @@ async def test_a_shared_store_without_a_key_is_a_configuration_error_unless_stor
         hitl.Gate(POLICY, redact_key=f"hex:{'ab' * 31}")
     hitl.Gate(POLICY, redact_key="hex:" + bytes(range(32)).hex())
     hitl.Gate(POLICY, redact_key="base64:" + base64.b64encode(b"abcdefghijklmnopqrstuvwxyz012345").decode())
-    # Round 6 low: fewer than 16 distinct byte values is refused, whatever the length.
+    # Fewer than 16 distinct byte values is refused, whatever the length.
     for weak in (
         f"hex:{'ab' * 32}",
         "base64:" + base64.b64encode(b"x" * 32).decode(),

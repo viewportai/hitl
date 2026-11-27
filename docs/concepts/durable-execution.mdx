@@ -3,6 +3,9 @@ title: Durable execution
 description: Execution keys, settle from any process, accounting for unsettled work, and what every operation does when a durable runtime runs it twice.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 Durable runtimes (DBOS, Temporal, LangGraph with a checkpointer) run each step **at least once** and may recover a
 step in another process. The gate never assumes one run is one process: everything a step needs to finish lives in
 the store, reachable by a key.
@@ -11,8 +14,8 @@ The example below runs three "processes" (three gates on one SQLite file, sharin
 
 <include lang="yaml" meta='title="policies/invoices.yaml"'>../../examples/python/durable-settle/policies/invoices.yaml</include>
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#process</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#process</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/durable-settle/main.py (excerpt)"'>../../examples/python/durable-settle/main.py#process</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/durable-settle/main.ts (excerpt)"'>../../examples/ts/durable-settle/main.ts#process</include>
 
 ## Execution keys
 
@@ -20,19 +23,19 @@ The example below runs three "processes" (three gates on one SQLite file, sharin
 **execution** under `k` when it consumes: the action digest, the limit reservations it made, and whether it has been
 settled. Use your runtime's stable step identity (`workflow_id:step_id`) as the key.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#crash-before-effect</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#crash-before-effect</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/durable-settle/main.py (excerpt)"'>../../examples/python/durable-settle/main.py#crash-before-effect</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/durable-settle/main.ts (excerpt)"'>../../examples/ts/durable-settle/main.ts#crash-before-effect</include>
 
 The step runs again in another process. The same key and the same action return the same granted `Authorization`
 (`consumed: true`): nothing is reserved twice and the single-use check does not refuse it.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#recover</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#recover</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/durable-settle/main.py (excerpt)"'>../../examples/python/durable-settle/main.py#recover</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/durable-settle/main.ts (excerpt)"'>../../examples/ts/durable-settle/main.ts#recover</include>
 
 The same key with a different action is refused, so a key always names exactly one action:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#mismatch</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#mismatch</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/durable-settle/main.py (excerpt)"'>../../examples/python/durable-settle/main.py#mismatch</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/durable-settle/main.ts (excerpt)"'>../../examples/ts/durable-settle/main.ts#mismatch</include>
 
 Only a key you pass is re-entrant. Without one, the gate generates a key, and adapters derive
 `<adapter>:<scope>:<call_id>:<action_digest>` from ids the client controls, so a derived key is **leased**: while
@@ -57,8 +60,8 @@ run twice across a crash should key their own idempotency on it.
 shares the store. It returns the execution and `changed`, false when it was already settled. An unknown key raises
 `hitl.unknown_execution`. `Authorization.succeeded()` and `failed()` call it for you.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#settle</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#settle</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/durable-settle/main.py (excerpt)"'>../../examples/python/durable-settle/main.py#settle</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/durable-settle/main.ts (excerpt)"'>../../examples/ts/durable-settle/main.ts#settle</include>
 
 ## Unsettled work
 
@@ -67,8 +70,8 @@ An execution nobody settles may still have run, so its limit usage never expires
 running), `sweep()` commits its reservations (fail closed: the usage counts) and
 records `executed` with `ok: false, error_type: "hitl.unsettled"`. A late `settle(ok)` is a no-op after that.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/durable-settle/main.py#sweep</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/durable-settle/main.ts#sweep</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/durable-settle/main.py (excerpt)"'>../../examples/python/durable-settle/main.py#sweep</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/durable-settle/main.ts (excerpt)"'>../../examples/ts/durable-settle/main.ts#sweep</include>
 
 The example then checks the accounting: the invoice that ran twice counted once against the daily limit, the orphan
 still counts (it may have run), and there is exactly one `executed` receipt per execution.

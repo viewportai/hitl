@@ -3,6 +3,9 @@ title: OpenAI Agents SDK
 description: Gate OpenAI Agents SDK function tools; approvals flow through the SDK's interruptions and resume from a saved RunState.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 ```sh
 pip install "viewport-hitl[openai-agents]"          # openai-agents >= 0.26
 npm install @viewportai/hitl @openai/agents zod     # @openai/agents >= 0.22
@@ -18,8 +21,8 @@ while an approval is pending, a tool input guardrail that refuses anything the g
 never reach a person or the tool), and an execution wrapper that consumes the approval right before the function
 runs.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#agent</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#agent</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/openai-agents/main.py (excerpt)"'>../../examples/python/openai-agents/main.py#agent</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/openai-agents/main.ts (excerpt)"'>../../examples/ts/openai-agents/main.ts#agent</include>
 
 In Python, pass plain functions to `tools()` for full binding: the gate validates their args with the SDK's own
 schema and approves exactly the args that will run, defaults, coercion and validators included. A prebuilt
@@ -32,16 +35,16 @@ otherwise), and a transforming validator inside one runs on the approved args af
 it waits for every decision and returns the final result. With `wait=False` it returns `Suspended` while an approval
 is pending: save `state.to_string()` / `state.toString()` anywhere.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#suspend</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#suspend</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/openai-agents/main.py (excerpt)"'>../../examples/python/openai-agents/main.py#suspend</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/openai-agents/main.ts (excerpt)"'>../../examples/ts/openai-agents/main.ts#suspend</include>
 
 `resume(agent, saved, gate=...)` restores the state and decides every pending item again from the gate's store
 before the run continues. The SDK documents the serialized state as unauthenticated, so approvals written into it
 are ignored, and an item with no approval in the store is refused rather than asked: a forged state cannot create
 new approval requests. Resuming the same saved state twice does not run the tool twice.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/openai-agents/main.py#resume</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/openai-agents/main.ts#resume</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/openai-agents/main.py (excerpt)"'>../../examples/python/openai-agents/main.py#resume</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/openai-agents/main.ts (excerpt)"'>../../examples/ts/openai-agents/main.ts#resume</include>
 
 ## Hosted and local MCP
 

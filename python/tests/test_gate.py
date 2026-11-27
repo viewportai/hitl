@@ -756,7 +756,7 @@ async def test_a_decision_between_the_wait_read_and_the_subscription_is_not_lost
             while f is not None:
                 frames.append(f.f_code.co_name)
                 f = f.f_back
-            if self.decide is not None and "_wait_for_decision" in frames:
+            if self.decide is not None and "wait_for_decision" in frames:
                 decide, self.decide = self.decide, None
                 await decide()  # lands after the read, before the wait
             return a

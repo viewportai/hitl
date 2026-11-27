@@ -30,7 +30,7 @@ HOOK_SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
 
 
 def _now(gate: hitl.Gate) -> float:
-    return gate._clock.now()  # pyright: ignore[reportPrivateUsage]
+    return gate.clock.now()
 
 
 # ---------------------------------------------------------------- binding (TOCTOU)

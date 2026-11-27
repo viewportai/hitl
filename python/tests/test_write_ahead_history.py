@@ -140,7 +140,7 @@ async def test_clear_pending_history_finalizes_a_stuck_entry_as_abandoned_and_re
 
 
 async def test_clear_pending_history_refuses_scopes_outside_the_callers_tenant() -> None:
-    """Round 6 low: explicit scopes carry the tenant prefix; the receipt goes to the execution's tenant chain."""
+    """Explicit scopes carry the tenant prefix; the receipt goes to the execution's tenant chain."""
     store = Outage()
     gate = hitl.Gate(POLICY, store=store, clock=FakeClock(T0), receipts=True)
     for scopes in (["acme|thread:t1"], ["-|thread:t1", "acme|thread:t1"], ["-|x|thread:t1"]):

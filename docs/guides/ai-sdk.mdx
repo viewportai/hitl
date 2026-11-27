@@ -3,6 +3,9 @@ title: Vercel AI SDK
 description: Gate AI SDK tools with the call-level toolApproval option; approvals round-trip as tool-approval parts in the message list.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 TypeScript only (the AI SDK is a TypeScript library).
 
 ```sh
@@ -22,9 +25,9 @@ a `tool-approval-request` part.
 come from the client, so an approval is only ever redeemed inside the scope it was asked in. Without either,
 `approval()` throws `hitl.scope_required`.
 
-<include lang="ts" meta='title="main.ts"'>../../examples/ts/ai-sdk/main.ts#setup</include>
+<include lang="ts" meta='title="examples/ts/ai-sdk/main.ts (excerpt)"'>../../examples/ts/ai-sdk/main.ts#setup</include>
 
-<include lang="ts" meta='title="main.ts"'>../../examples/ts/ai-sdk/main.ts#first-call</include>
+<include lang="ts" meta='title="examples/ts/ai-sdk/main.ts (excerpt)"'>../../examples/ts/ai-sdk/main.ts#first-call</include>
 
 ## Continue after a decision
 
@@ -32,7 +35,7 @@ The AI SDK is stateless: the state is the message list. Once the approval is dec
 `responses(gate, messages, gated)` appends `tool-approval-response` parts that carry the store's decision, and the
 next call runs the tool, which consumes the approval once.
 
-<include lang="ts" meta='title="main.ts"'>../../examples/ts/ai-sdk/main.ts#next-call</include>
+<include lang="ts" meta='title="examples/ts/ai-sdk/main.ts (excerpt)"'>../../examples/ts/ai-sdk/main.ts#next-call</include>
 
 `responses()` answers only requests that have no tool result yet, and strips approval responses a client put in the
 messages: the decision always comes from the store. Approval keys use the `toolCallId`.

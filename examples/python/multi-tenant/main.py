@@ -5,6 +5,8 @@ read-only view of the store (what a dashboard opens) filters by tenant in the qu
 from __future__ import annotations
 
 import asyncio
+import atexit
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,9 @@ from viewportai import hitl
 from viewportai.hitl.testing import FakeClock
 
 POLICIES = Path(__file__).parent / "policies"
-DB = Path(tempfile.mkdtemp(prefix="hitl-tenants-")) / "hitl.sqlite"
+SCRATCH = Path(tempfile.mkdtemp(prefix="hitl-tenants-"))
+atexit.register(shutil.rmtree, SCRATCH, ignore_errors=True)
+DB = SCRATCH / "hitl.sqlite"
 
 
 class Desk:

@@ -24,16 +24,22 @@ A policy file. Refunds run on their own; refunds over $50 need a human; anything
 
 <include lang="yaml" meta='title="policies/refunds.yaml"'>../examples/python/quickstart/policies/refunds.yaml</include>
 
-Gate the function. It keeps its signature.
+A complete program: gate the function (it keeps its signature) and call it twice. Save it next to the `policies/`
+folder as `quickstart.py` or `quickstart.ts`.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/quickstart/main.py#quickstart</include>
-<include lang="ts" meta='tab="TypeScript"'>../examples/ts/quickstart/main.ts#quickstart</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="quickstart.py"'>../examples/python/quickstart/main.py#quickstart</include>
+<include lang="ts" meta='tab="TypeScript" title="quickstart.ts"'>../examples/ts/quickstart/main.ts#quickstart</include>
 
-The $900 refund asks you in the terminal. With no terminal and no channel configured, the ask fails closed: the
-call is denied with `hitl.no_approver`.
+The $20 refund runs. The $900 refund asks you in the terminal; with no terminal and no channel configured, the ask
+fails closed and the call is denied with `hitl.no_approver`:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/quickstart/main.py#ask</include>
-<include lang="ts" meta='tab="TypeScript"'>../examples/ts/quickstart/main.ts#ask</include>
+```text
+Refunded $20 on A-1001
+denied No approver or channel is available for "default"
+```
+
+This is the repository's `examples/*/quickstart` program. To run it, or your own copy, from a clone, see
+[Quickstart](./quickstart#run-the-examples) and the README's Getting started.
 
 ## Why
 

@@ -146,7 +146,7 @@ describe("viewport-hitl", () => {
   });
 });
 
-describe("CR-HITL-4: limits are testable offline", () => {
+describe("limits are testable offline", () => {
   it("explain --usage and facts in tests: blocks", () => {
     const dir = workspace(`
 rules:

@@ -5,7 +5,8 @@ terminal or Viewport Console, answers bound to the exact arguments, and hash-cha
 
 Not yet on npm or PyPI; the first release is planned for December 2026.
 
-I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act, shaped by what I learned leading an agent platform in production.
+I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
+shaped by what I learned leading an agent platform in production.
 
 ## Install from source
 
@@ -20,7 +21,6 @@ With `policies/refunds.yaml` asking a human for refunds over $50:
 <!-- include: examples/ts/quickstart/main.ts#quickstart -->
 ```ts
 import { ActionDenied, Gate } from "@viewportai/hitl";
-import { fakeApprovals } from "@viewportai/hitl/testing";
 
 const gate = new Gate(`${import.meta.dirname}/policies/refunds.yaml`);
 
@@ -35,10 +35,7 @@ const issueRefund = gate.tool({
 });
 
 console.log(await issueRefund({ order_id: "A-1001", amount: 20 })); // policy allows it: runs now
-```
 
-<!-- include: examples/ts/quickstart/main.ts#ask -->
-```ts
 try {
   console.log(await issueRefund({ order_id: "A-1002", amount: 900 })); // asks you in the terminal first
 } catch (e) {

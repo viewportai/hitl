@@ -4,7 +4,7 @@
 // limit counts the invoice once and exactly one `executed` receipt is written. A consume nobody settles keeps counting
 // (it may have run): sweep() records it unsettled after the reservation TTL.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Gate, verifyReceipts } from "@viewportai/hitl";
@@ -12,7 +12,9 @@ import { sqlite } from "@viewportai/hitl/sqlite";
 import { FakeClock } from "@viewportai/hitl/testing";
 
 const POLICY = join(import.meta.dirname, "policies/invoices.yaml");
-const DB = join(mkdtempSync(join(tmpdir(), "hitl-durable-")), "hitl.sqlite");
+const SCRATCH = mkdtempSync(join(tmpdir(), "hitl-durable-"));
+process.on("exit", () => rmSync(SCRATCH, { recursive: true, force: true }));
+const DB = join(SCRATCH, "hitl.sqlite");
 const clock = new FakeClock("2026-11-25T10:00:00Z"); // time goes on across "processes"
 const sent: string[] = [];
 

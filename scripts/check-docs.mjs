@@ -11,11 +11,13 @@
 //    `<!-- include: examples/<lang>/<name>/main.<ext>#<region> -->` and must equal that region byte for byte.
 //    A ts/python block without the marker fails. A block preceded by
 //    `<!-- output: examples/<lang>/<name>/main.<ext> [more ...] -->` must equal, byte for byte, the stdout of running
-//    each listed example (stdin closed, no API keys), so README output is real output.
+//    each listed example (stdin closed, no API keys), minus a final `<name>: ok` self-check line, so README output is
+//    real output.
 // 3. Relative links (markdown links and href attributes) resolve to files in the repo.
 // 4. Every MDX page has a `title` and `description`; every page is listed in its folder's meta.json and every listed
 //    page exists; docs/index.mdx carries a status label (Available, Beta, In development, Planned).
 // 5. No em dash (U+2014) anywhere in README, CHANGELOG, docs or examples.
+// 7. docs/reference/errors.mdx documents exactly the hitl.* codes used in ts/src and python/src.
 // 6. Every example exists in both languages unless listed in ONE_LANGUAGE with the reason, and files the two twins
 //    share by name outside main.* (policies) are identical, so both languages run the same policy.
 import { spawnSync } from "node:child_process";
@@ -211,7 +213,8 @@ for (const file of pages) {
         const where = `${rel(file)}:${i + 1}: <!-- output: ${example} -->`;
         const got = runExample(example);
         if (got.error) problems.push(`${where}: ${got.error}`);
-        else if (got.stdout !== block) {
+        // The example's own self-check line (`<name>: ok`) follows the program's output; the README shows the output.
+        else if (got.stdout.replace(/\n[\w-]+: ok$/, "") !== block) {
           problems.push(
             `${where}: README output differs from the example's stdout\n      example: ${JSON.stringify(got.stdout)}`,
           );
@@ -307,6 +310,25 @@ for (const f of prose) {
   lines.forEach((l, k) => {
     if (l.includes(EM_DASH)) problems.push(`${rel(f)}:${k + 1}: contains an em dash`);
   });
+}
+
+// 7. docs/reference/errors.mdx lists exactly the hitl.* codes the sources use (TypeScript and Python).
+{
+  const codesIn = (dir, ext) =>
+    new Set(
+      walk(join(repoRoot, dir), (p) => p.endsWith(ext)).flatMap((f) =>
+        [...readFileSync(f, "utf8").matchAll(/(?<![.\w])["'](hitl\.[a-z_]+)["']/g)].map((m) => m[1]),
+      ),
+    );
+  const source = new Set([...codesIn("ts/src", ".ts"), ...codesIn("python/src", ".py")]);
+  const errorsPage = join(docsDir, "reference", "errors.mdx");
+  const documented = new Set(
+    existsSync(errorsPage) ? [...readFileSync(errorsPage, "utf8").matchAll(/`(hitl\.[a-z_]+)`/g)].map((m) => m[1]) : [],
+  );
+  for (const c of source)
+    if (!documented.has(c)) problems.push(`docs/reference/errors.mdx: ${c} is used in the sources but not documented`);
+  for (const c of documented)
+    if (!source.has(c)) problems.push(`docs/reference/errors.mdx: ${c} is documented but no source uses it`);
 }
 
 // 6. Both languages, and shared files identical.

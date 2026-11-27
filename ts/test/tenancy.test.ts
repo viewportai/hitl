@@ -68,7 +68,7 @@ async function chain(store: ReceiptStore, tenant: string | null): Promise<Receip
   return out;
 }
 
-describe("CR-HITL-6: two tenants on one gate", () => {
+describe("two tenants on one gate", () => {
   it("different policies, independent chains that verify alone, tenant on events and requests", async () => {
     const { gate, ch, events, store } = setup();
     const a = await gate.authorize(refund("acme", 900), { wait: false });

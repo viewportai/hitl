@@ -3,6 +3,9 @@ title: Channels and webhook security
 description: How approval requests reach people (Slack, signed webhooks, the terminal, your own) and how answers are verified.
 ---
 
+Code blocks on this page are excerpts of tested programs; each block's title names its file in
+[examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
+
 A **channel** shows an approval request to people and carries their answer back. Approvers name their channel in
 the policy (`channel: slack`), so the YAML stays readable and secrets stay in code or the environment.
 
@@ -27,8 +30,8 @@ is how the example records what Slack and the compliance service receive without
 
 <include lang="yaml" meta='title="policies/campaigns.yaml"'>../../examples/python/marketing-send/policies/campaigns.yaml</include>
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#gate</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#gate</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#gate</include>
 
 `gate.webhooks()` is one inbound handler for every channel: an ASGI app in Python (`app.mount("/hitl", ...)`, or
 `await app.handle(method, path, headers, body)` for any other server) and a Fetch `(Request) => Promise<Response>`
@@ -36,38 +39,38 @@ handler in TypeScript. It routes by the channel name in the path: `/hitl/slack`,
 
 The run suspends and both requests go out:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#ask</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#ask</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#ask</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#ask</include>
 
 The receiving service verifies every request before trusting it:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#compliance-receives</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#compliance-receives</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#compliance-receives</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#compliance-receives</include>
 
 Marketing presses Approve. The reviewer is `slack:<user id>` from the verified payload, so `members` can list Slack
 users:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#slack-answers</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#slack-answers</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#slack-answers</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#slack-answers</include>
 
 A request signed with the wrong secret is rejected with 401 and never reaches the approval:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#forged</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#forged</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#forged</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#forged</include>
 
 Compliance answers with a signed reply. The webhook secret authenticates the channel, not a person, so the
 reviewer is recorded as `webhook:<channel name>:<by>` (here `webhook:compliance:bot`) and can never pose as a Slack
 member:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#compliance-answers</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#compliance-answers</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#compliance-answers</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#compliance-answers</include>
 
 The webhook channel signs what it sends with `secret` and verifies answers with `inbound_secret` / `inboundSecret`
 (default: the same secret, or `VIEWPORT_HITL_WEBHOOK_INBOUND_SECRET`). Separate them so a service that only
 receives your requests cannot sign answers. In the marketing example, a reply signed with the outbound secret is refused:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/marketing-send/main.py#outbound-cannot-answer</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/marketing-send/main.ts#outbound-cannot-answer</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/marketing-send/main.py (excerpt)"'>../../examples/python/marketing-send/main.py#outbound-cannot-answer</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/marketing-send/main.ts (excerpt)"'>../../examples/ts/marketing-send/main.ts#outbound-cannot-answer</include>
 
 One webhook secret is one identity: anyone holding it can send every answer, so all reviews through one webhook
 channel count as one person. A `quorum` above 1 on an approver whose channel is a webhook can never be met and is a
@@ -103,25 +106,25 @@ The example runs against a fake Console: a key pair standing in for Console's, a
 
 <include lang="yaml" meta='title="policies/payments.yaml"'>../../examples/python/console-review/policies/payments.yaml</include>
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/console-review/main.py#gate</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/console-review/main.ts#gate</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#gate</include>
 
 Deliveries are signed with the delivery secret (Standard Webhooks HMAC) and carry the redacted request:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/console-review/main.py#deliver</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/console-review/main.ts#deliver</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#deliver</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#deliver</include>
 
 Reviews come back signed by Console's **Ed25519** key, which never leaves Console. The reviewer is forced to
 `console:<user>`, every message carries a checked `type`, and a replay is a duplicate.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/console-review/main.py#review</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/console-review/main.ts#review</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#review</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#review</include>
 
 The gate holds only Console's public key, so a reader of your app's environment can deliver requests but cannot
 forge answers: a review signed with the delivery secret is refused.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/console-review/main.py#forged</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/console-review/main.ts#forged</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#forged</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#forged</include>
 
 With no channels configured in code, the default approver uses Console when `VIEWPORT_HITL_CONSOLE_URL` is set, then
 the terminal on a TTY, else it fails closed (`hitl.no_approver`). An environment variable never overrides channels
@@ -133,15 +136,15 @@ Answers can be missed (a webhook that never arrived). Channels may implement `st
 from the wait loop (on its clock) and from `sweep()` to pull reviews it has not seen; a review is applied once,
 whichever way it arrives. The reply must be signed by the channel's peer and be about this approval.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/console-review/main.py#gate-pulls-status</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/console-review/main.ts#gate-pulls-status</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#gate-pulls-status</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#gate-pulls-status</include>
 
 In the other direction, `gate.webhooks()` serves a signed `GET <base>/<channel>/approvals/<id>` with the approval's
 lifecycle (never its arguments) to the channel that was asked. Console signs the read with its Ed25519 key; a webhook
 channel signs it with its inbound secret. The reply is signed with the outbound secret.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/console-review/main.py#console-reads-status</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/console-review/main.ts#console-reads-status</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#console-reads-status</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#console-reads-status</include>
 
 The webhook and Console channels support both directions. `status_request(...)` / `statusRequest(...)` in the testing
 helpers build a signed read for a webhook channel.
@@ -153,5 +156,5 @@ A channel is an object with a `name` and, optionally, `deliver(request)` (show i
 `status(query)` (pull missed answers). The
 quickstart's support desk is the smallest useful one:
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../../examples/python/refund-threshold/main.py#desk</include>
-<include lang="ts" meta='tab="TypeScript"'>../../examples/ts/refund-threshold/main.ts#desk</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../../examples/python/refund-threshold/main.py#desk</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../../examples/ts/refund-threshold/main.ts#desk</include>

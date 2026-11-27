@@ -17,9 +17,7 @@ def issue_refund(order_id: str, amount: float) -> str:
 
 
 print(issue_refund("A-1001", 20))  # policy allows it: runs now
-# endregion
 
-# region ask
 try:
     print(issue_refund("A-1002", 900))  # asks you in the terminal first
 except hitl.ActionDenied as denied:

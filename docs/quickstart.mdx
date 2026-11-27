@@ -3,6 +3,11 @@ title: Quickstart
 description: Gate a refund tool, route large refunds to a person, approve one, and verify the audit trail.
 ---
 
+Reading this on GitHub? The `<include>` tags below are filled in on
+[docs.getviewport.com/hitl/quickstart](https://docs.getviewport.com/hitl/quickstart); here, open the files they name in
+[`examples/python/refund-threshold`](../examples/python/refund-threshold/main.py) and
+[`examples/ts/refund-threshold`](../examples/ts/refund-threshold/main.ts).
+
 **Status: In development.** Nothing is published yet; these install lines work once the first release ships.
 
 ```sh
@@ -15,13 +20,28 @@ Console channel's Ed25519 reviews), `otel`, and one per framework (`langgraph`, 
 `pydantic-ai`): `pip install "viewport-hitl[slack,sign]"`. In TypeScript the same pieces are subpath imports
 (`@viewportai/hitl/slack`, `@viewportai/hitl/console`, ...) with the frameworks as optional peer dependencies.
 
-This page walks through [`examples/*/refund-threshold`](https://github.com/viewportai/hitl/tree/main/examples). Run
-it yourself with no keys, from a checkout after `make setup build-ts` (see the README for cloning `core` next to it):
+## Run the examples
+
+Until the packages are published, run from a clone. You need [uv](https://docs.astral.sh/uv/) (it provides Python
+3.11+), git, make (on macOS: `xcode-select --install`), and for TypeScript Node 22.14+ with corepack; on Node 22.6 to
+22.13 run `npm install -g corepack@latest` first (a `Cannot find matching keyid` error from corepack means exactly
+this; see Troubleshooting in the [README](https://github.com/viewportai/hitl#getting-started-in-5-minutes)). HITL
+builds against a `core` checkout next to it:
 
 ```sh
+mkdir viewport && cd viewport
+git clone https://github.com/viewportai/core.git
+git clone https://github.com/viewportai/hitl.git
+(cd core && make setup-ts build-ts)
+cd hitl && make setup build-ts
+
 uv run --project python python examples/python/refund-threshold/main.py
-cd examples/ts/refund-threshold && node --experimental-strip-types --no-warnings main.ts
+(cd examples/ts/refund-threshold && node --experimental-strip-types --no-warnings main.ts)
 ```
+
+This page walks through that example step by step. The blocks in steps 1 to 5 are **excerpts** of
+`examples/python/refund-threshold/main.py` and `examples/ts/refund-threshold/main.ts`; they build on each other and
+are not meant to run alone. [The complete program](#the-complete-program) at the end is the whole file.
 
 ## 1. Write the policy
 
@@ -38,13 +58,13 @@ A channel shows an approval request to people and carries their answer back. Sla
 the package ([Channels](./concepts/channels)); here the support desk is your own channel, a few lines that turn
 each request into a ticket.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#desk</include>
-<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#desk</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../examples/python/refund-threshold/main.py#desk</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../examples/ts/refund-threshold/main.ts#desk</include>
 
 ## 3. Gate the tool
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#gate</include>
-<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#gate</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../examples/python/refund-threshold/main.py#gate</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../examples/ts/refund-threshold/main.ts#gate</include>
 
 The `FakeClock` keeps the example deterministic. Leave `clock` out in production.
 
@@ -52,15 +72,15 @@ The `FakeClock` keeps the example deterministic. Leave `clock` out in production
 
 A small refund is allowed by the policy and runs at once. Nobody is asked.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#small</include>
-<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#small</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../examples/python/refund-threshold/main.py#small</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../examples/ts/refund-threshold/main.ts#small</include>
 
 A large refund waits. The ticket carries the approval id and the digest of the exact action under review; the
 person answering echoes the digest back, so an answer can never apply to different arguments. `gate.respond`
 records the answer, the waiting call wakes, re-checks the policy, consumes the approval and runs.
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#large</include>
-<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#large</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../examples/python/refund-threshold/main.py#large</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../examples/ts/refund-threshold/main.ts#large</include>
 
 ## 5. Verify the receipts
 
@@ -68,17 +88,41 @@ Every decision, request, answer and execution was appended to the receipts file 
 `verify_receipts` / `verifyReceipts` recomputes every digest and link. The count of 9 includes an `operator_action` entry the example appends
 before verifying (see [Receipts](./concepts/receipts)).
 
-<include lang="python" meta='tab="Python" tab-group="lang"'>../examples/python/refund-threshold/main.py#verify</include>
-<include lang="ts" meta='tab="TypeScript"'>../examples/ts/refund-threshold/main.ts#verify</include>
+<include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/refund-threshold/main.py (excerpt)"'>../examples/python/refund-threshold/main.py#verify</include>
+<include lang="ts" meta='tab="TypeScript" title="examples/ts/refund-threshold/main.ts (excerpt)"'>../examples/ts/refund-threshold/main.ts#verify</include>
 
-The CLI does the same from a shell, and exits 1 at the first entry that was changed:
+The CLI does the same from a shell, and exits 1 at the first entry that was changed. The example prints
+`receipts written to <path>` and deletes its temporary folder at exit; run it with `KEEP_RECEIPTS=1` to keep the file,
+then, from the clone:
 
 ```sh
-viewport-hitl receipts verify receipts.jsonl              # Python
-npx @viewportai/hitl receipts verify receipts.jsonl       # TypeScript
+uv run --project python viewport-hitl receipts verify <path>                               # Python
+(cd examples/ts/refund-threshold && corepack pnpm exec viewport-hitl receipts verify <path>)   # TypeScript
 ```
 
-The example then rewrites who approved the refund in the file, and both checks report the chain as broken.
+```text
+ok: 9 receipts, head seq 9 sha256:...
+```
+
+Once published, the same command is `viewport-hitl receipts verify <path>` (Python) or
+`npx @viewportai/hitl receipts verify <path>` (TypeScript). The example then rewrites who approved the refund in a
+copy of the file, and both checks report that copy as broken.
+
+## The complete program
+
+The whole example, which also checks its own outcome and tampers with a copy of the receipts to show verification
+fail. To run your own copy, make a new folder with the policy above saved as `policies/refunds.yaml` and this file as
+`main.py` or `main.ts`. From the `viewport` folder of [Run the examples](#run-the-examples):
+
+```sh
+mkdir -p my-gate/policies && cd my-gate          # save policies/refunds.yaml and main.py / main.ts here
+uv run --project ../hitl/python python main.py   # Python
+npm init -y && npm pkg set type=module && npm install ../hitl/ts   # TypeScript: link the built package
+node --experimental-strip-types --no-warnings main.ts
+```
+
+<include lang="python" meta='tab="Python" tab-group="lang" title="main.py"'>../examples/python/refund-threshold/main.py</include>
+<include lang="ts" meta='tab="TypeScript" title="main.ts"'>../examples/ts/refund-threshold/main.ts</include>
 
 ## Next
 

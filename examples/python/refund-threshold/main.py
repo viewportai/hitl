@@ -4,7 +4,10 @@ gate.respond, then every step is checked in the hash-chained receipts file, in c
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +17,10 @@ from viewportai import hitl
 from viewportai.hitl.testing import FakeClock
 
 POLICY = Path(__file__).parent / "policies" / "refunds.yaml"
-RECEIPTS = Path(tempfile.mkdtemp(prefix="hitl-refunds-")) / "receipts.jsonl"
+SCRATCH = Path(tempfile.mkdtemp(prefix="hitl-refunds-"))
+RECEIPTS = SCRATCH / "receipts.jsonl"
+if not os.environ.get("KEEP_RECEIPTS"):  # KEEP_RECEIPTS=1 keeps the file to try the CLI on it
+    atexit.register(shutil.rmtree, SCRATCH, ignore_errors=True)
 
 
 # region desk
@@ -97,9 +103,13 @@ async def main() -> None:
     ok = await asyncio.to_thread(subprocess.run, cli, capture_output=True, check=False)
     assert ok.returncode == 0
 
-    # Rewrite history (someone else approved the $900 refund) and both checks fail.
-    RECEIPTS.write_text(RECEIPTS.read_text().replace('"by":"desk:dana"', '"by":"desk:omar"'))
-    assert not (await hitl.verify_receipts(hitl.FileReceipts(RECEIPTS).read())).ok
+    print(f"receipts written to {RECEIPTS}")
+
+    # Rewrite history in a copy (someone else approved the $900 refund) and both checks fail on it.
+    forged = SCRATCH / "tampered.jsonl"
+    forged.write_text(RECEIPTS.read_text().replace('"by":"desk:dana"', '"by":"desk:omar"'))
+    assert not (await hitl.verify_receipts(hitl.FileReceipts(forged).read())).ok
+    cli[-1] = str(forged)
     tampered = await asyncio.to_thread(subprocess.run, cli, capture_output=True, text=True, check=False)
     assert tampered.returncode == 1
     assert "BROKEN at seq" in tampered.stderr + tampered.stdout

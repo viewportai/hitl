@@ -7,6 +7,8 @@ run): sweep() records it unsettled after the reservation TTL."""
 from __future__ import annotations
 
 import asyncio
+import atexit
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,9 @@ from viewportai import hitl
 from viewportai.hitl.testing import FakeClock
 
 POLICY = Path(__file__).parent / "policies" / "invoices.yaml"
-DB = Path(tempfile.mkdtemp(prefix="hitl-durable-")) / "hitl.sqlite"
+SCRATCH = Path(tempfile.mkdtemp(prefix="hitl-durable-"))
+atexit.register(shutil.rmtree, SCRATCH, ignore_errors=True)
+DB = SCRATCH / "hitl.sqlite"
 clock = FakeClock("2026-11-25T10:00:00Z")  # time goes on across "processes"
 sent: list[str] = []
 

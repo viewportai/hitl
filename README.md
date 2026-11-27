@@ -12,6 +12,8 @@ the tool boundary, asks the right people (Slack, a signed webhook, the terminal,
 channel), binds each answer to the exact arguments that were approved, and writes a hash-chained receipt for every
 step. Errors, store failures and missing approvers deny; an unanswered approval denies by default.
 
+Save the policy as `policies/refunds.yaml`:
+
 ```yaml
 # policies/refunds.yaml
 rules:
@@ -22,7 +24,7 @@ rules:
     reason: Refunds over $50 need a human
 ```
 
-Python:
+Python, saved as `quickstart.py` next to the `policies/` folder:
 
 <!-- include: examples/python/quickstart/main.py#quickstart -->
 ```python
@@ -39,22 +41,19 @@ def issue_refund(order_id: str, amount: float) -> str:
 
 
 print(issue_refund("A-1001", 20))  # policy allows it: runs now
-```
 
-<!-- include: examples/python/quickstart/main.py#ask -->
-```python
 try:
     print(issue_refund("A-1002", 900))  # asks you in the terminal first
 except hitl.ActionDenied as denied:
     print(denied.status, denied.message)  # your "no", or no terminal to ask: denied
 ```
 
-TypeScript:
+
+TypeScript, saved as `quickstart.ts` next to the `policies/` folder:
 
 <!-- include: examples/ts/quickstart/main.ts#quickstart -->
 ```ts
 import { ActionDenied, Gate } from "@viewportai/hitl";
-import { fakeApprovals } from "@viewportai/hitl/testing";
 
 const gate = new Gate(`${import.meta.dirname}/policies/refunds.yaml`);
 
@@ -69,16 +68,25 @@ const issueRefund = gate.tool({
 });
 
 console.log(await issueRefund({ order_id: "A-1001", amount: 20 })); // policy allows it: runs now
-```
 
-<!-- include: examples/ts/quickstart/main.ts#ask -->
-```ts
 try {
   console.log(await issueRefund({ order_id: "A-1002", amount: 900 })); // asks you in the terminal first
 } catch (e) {
   if (!(e instanceof ActionDenied)) throw e;
   console.log(e.status, e.message); // your "no", or no terminal to ask: denied
 }
+```
+
+These are the repo's own quickstart files (`examples/*/quickstart/main.*`), so the commands in
+[Getting started](#getting-started-in-5-minutes) run exactly this code. To run your own copy, set up a clone as in
+Getting started, then, from the `viewport` folder that holds the clones, make a new folder with the policy above saved as
+`policies/refunds.yaml`:
+
+```sh
+mkdir -p my-gate/policies && cd my-gate              # save policies/refunds.yaml and quickstart.py / .ts here
+uv run --no-dev --project ../hitl/python python quickstart.py
+npm init -y && npm pkg set type=module && npm install ../hitl/ts   # TypeScript: link the built package
+node --experimental-strip-types --no-warnings quickstart.ts
 ```
 
 Output of both, run with no terminal attached (as in CI). On a terminal, the $900 refund asks you to approve it
@@ -88,12 +96,11 @@ first:
 ```text
 Refunded $20 on A-1001
 denied No approver or channel is available for "default"
-quickstart: ok
 ```
 
 The $20 refund matches the `allow` rule and runs. The $900 refund matches the `ask` rule, which goes to the
 `default` approver (the terminal); with no terminal attached there is nobody to ask, so the gate fails closed. The
-last line is the example checking its own outcome.
+repo's example files then check their own outcome and print `quickstart: ok`.
 
 ## Install
 
@@ -148,9 +155,9 @@ uv run --project python python examples/python/quickstart/main.py
 ```
 
 `--experimental-strip-types` runs TypeScript directly on Node 22.6+ (Node 22.18+ needs no flag); `--no-warnings`
-hides Node's experimental-feature notice. With no terminal attached, each command prints the output above. On a
-terminal, the $900 refund asks you first: answer `a` to approve or `d` to deny, then press Enter at the optional
-reason prompt.
+hides Node's experimental-feature notice. With no terminal attached, each command prints the output above, then
+`quickstart: ok`. On a terminal, the $900 refund asks you first: answer `a` to approve or `d` to deny, then press
+Enter at the optional reason prompt.
 
 Then run every example in both languages, or the full gate:
 
