@@ -46,3 +46,18 @@ cases:
   - name: a declared secret path must be a JSONPath over the action
     policy: { rules: { r: { ask: pay } }, secrets: { pay: ["$.args.card.number", "args.cvv", "$.args[?bad]"] } }
     issues: [{ path: "secrets.pay[1]", code: path_invalid }, { path: "secrets.pay[2]", code: path_invalid }]
+  - name: an operator name core does not know, used as a field-pattern key with a scalar, is a load error (not a condition that is never decidable)
+    policy: { rules: { big: { ask: pay, when: { args: { amount: { greater: 5 } } } } } }
+    issues: [{ path: rules.big.when.args.amount.greater, code: unknown_operator }]
+  - name: operator lookalikes are found inside any_of and not, in when and unless
+    policy: { rules: { r: { deny: pay, when: { args: { amount: { any_of: [{ less_than: 3 }] } } }, unless: { args: { to: { not: { eq: me } } } } } } }
+    issues: [{ path: "rules.r.when.args.amount.any_of[0].less_than", code: unknown_operator }, { path: rules.r.unless.args.to.not.eq, code: unknown_operator }]
+  - name: a path glob with a ".." segment is refused at load
+    policy: { rules: { r: { allow: read_file, when: { args: { path: { glob: "/tmp/../**" } } } } } }
+    issues: [{ path: rules.r.when.args.path.glob, code: glob_invalid }]
+  - name: operator lookalikes inside jsonpath operands and in unless fail at load
+    policy: { rules: { r: { allow: pay, when: { jsonpath: { "$.args.amount": { greater_than_or_equal_to: 100 } } }, unless: { args: { to: { one_of: [evil] } } } } } }
+    issues: [{ path: 'rules.r.when.jsonpath["$.args.amount"].greater_than_or_equal_to', code: unknown_operator }, { path: rules.r.unless.args.to.one_of, code: unknown_operator }]
+  - name: more operator lookalikes (exceeds, bigger, larger, nin, notin, regexp, between, includes) fail at load
+    policy: { rules: { r: { allow: pay, when: { args: { a: { exceeds: 1 }, b: { bigger: 1 }, c: { larger: 1 }, d: { nin: [x] }, e: { notin: [x] }, f: { regexp: "^x" }, g: { between: [1, 5] }, h: { includes: x } } } } } }
+    issues: [{ path: rules.r.when.args.a.exceeds, code: unknown_operator }, { path: rules.r.when.args.b.bigger, code: unknown_operator }, { path: rules.r.when.args.c.larger, code: unknown_operator }, { path: rules.r.when.args.d.nin, code: unknown_operator }, { path: rules.r.when.args.e.notin, code: unknown_operator }, { path: rules.r.when.args.f.regexp, code: unknown_operator }, { path: rules.r.when.args.g.between, code: unknown_operator }, { path: rules.r.when.args.h.includes, code: unknown_operator }]

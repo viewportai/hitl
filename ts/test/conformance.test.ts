@@ -529,6 +529,7 @@ describe("durable vectors (core crash harness)", async () => {
             wait: false,
             ...(typeof step.key === "string" ? { executionKey: step.key } : {}),
             ...(typeof step.adapter === "string" ? { adapter: step.adapter } : {}),
+            ...(typeof step.bind === "string" ? { bindExecutionKey: step.bind } : {}),
           });
           return done({
             status: a.status,
@@ -546,6 +547,7 @@ describe("durable vectors (core crash harness)", async () => {
             const r = await g.settle(String(step.key), {
               ok: step.ok === true,
               ...(typeof step.error_type === "string" ? { errorType: step.error_type } : {}),
+              ...(typeof step.tenant === "string" ? { tenant: step.tenant } : {}),
             });
             return done({ changed: r.changed });
           } catch (e) {
@@ -553,6 +555,25 @@ describe("durable vectors (core crash harness)", async () => {
           }
         },
         sweep: async (g) => done({ count: await g.sweep() }),
+        consume: async (g, step) => {
+          const id = String(outcomes[step.approval_from as number]?.approval_id);
+          try {
+            const a = await g.consume(id, {
+              executionKey: String(step.key),
+              ...(typeof step.tenant === "string" ? { tenant: step.tenant } : {}),
+            });
+            return done({ status: a.status, consumed: a.consumed, ...(a.code ? { code: a.code } : {}) });
+          } catch (e) {
+            return done({ error: (e as { code?: string }).code });
+          }
+        },
+        execution: async (g, step) => {
+          const e = await g.execution(String(step.key), typeof step.tenant === "string" ? { tenant: step.tenant } : {});
+          return done({
+            found: e !== null,
+            ...(e ? { settled: e.settled_at !== null && e.settled_at !== undefined } : {}),
+          });
+        },
       },
       async final() {
         const policy = makeGate().policy;

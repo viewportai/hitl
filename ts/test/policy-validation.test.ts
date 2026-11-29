@@ -171,3 +171,39 @@ describe("policy issue hints", () => {
     expect(lines.join("\n")).toMatch(/Did you mean "finance"/);
   });
 });
+
+describe("operator names core does not know", () => {
+  it("fail at load with the file, line and path, and suggest the operator", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const file = join(mkdtempSync(join(tmpdir(), "hitl-op-")), "pay.yaml");
+    writeFileSync(file, "rules:\n  big:\n    ask: pay\n    when:\n      args:\n        amount: { greater: 5 }\n");
+    let err: PolicyError | undefined;
+    try {
+      Policy.load(file);
+    } catch (e) {
+      err = e as PolicyError;
+    }
+    expect(err?.issues).toEqual([
+      expect.objectContaining({
+        path: "rules.big.when.args.amount.greater",
+        code: "unknown_operator",
+        suggestion: "gt",
+        file,
+        line: 6,
+      }),
+    ]);
+  });
+
+  it("leave ordinary field names alone, and `fields` matches a field named like one", () => {
+    const p = Policy.fromObject({
+      rules: {
+        a: { allow: "x", when: { args: { limits: { max: 5, min: 1 }, in: "eu" } } },
+        b: { allow: "y", when: { args: { fields: { greater: 5 } } } },
+      },
+    });
+    expect(p.evaluate({ tool: "x", args: { limits: { max: 5, min: 1 }, in: "eu" } }).effect).toBe("allow");
+    expect(p.evaluate({ tool: "y", args: { greater: 5 } }).effect).toBe("allow");
+  });
+});

@@ -54,6 +54,8 @@ All IO methods are async. Python also has blocking forms under `gate.sync` (`gat
 | `evaluate(action)` | `Decision` | Policy only, with facts loaded from the store |
 | `authorize(action, wait=, key=, consume=, ...)` | `Authorization` | The full lifecycle. Never raises for denied, expired or pending |
 | `redeem(action, ...)` | `Authorization` | Execution wrappers: consume an existing approval, never create one (`hitl.not_approved`) |
+| `consume(approval_id, execution_key=, tenant=)` / `consume(approvalId, { executionKey, tenant })` | `Authorization` | Consume an approved approval by id, from a process that has only the id ([Durable execution](../concepts/durable-execution)) |
+| `execution(key, tenant=)` / `execution(key, { tenant })` | execution or none | Read an execution record, tenant-checked: how a key ended, for an idempotent verify after settle |
 | `settle(key, ok=, error_type=)` / `settle(key, { ok, errorType })` | execution, `changed` | Commit or release an execution's reservations and write `executed`, once, from any process ([Durable execution](../concepts/durable-execution)) |
 | `idle()` | | Waits for background work (hook retries) before shutdown. Python sync code: `gate.sync.idle(timeout)` |
 | `policy_for(tenant)` / `policyFor(tenant)` | `Policy` | The policy a tenant's actions are evaluated with |
@@ -73,7 +75,10 @@ All IO methods are async. Python also has blocking forms under `gate.sync` (`gat
 `call_id`), `adapter` and `scope` (for the default key), `consume` (default true; native hooks pass false and the
 execution wrapper consumes), `create` (false only redeems), `resume` (what an adapter needs to resume, stored on the
 approval), `input_schema` / `inputSchema` (args that fail it are denied with `hitl.invalid_args`), `execution_key` /
-`executionKey` (the durable key a consume is recorded under).
+`executionKey` (the durable key a consume is recorded under; `"call_id"` uses the action's call id and binds the
+approval to it), `bind_execution_key` / `bindExecutionKey` (the only execution key that may consume the approval this
+call creates). A stored `idempotency_key` passed back as `key` finds its approval (the gate's digest suffix is not
+appended twice).
 
 ## Authorization
 

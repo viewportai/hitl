@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from viewportai.core import (
@@ -63,10 +64,14 @@ from ._support import (
     Env,
     Frozen,
     Opts,
+    PolicyUnavailable,
     Reserved,
     StoreFailure,
     about_call,
+    bad_key,
+    caller_key,
     error_type_of,
+    stored_key,
 )
 
 
@@ -109,7 +114,8 @@ class Executions:
         scopes: Sequence[str] | None = None,
     ) -> int:
         env = self._c.env()
-        ex = await env.store.get_execution(execution_key)
+        stored = stored_key(execution_key, tenant)
+        ex = await env.store.get_execution(stored)
         if ex is not None and ex.action.tenant != tenant:
             raise HitlError("hitl.unknown_execution", f"No execution {execution_key}")
         found = scopes if scopes is not None else (ex.history.scopes if ex is not None and ex.history else None)
@@ -126,7 +132,7 @@ class Executions:
             raise HitlError("hitl.store_unsupported", f'store "{env.store.name}" cannot update history')
         changed = 0
         for scope in found:
-            entry_id = f"wal:{execution_key}:{scope}"
+            entry_id = f"wal:{stored}:{scope}"
             entry = next((e for e in await env.store.read_history(scope) if e.id == entry_id), None)
             if entry is None or entry.event.get("pending") is not True:
                 continue
@@ -155,6 +161,16 @@ class Executions:
             return self._evaluation.refuse(
                 action, recorded, "hitl.already_used", "This approval was already used", approval
             )
+        # A bound approval is consumed only under its execution key.
+        bound = approval.bound_execution_key
+        if bound is not None and caller_key(opts.execution_key or "") != bound:
+            return self._evaluation.refuse(
+                action,
+                recorded,
+                "hitl.execution_key_mismatch",
+                "This approval can only be used under the execution key it was bound to",
+                approval,
+            )
         if approval.use_by is not None and now > parse_iso(approval.use_by):
             if depth > 2:
                 return self._evaluation.refuse(
@@ -168,7 +184,8 @@ class Executions:
                     env, action, await self._evaluation.facts(env, action, frozen), opts, frozen.args.secret_paths
                 ),
                 f"{approval.idempotency_key}~{approval.id}",
-                opts,
+                # The fresh approval keeps the stale one's binding (consume by id passes no bind of its own).
+                replace(opts, bind_execution_key=opts.bind_execution_key or approval.bound_execution_key),
                 await self._c.redaction.key_for(env, action.tenant),
             )
             created = await self._c.io(env.store.create_or_get(fresh_approval))
@@ -271,8 +288,9 @@ class Executions:
             )
         return self.granted(put.execution, run_action, run_args, self._approvals.decision_from_record(marked), marked)
 
-    async def _mark_used(self, env: Env, approval: Approval, key: str) -> Approval | None:
+    async def _mark_used(self, env: Env, approval: Approval, stored: str) -> Approval | None:
         """CAS ``consumed_at`` (and the execution key that used it). ``None`` when another execution used it."""
+        key = caller_key(stored)
         current = approval
         for _ in range(MAX_CAS_RETRIES):
             if current.consumed_at is not None:
@@ -346,7 +364,7 @@ class Executions:
                             id=f"wal:{execution.key}:{scope}",
                             scope=scope,
                             at=env.clock.now(),
-                            event={**h.event, "pending": True, "execution_key": execution.key},
+                            event={**h.event, "pending": True, "execution_key": caller_key(execution.key)},
                         ),
                         now=env.clock.now(),
                         retention_ms=parse_duration(o.retention) if o.retention is not None else None,
@@ -593,7 +611,7 @@ class Executions:
         owner = execution.owner if execution.reentrant is not True else None
 
         async def settle(ok: bool, error: BaseException | None) -> None:
-            await self.settle(
+            await self._settle_as(
                 key,
                 ok=ok,
                 error_type=error_type_of(error) if not ok and error is not None else None,
@@ -616,14 +634,14 @@ class Executions:
             approval=approval,
             consumed=True,
             settle=settle,
-            execution_key=key,
+            execution_key=caller_key(key),
             **leased,
         )
 
-    async def renew(self, execution_key: str, *, owner: str) -> bool:
+    async def renew(self, execution_key: str, *, owner: str, tenant: str | None = None) -> bool:
         """Extend a derived key's lease while its owner still holds it: compare-and-set on the owner. False when
         the lease was lost (taken over, settled or unknown)."""
-        return await self._renew_for(self._c.env(), execution_key, owner)
+        return await self._renew_for(self._c.env(), stored_key(execution_key, tenant), owner)
 
     async def _renew_for(self, env: Env, key: str, owner: str) -> bool:
         return await self._try_renew(env, key, owner) == "renewed"
@@ -694,7 +712,11 @@ class Executions:
         (or another tenant's): ``HitlError("hitl.unknown_execution")``. A key the gate derived (leased) is settled
         only by its current ``owner`` (the Authorization passes it); a non-owner gets ``changed=False`` with
         ``reason="hitl.execution_lost"``, reported to on_error, so a stale holder never settles the winner's."""
-        return await self._settle_as(execution_key, ok=ok, error_type=error_type, tenant=tenant, owner=owner)
+        out = await self._settle_as(
+            stored_key(execution_key, tenant), ok=ok, error_type=error_type, tenant=tenant, owner=owner
+        )
+        plain = out.execution.model_copy(update={"key": caller_key(out.execution.key)})
+        return out._replace(execution=plain)
 
     async def _settle_as(
         self,
@@ -711,15 +733,16 @@ class Executions:
             found = await env.store.get_execution(execution_key)
         except Exception as e:
             raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e
+        plain = caller_key(execution_key)
         if found is not None and found.action.tenant != tenant:
-            raise HitlError("hitl.unknown_execution", f"No execution {execution_key}")
+            raise HitlError("hitl.unknown_execution", f"No execution {plain}")
         leased = found is not None and found.reentrant is not True and not system
 
         def lost(execution: Execution) -> ExecutionSettled:
             err = HitlError(
                 "hitl.execution_lost",
-                f"This process no longer holds execution {execution_key}; its settle is refused",
-                details={"execution_key": execution_key},
+                f"This process no longer holds execution {plain}; its settle is refused",
+                details={"execution_key": plain},
             )
             self._c.report(err)
             return ExecutionSettled(execution, False, "hitl.execution_lost")
@@ -739,7 +762,7 @@ class Executions:
         except Exception as e:
             raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e
         if out is None:
-            raise HitlError("hitl.unknown_execution", f"No execution {execution_key}")
+            raise HitlError("hitl.unknown_execution", f"No execution {plain}")
         if not out.changed and leased and out.execution.status == "consumed":
             return lost(out.execution)
         if not out.changed:
@@ -783,7 +806,7 @@ class Executions:
             entry["tenant"] = tenant
         if ex.approval_id:
             entry["approval_id"] = ex.approval_id
-        entry["execution_key"] = ex.key
+        entry["execution_key"] = caller_key(ex.key)
         entry["ok"] = ok
         if not ok and error_type is not None:
             entry["error_type"] = error_type
@@ -866,3 +889,20 @@ class Executions:
                 approval=approval,
             )
         return await self.consume(env, approval, action, frozen, opts, depth)
+
+    async def execution(self, key: str, *, tenant: str | None = None) -> Execution | None:
+        """Read an execution record by key, tenant-checked: another tenant's record reads as None. The
+        idempotent-verify path after settle (a retry or a reconcile asking how a key ended)."""
+        who = tenant if tenant is not None else self._c.tenant
+        if bad_key(key):
+            return None
+        try:
+            env = await self._c.env_for(who)
+            found = await env.store.get_execution(stored_key(key, who))
+        except PolicyUnavailable as e:
+            raise self._c.policy_unavailable(e) from e
+        except Exception as e:
+            raise HitlError("hitl.store_unavailable", "The execution store is unavailable") from e
+        if found is None or found.action.tenant != who:
+            return None
+        return found.model_copy(update={"key": caller_key(found.key)})

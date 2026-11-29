@@ -252,12 +252,110 @@ export function toolPatternMatcher(patterns: readonly string[]): Matcher {
   return patterns.length === 1 ? one(patterns[0] as string) : { any_of: patterns.map(one) };
 }
 
+/**
+ * Operator names from other languages that core does not know. Written as a field-pattern key with a scalar or list
+ * value (`{ amount: { greater: 5 } }`), the condition would compare `amount` to an object and stay indeterminate for
+ * every call: a policy that loads fine and then denies everything. Such a key is a load error with the right
+ * operator. A field that is really named like this is matched with `{ fields: { greater: ... } }`, which is never
+ * checked. Comparison and equality words only: common field names (in, min, max, maximum, enum, type) are never
+ * rejected; used by mistake they stay indeterminate at run time (an allow never applies) with a did-you-mean reason.
+ */
+const OPERATOR_LOOKALIKES: Readonly<Record<string, string>> = {
+  greater: "gt",
+  greaterthan: "gt",
+  morethan: "gt",
+  above: "gt",
+  ge: "gte",
+  greaterorequal: "gte",
+  atleast: "gte",
+  less: "lt",
+  lesser: "lt",
+  lessthan: "lt",
+  below: "lt",
+  le: "lte",
+  lessorequal: "lte",
+  atmost: "lte",
+  eq: "equals",
+  equal: "equals",
+  ne: "not",
+  neq: "not",
+  notequal: "not",
+  notequals: "not",
+  matches: "regex",
+  like: "glob",
+  greaterthanorequal: "gte",
+  greaterthanorequalto: "gte",
+  lessthanorequal: "lte",
+  lessthanorequalto: "lte",
+  gtr: "gt",
+  great: "gt",
+  over: "gt",
+  under: "lt",
+  lessthen: "lt",
+  oneof: "any_of",
+  equalto: "equals",
+  isnot: "not",
+  notequalto: "not",
+  exceeds: "gt",
+  bigger: "gt",
+  larger: "gt",
+  nin: "not",
+  notin: "not",
+  regexp: "regex",
+  between: "all_of",
+  includes: "contains",
+};
+
+/** Operators whose operand is itself a matcher (or a list of them); `fields` keys are field names, never checked. */
+const MATCHER_OPERANDS = new Set(["any_of", "all_of", "not", "len"]);
+
+function lookalikeOperators(issues: Issues, spec: unknown, path: readonly (string | number)[]): void {
+  if (Array.isArray(spec)) {
+    spec.forEach((v, i) => {
+      lookalikeOperators(issues, v, [...path, i]);
+    });
+    return;
+  }
+  if (spec === null || typeof spec !== "object") return;
+  const obj = spec as Record<string, unknown>;
+  const ops = Object.keys(obj).filter((k) => (MATCHER_OPERATORS as readonly string[]).includes(k));
+  if (ops.length > 0) {
+    for (const k of ops) {
+      if (MATCHER_OPERANDS.has(k)) lookalikeOperators(issues, obj[k], [...path, k]);
+      else if (k === "jsonpath" && obj[k] !== null && typeof obj[k] === "object" && !Array.isArray(obj[k]))
+        for (const [p, m] of Object.entries(obj[k] as Record<string, unknown>))
+          lookalikeOperators(issues, m, [...path, k, p]);
+      else if (k === "fields" && obj[k] !== null && typeof obj[k] === "object" && !Array.isArray(obj[k]))
+        for (const [f, v] of Object.entries(obj[k] as Record<string, unknown>))
+          lookalikeOperators(issues, v, [...path, k, f]);
+    }
+    return;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    const op = OPERATOR_LOOKALIKES[k.toLowerCase().replace(/[_\s-]/g, "")];
+    const scalar = v === null || ["string", "number", "boolean"].includes(typeof v) || Array.isArray(v);
+    if (op !== undefined && scalar) {
+      issues.add(
+        [...path, k],
+        "unknown_operator",
+        `"${k}" is not an operator, so this condition could never be decided: write { ${op}: ${JSON.stringify(v)} }, or use fields: { ${k}: ... } if this is a real field`,
+        op,
+      );
+      continue;
+    }
+    lookalikeOperators(issues, v, [...path, k]);
+  }
+}
+
 function compileCondition(
   issues: Issues,
   spec: unknown,
   path: readonly (string | number)[],
   file: string | undefined,
 ): CompiledMatcher | undefined {
+  const before = issues.list.length;
+  lookalikeOperators(issues, spec, path);
+  if (issues.list.length > before) return undefined;
   try {
     return compileMatcher(spec, {
       at: formatIssuePath(path),

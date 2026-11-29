@@ -8,8 +8,8 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import type { ApprovalRequest, Channel } from "../channel/types.js";
 import { shortDigest } from "../digest.js";
 import { HitlError } from "../errors.js";
@@ -73,17 +73,182 @@ export function renderRequest(r: ApprovalRequest): string {
   return [`+${bar}+`, ...lines.map((l) => `| ${l}`), `+${bar}+`].join("\n");
 }
 
-/** The terminal channel. Answers in process (`prompt`), so it works in wait mode. */
+/**
+ * When a prompt starts, input typed before the request appeared is dropped until the terminal has been quiet this
+ * long (a slow, loaded machine can deliver buffered keystrokes late), and for at most `STALE_MAX_MS`.
+ */
+const STALE_QUIET_MS = 50;
+const STALE_MAX_MS = 1_000;
+
+/**
+ * The terminal channel. Answers in process (`prompt`), so it works in wait mode.
+ *
+ * Input belongs to the request on screen. A line typed while no request is shown (after a prompt was cancelled by
+ * expiry or a decision elsewhere, or between prompts) is never applied to any request: what the stream buffered while
+ * no request was shown is dropped when the next prompt starts, before the request appears: everything the stream holds,
+ * then whatever the terminal delivers until it has been quiet for 50 ms (at most 1 s), with a note when anything was
+ * dropped. Residual: keystrokes a machine under extreme load delivers more than that later still count as typed for
+ * the request on screen, which by then is shown. Between prompts a stream
+ * the channel resumed is paused, so an open stdin never keeps the process alive; the channel never changes the
+ * stream's ref state. Type-ahead within one request (an answer, then its reason) is kept.
+ *
+ * stdin may be shared with the host: the channel leaves a stream the host had flowing as it was, and never refs or
+ * unrefs it, so a host that creates readline before or after a prompt keeps working. While a request is on screen
+ * every line goes to the prompt, so a host must not read stdin at the same time (pass a dedicated `input` if it must).
+ *
+ * Closing stdin (EOF) ends the prompt only and is not a decision (`hitl.channel_closed`): the approval stays pending
+ * and the wait ends on the store's outcome, a decision from elsewhere or, with no other path, expiry. An unfinished
+ * line before EOF is never an answer. In TypeScript a closed stream stays closed (Node cannot read it again), so a
+ * later prompt on it ends at once the same way; Python reads again at the next prompt.
+ */
+/**
+ * The prompt state of one input stream, shared by every terminal channel reading it (zero-config makes one channel
+ * per Gate): one queue, one request on screen, one listener, so only one prompt per stream is ever shown and one
+ * line answers one request.
+ */
+class StreamPrompts {
+  /** Prompts run one at a time on a stream: parallel tool calls and several channels queue instead of interleaving. */
+  queue: Promise<unknown> = Promise.resolve();
+  // The request on screen: 0 when none. Every line is bound to the request that was on screen when it arrived.
+  private generation = 0;
+  private shown = 0;
+  private readonly lines: string[] = [];
+  private waiter: ((line: string | null) => void) | undefined;
+  private partial = "";
+  private ended = false;
+  private attached = false;
+  // The flowing state found when this prompt started, restored when it ends (a stream the host had flowing stays
+  // flowing; one nobody had read is left unread, not explicitly paused).
+  private found: boolean | null = null;
+  // Lines dropped since the last prompt started, and when data last arrived (for the until-quiet drain).
+  private dropped = 0;
+  private lastData = 0;
+  private readonly decoder = new StringDecoder("utf8");
+
+  private readonly input: Readable;
+
+  // A plain field, not a parameter property: this module also runs under Node's type stripping.
+  constructor(input: Readable) {
+    this.input = input;
+  }
+
+  private deliver(line: string): void {
+    if (this.shown === 0) {
+      this.dropped++; // typed while no request was on screen: never applied to any request
+      return;
+    }
+    if (this.waiter) {
+      const w = this.waiter;
+      this.waiter = undefined;
+      w(line);
+    } else this.lines.push(line);
+  }
+
+  private attach(): void {
+    if (this.attached) return;
+    this.attached = true;
+    this.input.on("data", (chunk: Buffer | string) => {
+      this.lastData = Date.now();
+      this.partial += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+      for (let i = this.partial.indexOf("\n"); i >= 0; i = this.partial.indexOf("\n")) {
+        const line = this.partial.slice(0, i).replace(/\r$/, "");
+        this.partial = this.partial.slice(i + 1);
+        this.deliver(line);
+      }
+    });
+    this.input.on("end", () => {
+      this.ended = true;
+      // An unfinished line (no newline before EOF) is never an answer.
+      this.partial = "";
+      const w = this.waiter;
+      this.waiter = undefined;
+      w?.(null);
+    });
+  }
+
+  /** Show a new request: whatever was typed before it is dropped, then input is bound to this request. */
+  async begin(output: Writable): Promise<void> {
+    this.found = this.input.readableFlowing;
+    this.attach();
+    this.dropped = 0;
+    // Discard what was buffered while no request was on screen: what the stream holds now, then whatever the terminal
+    // delivers until it has been quiet. read() hands each chunk to the data listener, which drops it.
+    while (this.input.read() !== null) {
+      // dropped: no request on screen
+    }
+    this.input.resume();
+    const start = Date.now();
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 10));
+      const now = Date.now();
+      if (now - Math.max(start, this.lastData) >= STALE_QUIET_MS || now - start >= STALE_MAX_MS) break;
+    }
+    if (this.partial !== "") this.dropped++;
+    if (this.dropped > 0) output.write("\n(Input typed before this request appeared was discarded.)\n");
+    this.dropped = 0;
+    this.partial = "";
+    this.lines.length = 0;
+    this.shown = ++this.generation;
+  }
+
+  /**
+   * No request on screen: drop input from now on. The channel never changes the stream's ref state; it restores the
+   * flowing state it found (pausing a stream it resumed, so an open stdin never keeps the process alive).
+   */
+  idle(): void {
+    this.shown = 0;
+    this.lines.length = 0;
+    this.partial = "";
+    if (this.found === true) return;
+    this.input.pause();
+    if (this.found === null) {
+      // Nobody had read this stream: leave it as unread (a host's later data listener starts it), not paused.
+      const state = (this.input as { _readableState?: { flowing: boolean | null } })._readableState;
+      if (state) state.flowing = null;
+    }
+  }
+
+  async question(output: Writable, text: string, signal: AbortSignal): Promise<string> {
+    output.write(text);
+    if (signal.aborted) throw signal.reason;
+    const queued = this.lines.shift();
+    if (queued !== undefined) return queued;
+    if (this.ended) throw new HitlError("hitl.channel_closed", "The terminal closed before an answer was given");
+    let onAbort: (() => void) | undefined;
+    try {
+      const line = await new Promise<string | null>((resolve, reject) => {
+        this.waiter = resolve;
+        onAbort = () => {
+          this.waiter = undefined;
+          reject(signal.reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      if (line === null) throw new HitlError("hitl.channel_closed", "The terminal closed before an answer was given");
+      return line;
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+const streams = new WeakMap<Readable, StreamPrompts>();
+const promptsFor = (input: Readable): StreamPrompts => {
+  let p = streams.get(input);
+  if (!p) {
+    p = new StreamPrompts(input);
+    streams.set(input, p);
+  }
+  return p;
+};
+
 export function terminal(options: TerminalChannelOptions = {}): Channel {
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   const identity = options.identity ?? defaultIdentity();
   const editor = options.editor ?? openEditor;
-  let queue: Promise<unknown> = Promise.resolve();
-  // Prompts in flight or queued. Between prompts the input is paused, so an open stdin never keeps the process alive.
-  let active = 0;
-  // One reader per channel: lines typed ahead are buffered, never dropped between questions.
-  let lines: AsyncIterator<string> | undefined;
+  const question = (text: string, signal: AbortSignal) => promptsFor(input).question(output, text, signal);
+
   return {
     name: "terminal",
     async prompt(request, signal) {
@@ -93,40 +258,24 @@ export function terminal(options: TerminalChannelOptions = {}): Channel {
           "hitl.channel_failed",
           "The terminal channel needs an interactive terminal (stdin is not a TTY)",
         );
-      // One prompt at a time: parallel tool calls queue instead of interleaving on one terminal.
-      active++;
-      const run = queue.then(() => ask(request, signal));
-      const done = run.finally(() => {
-        if (--active === 0) input.pause();
+      // One prompt at a time per input stream, across every channel that reads it.
+      const shared = promptsFor(input);
+      const run = shared.queue.then(async () => {
+        if (signal.aborted) throw signal.reason;
+        await shared.begin(output);
+        try {
+          return await ask(request, signal);
+        } catch (e) {
+          if (signal.aborted) output.write("\n(This request is no longer pending; the prompt is closed.)\n");
+          throw e;
+        } finally {
+          shared.idle();
+        }
       });
-      queue = done.catch(() => undefined);
-      return done;
+      shared.queue = run.catch(() => undefined);
+      return run;
     },
   };
-
-  function reader(): AsyncIterator<string> {
-    lines ??= createInterface({ input, terminal: false })[Symbol.asyncIterator]();
-    return lines;
-  }
-
-  async function question(text: string, signal: AbortSignal): Promise<string> {
-    output.write(text);
-    if (signal.aborted) throw signal.reason;
-    let onAbort: (() => void) | undefined;
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-    try {
-      const next = reader().next();
-      input.resume();
-      const r = await Promise.race([next, aborted]);
-      if (r.done) throw new HitlError("hitl.channel_failed", "The terminal closed before an answer was given");
-      return r.value;
-    } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
-    }
-  }
 
   async function ask(request: ApprovalRequest, signal: AbortSignal): Promise<ReviewInput | null> {
     output.write(`\n${renderRequest(request)}\n`);

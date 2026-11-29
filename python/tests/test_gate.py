@@ -862,3 +862,28 @@ async def test_a_waiter_consumes_after_the_respond_receipts_land() -> None:
         "decision",
         "executed",
     ], kinds
+
+
+async def test_an_error_while_waiting_for_the_decision_propagates_unchanged() -> None:
+    """Waiting for the outcome next to a prompt fails: that error is the caller's, never an approver failure that
+    denies the request."""
+
+    class Asking:
+        name = "inbox"
+
+        async def prompt(self, request: object) -> None:
+            await asyncio.Event().wait()  # a person who never answers
+
+    class Broken(RuntimeError):
+        pass
+
+    gate, _ = gate_with(REFUNDS, channels=[Asking()])
+
+    async def wait_fails(env: object, approval_id: str) -> hitl.Approval:
+        raise Broken("watch failed")
+
+    gate._approvals.wait_for_decision = wait_fails  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    with pytest.raises(Broken):
+        await asyncio.wait_for(gate.authorize(ACTION), 5)
+    pending = [a async for a in gate.pending()]
+    assert [a.status for a in pending] == ["pending"]  # not denied as hitl.no_approver

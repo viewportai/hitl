@@ -499,11 +499,13 @@ class _DurableAdapter:
     async def _authorize(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
         key = step.get("key")
         adapter = step.get("adapter")
+        bind = step.get("bind")
         a = await g.authorize(
             step["action"],
             wait=False,
             execution_key=key if isinstance(key, str) else None,
             adapter=adapter if isinstance(adapter, str) else None,
+            bind_execution_key=bind if isinstance(bind, str) else None,
         )
         out: Doc = {"status": a.status, "consumed": a.consumed}
         if a.code:
@@ -522,10 +524,31 @@ class _DurableAdapter:
                 str(step["key"]),
                 ok=step.get("ok") is True,
                 error_type=step["error_type"] if isinstance(step.get("error_type"), str) else None,
+                tenant=step["tenant"] if isinstance(step.get("tenant"), str) else None,
             )
             return self._done({"changed": s.changed})
         except hitl.HitlError as e:
             return self._done({"error": e.code})
+
+    async def _consume(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
+        aid = str(self.outcomes[step["approval_from"]].get("approval_id"))
+        tenant = step.get("tenant")
+        try:
+            a = await g.consume(aid, execution_key=str(step["key"]), tenant=tenant if isinstance(tenant, str) else None)
+        except hitl.HitlError as e:
+            return self._done({"error": e.code})
+        out: Doc = {"status": a.status, "consumed": a.consumed}
+        if a.code:
+            out["code"] = a.code
+        return self._done(out)
+
+    async def _execution(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
+        tenant = step.get("tenant")
+        e = await g.execution(str(step["key"]), tenant=tenant if isinstance(tenant, str) else None)
+        out: Doc = {"found": e is not None}
+        if e is not None:
+            out["settled"] = e.settled_at is not None
+        return self._done(out)
 
     async def _sweep(self, g: hitl.Gate, step: Mapping[str, Any]) -> Doc:
         return self._done({"count": await g.sweep()})
@@ -535,6 +558,8 @@ class _DurableAdapter:
         return {
             "advance": self._advance,
             "authorize": self._authorize,
+            "consume": self._consume,
+            "execution": self._execution,
             "respond": self._respond,
             "settle": self._settle,
             "sweep": self._sweep,

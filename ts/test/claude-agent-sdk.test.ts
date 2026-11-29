@@ -113,21 +113,30 @@ function refundServer(gate: Parameters<typeof tools>[0]) {
 }
 
 describe("claude-agent-sdk hooks", () => {
-  it("builds PreToolUse with an anchored matcher from `only`, a timeout and onFailure block", () => {
+  it("builds PreToolUse with no SDK matcher (it filters `only` itself), a timeout and onFailure block", () => {
     const { gate } = setup();
     const h = hooks(gate, { only: "mcp__payments__*" });
     // The finance approver waits up to 4h: the hook outlives it by 30 s.
-    expect(h.PreToolUse?.[0]).toMatchObject({
-      matcher: "^(?:mcp__payments__.*)$",
-      timeout: 14_430,
-      onFailure: "block",
-    });
+    expect(h.PreToolUse?.[0]).toMatchObject({ timeout: 14_430, onFailure: "block" });
+    expect(h.PreToolUse?.[0]?.matcher).toBeUndefined();
     expect(hooks(gate, { timeout: 60 }).PreToolUse?.[0]?.timeout).toBe(60);
     expect(defaultHookTimeoutS(new Gate({ x: "ask" }, { defaultTimeout: "10m" }))).toBe(630);
     expect(defaultHookTimeoutS(new Gate({ policyResolver: () => ({}) }))).toBe(3630);
-    expect(h.PostToolUse?.[0]?.matcher).toBe("^(?:mcp__payments__.*)$");
-    expect(new RegExp(h.PreToolUse?.[0]?.matcher as string).test("mcp__payments__issue_refund")).toBe(true);
-    expect(new RegExp(h.PreToolUse?.[0]?.matcher as string).test("mcp__payments_x")).toBe(false);
+    expect(h.PostToolUse?.[0]?.matcher).toBeUndefined();
+  });
+
+  it("gates every name core's glob matches or cannot decide, including ones a regex matcher would miss", async () => {
+    const { gate } = setup();
+    const h = hooks(gate, { only: ["fs/*", "mcp__db__*"] });
+    for (const [i, name] of [
+      "x/../fs/write_file",
+      "./fs/write",
+      "fs//write",
+      "fs/write\nx",
+      "mcp__db__drop\nx",
+    ].entries())
+      expect(await pre(h, preInput(name, {}, `g${i}`)), name).toMatchObject({ permissionDecision: "deny" });
+    expect(await pre(h, preInput("Read", { file_path: "/a" }, "r1"))).toEqual({});
   });
 
   it("leaves tools outside `only` to Claude's own permissions", async () => {
@@ -474,5 +483,15 @@ describe("claude-agent-sdk bound servers", () => {
     expect(ran).toEqual([]);
     expect(await wrapped.handler(args as never, {})).toMatchObject({ content: [{ text: "Refunded 20" }] });
     expect(ran).toEqual([args]);
+  });
+});
+
+describe("claude-agent-sdk only filter", () => {
+  it("gates a tool whose name the only glob cannot decide (fail closed)", async () => {
+    const { gate } = setup();
+    const h = hooks(gate, { only: "/tools/**" });
+    // "/../tools/x" climbs above the root: the glob cannot decide, so the call is gated (and denied by the policy).
+    expect(await pre(h, preInput("/../tools/x", {}, "t1"))).toMatchObject({ permissionDecision: "deny" });
+    expect(await pre(h, preInput("Read", { file_path: "/a" }, "t2"))).toEqual({});
   });
 });

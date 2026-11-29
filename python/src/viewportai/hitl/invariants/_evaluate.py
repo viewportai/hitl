@@ -160,7 +160,10 @@ def _check_one(inv: CompiledInvariant, action: Action, guarded: EventDoc, facts:
             return r("violated", f"{p.guarded} resolves nothing on this action")
 
     def correlates(e: EventDoc) -> bool:
-        if inv.target is None or inv.target.test(e) != "pass":
+        # Unknown never produces an allow: an event that might match satisfies no ``after``, and counts for
+        # ``not_after``.
+        t = inv.target.test(e) if inv.target is not None else "fail"
+        if (t == "fail") if inv.kind == "not_after" else (t != "pass"):
             return False
         for p, w in zip(inv.same, want, strict=True):
             v = resolve_path(e, p.other)
@@ -175,6 +178,12 @@ def _check_one(inv: CompiledInvariant, action: Action, guarded: EventDoc, facts:
 
 
 _CALL_ID: Final = "$.call_id"
+
+
+def _consumes(each: str, *, strict: bool) -> bool:
+    """Does a call consume an id-less approval? For ``after`` a call that might be this tool does; for ``not_after``
+    only a surely matching one."""
+    return each != "fail" if strict else each == "pass"
 
 
 def _is_call_pair(p: SamePair) -> bool:
@@ -214,10 +223,15 @@ def _approval_by_call(
         own["status"] = facts.self_status
         events.append(own)
 
+    # Unknown never produces an allow: for ``after`` an approval must surely match and a call that might be this tool
+    # consumes one; for ``not_after`` an approval that might match counts and only a surely matching call consumes one.
+    strict = inv.kind != "not_after"
+
     def candidate(e: EventDoc) -> bool:
         if e.get("type") != "approval" or e.get("tool_name") != action.tool:
             return False
-        if inv.target is None or inv.target.test(e) != "pass":
+        t = inv.target.test(e) if inv.target is not None else "fail"
+        if (t != "pass") if strict else (t == "fail"):
             return False
         for p, w in zip(rest, want, strict=True):
             v = resolve_path(e, p.other)
@@ -238,7 +252,7 @@ def _approval_by_call(
         elif (
             e.get("type") == "tool_call"
             and e.get("tool_name") == action.tool
-            and (inv.each.test(e) if inv.each is not None else "fail") != "fail"
+            and _consumes(inv.each.test(e) if inv.each is not None else "fail", strict=strict)
             and not by_id(e.get("call_id"), e.get("id"))
             and open_
         ):

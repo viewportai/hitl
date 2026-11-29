@@ -259,6 +259,10 @@ class Approval(Wire):
     """Discriminator used instead of ``call_id`` (caller key in suspend mode, random nonce in wait mode)."""
     superseded_by: str | None = None
     """Set when ``use_by`` passed unused and the action was asked again: the id of the newer approval."""
+    bound_execution_key: str | None = None
+    """The only execution key that may consume this approval (``bind_execution_key``); absent when unbound."""
+
+    _omit_none: ClassVar[frozenset[str]] = frozenset({"bound_execution_key"})
 
     @property
     def target_digest(self) -> str:

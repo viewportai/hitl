@@ -1,0 +1,53 @@
+name: core-main
+# hitl's full `make check` against the current main of viewportai/core, so a core change that breaks hitl is seen
+# within a day even when hitl itself did not change. Same side-by-side layout as ci.yml.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [core-main-updated]
+permissions:
+  contents: read
+concurrency:
+  group: core-main
+  cancel-in-progress: true
+env:
+  VIEWPORT_HITL_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/hitl_test
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: 22, python: "3.11" }
+          - { node: 24, python: "3.14" }
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hitl_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: hitl }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: viewportai/core, ref: main, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", persist-credentials: false }
+      - run: git -C core log -1 --format='core main at %H (%cd)'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with: { package_json_file: hitl/package.json }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: "${{ matrix.node }}", cache: pnpm, cache-dependency-path: hitl/pnpm-lock.yaml }
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with: { python-version: "${{ matrix.python }}", cache-dependency-glob: hitl/python/uv.lock }
+      - run: make setup-ts build-ts
+        working-directory: core
+      - run: make setup check
+        working-directory: hitl

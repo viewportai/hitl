@@ -22,7 +22,16 @@ import { sleepOn } from "../util.js";
 import type { Approvals } from "./approvals.js";
 import type { CallOptions, GateContext } from "./context.js";
 import type { Evaluation } from "./evaluation.js";
-import { type Env, errorType, type Frozen, MAX_CAS_RETRIES, StoreFailure } from "./internals.js";
+import {
+  badKey,
+  callerKey,
+  type Env,
+  errorType,
+  type Frozen,
+  MAX_CAS_RETRIES,
+  StoreFailure,
+  storedKey,
+} from "./internals.js";
 import { actionFields, approvalEntry, decisionEntry } from "./receipts.js";
 
 export class Executions {
@@ -62,7 +71,8 @@ export class Executions {
     options: { by: string; tenant?: string | null; scopes?: readonly string[] },
   ): Promise<number> {
     const env = this.ctx.env();
-    const exec = await env.store.getExecution(executionKey);
+    const stored = storedKey(executionKey, options.tenant ?? null);
+    const exec = await env.store.getExecution(stored);
     if (exec && (exec.action.tenant ?? null) !== (options.tenant ?? null))
       throw new HitlError("hitl.unknown_execution", `No execution ${executionKey}`);
     const scopes = options.scopes ?? exec?.history?.scopes;
@@ -81,7 +91,7 @@ export class Executions {
       throw new HitlError("hitl.store_unsupported", `store "${env.store.name}" cannot update history`);
     let changed = 0;
     for (const scope of scopes) {
-      const id = `wal:${executionKey}:${scope}`;
+      const id = `wal:${stored}:${scope}`;
       const entry = (await env.store.readHistory(scope)).find((e) => e.id === id);
       if (entry?.event.pending !== true) continue;
       const { pending: _p, ...event } = entry.event;
@@ -127,6 +137,17 @@ export class Executions {
         approval,
       );
     }
+    // A bound approval is consumed only under its execution key.
+    const bound = approval.bound_execution_key;
+    if (typeof bound === "string" && callerKey(options.executionKey ?? "") !== bound) {
+      return this.evaluation.refuse(
+        action,
+        decisionOf(),
+        "hitl.execution_key_mismatch",
+        "This approval can only be used under the execution key it was bound to",
+        approval,
+      );
+    }
     if (approval.use_by !== null && now > Date.parse(approval.use_by)) {
       if (depth > 2)
         return this.evaluation.refuse(
@@ -143,7 +164,10 @@ export class Executions {
         frozen,
         this.evaluation.evaluateWith(env, action, await this.evaluation.facts(env, action, frozen), options),
         `${approval.idempotency_key}~${approval.id}`,
-        options,
+        // The re-asked approval keeps the binding of the one it replaces.
+        typeof approval.bound_execution_key === "string"
+          ? { ...options, bindExecutionKey: approval.bound_execution_key }
+          : options,
         await this.ctx.redaction.keyFor(env.store, action.tenant),
       );
       const created = await this.ctx.io(() => env.store.createOrGet(fresh));
@@ -276,7 +300,8 @@ export class Executions {
   }
 
   /** CAS `consumed_at` (and the execution key that used it). Null when another execution already used it. */
-  private async markUsed(env: Env, approval: Approval, key: string): Promise<Approval | null> {
+  private async markUsed(env: Env, approval: Approval, stored: string): Promise<Approval | null> {
+    const key = callerKey(stored);
     let current = approval;
     for (let i = 0; i < MAX_CAS_RETRIES; i++) {
       if (current.consumed_at !== null) return current.execution_key === key ? current : null;
@@ -344,7 +369,7 @@ export class Executions {
               id: `wal:${execution.key}:${scope}`,
               scope,
               at: env.clock.now(),
-              event: { ...h.event, pending: true, execution_key: execution.key },
+              event: { ...h.event, pending: true, execution_key: callerKey(execution.key) },
             },
             {
               now: env.clock.now(),
@@ -646,8 +671,8 @@ export class Executions {
    * Extend a derived key's lease while its owner still holds it: compare-and-set on the owner. Returns false when
    * the lease was lost (taken over, settled or unknown).
    */
-  async renew(key: string, options: { owner: string }): Promise<boolean> {
-    return this.renewFor(this.ctx.env(), key, options.owner);
+  async renew(key: string, options: { owner: string; tenant?: string | null }): Promise<boolean> {
+    return this.renewFor(this.ctx.env(), storedKey(key, options.tenant ?? null), options.owner);
   }
 
   private async renewFor(env: Env, key: string, owner: string): Promise<boolean> {
@@ -744,7 +769,7 @@ export class Executions {
       approval,
       message: "",
       consumed: true,
-      executionKey: execution.key,
+      executionKey: callerKey(execution.key),
       ...(execution.reentrant !== true && execution.owner !== undefined
         ? {
             renew: () => this.renewFor(env, execution.key, execution.owner as string),
@@ -752,12 +777,16 @@ export class Executions {
           }
         : {}),
       settle: async (ok, error) => {
-        await this.settle(execution.key, {
-          tenant: execution.action.tenant ?? null,
-          ...(execution.reentrant !== true && execution.owner !== undefined ? { owner: execution.owner } : {}),
-          ok,
-          ...(!ok && error !== undefined ? { errorType: errorType(error) } : {}),
-        });
+        await this.settleAs(
+          execution.key,
+          {
+            tenant: execution.action.tenant ?? null,
+            ...(execution.reentrant !== true && execution.owner !== undefined ? { owner: execution.owner } : {}),
+            ok,
+            ...(!ok && error !== undefined ? { errorType: errorType(error) } : {}),
+          },
+          false,
+        );
       },
     });
   }
@@ -771,7 +800,8 @@ export class Executions {
     key: string,
     outcome: { ok: boolean; errorType?: string; tenant?: string | null; owner?: string },
   ): Promise<{ execution: Execution; changed: boolean; reason?: string }> {
-    return this.settleAs(key, outcome, false);
+    const r = await this.settleAs(storedKey(key, outcome.tenant ?? null), outcome, false);
+    return { ...r, execution: { ...r.execution, key: callerKey(r.execution.key) } };
   }
 
   /**
@@ -800,7 +830,7 @@ export class Executions {
     const lost = (execution: Execution) => {
       this.ctx.reportError(
         new HitlError("hitl.execution_lost", `This process no longer holds execution ${key}; its settle is refused`, {
-          details: { execution_key: key },
+          details: { execution_key: callerKey(key) },
         }),
       );
       return { execution, changed: false, reason: "hitl.execution_lost" };
@@ -870,7 +900,7 @@ export class Executions {
       action,
       ...(tenant !== undefined ? { tenant } : {}),
       ...(exec.approval_id ? { approval_id: exec.approval_id } : {}),
-      execution_key: exec.key,
+      execution_key: callerKey(exec.key),
       ok,
       ...(!ok && errorTypeName !== undefined ? { error_type: errorTypeName } : {}),
     };
@@ -968,5 +998,21 @@ export class Executions {
       });
     }
     return this.consume(env, approval, action, frozen, options, started, depth);
+  }
+
+  /**
+   * Read an execution record by key, tenant-checked: another tenant's record reads as null. The idempotent-verify
+   * path after settle (a retry or a reconcile asking how a key ended).
+   */
+  async execution(key: string, options: { tenant?: string | null } = {}): Promise<Execution | null> {
+    const tenant = options.tenant ?? this.ctx.options.tenant ?? null;
+    if (badKey(key)) return null;
+    let exec: Execution | null;
+    try {
+      exec = await (await this.ctx.envFor(tenant)).store.getExecution(storedKey(key, tenant));
+    } catch (e) {
+      throw new HitlError("hitl.store_unavailable", "The execution store is unavailable", { cause: e });
+    }
+    return exec && (exec.action.tenant ?? null) === tenant ? { ...exec, key: callerKey(exec.key) } : null;
   }
 }

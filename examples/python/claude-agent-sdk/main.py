@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from typing import Any
 
 from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, tool
@@ -126,10 +125,9 @@ async def main() -> None:
     assert small["hookSpecificOutput"]["permissionDecision"] == "allow"
     assert len(desk.requests) == 1
 
-    # Tools outside `only` are left to Claude: the hook is not even registered for them.
-    matcher = options.hooks["PreToolUse"][0].matcher
-    assert matcher is not None
-    assert not re.match(matcher, "Bash")
+    # Tools outside `only` are left to Claude: the hook returns no decision for them.
+    bash = {**call("toolu_03", {}), "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    assert await pre_tool_use(bash, "toolu_03", {"signal": None}) == {}
 
     print("claude-agent-sdk: ok")
 

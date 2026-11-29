@@ -46,6 +46,48 @@ default) is evaluated on its own and the more restrictive outcome wins, overlay 
 A mapping whose values are all bare effects is shorthand: `rules: { "lookup_*": allow, issue_refund: ask }` is one
 rule per entry, with the pattern as its id.
 
+### Conditions
+
+`when` and `unless` are Viewport matchers. An object whose keys are all operators (`gt`, `regex`, `any_of`...) applies
+those operators; any other object is a field pattern, matching each key as a field of the value. A key that is a
+comparison or equality word from another language (`greater`, `less_than`, `eq`, `ne`, `matches`, `like` and similar)
+with a scalar or list value would compare the field to an object and never decide, so it is a load error
+(`unknown_operator`, with the file, line, path and the operator to use). A field really named like that is matched
+with `{ fields: { greater: 5 } }`, which is not checked. Ordinary field names such as `max`, `min` or `in` are never
+rejected: they stay indeterminate when misused, and the reason suggests the operator (`{ in: [...] }` on a string:
+"did you mean any_of?").
+
+**A real field named like an operator.** The error says how: `use fields: { above: ... } if this is a real field`.
+`{ fields: { above: 5 } }` matches a field literally called `above` and is never checked.
+
+**Unknown never produces an allow.** A condition that cannot be decided at run time (a typed operator meets the
+wrong type, a path that climbs above the root, a field pattern applied to a number) is indeterminate:
+
+| Where | `allow` rule | `deny` or `ask` rule |
+|---|---|---|
+| `when` (or the tool pattern) is indeterminate | does not apply | applies |
+| `unless` is indeterminate | does not apply (the exception may hold) | applies (the exception is not established) |
+
+`not` of an indeterminate condition stays indeterminate. A missing field is not indeterminate: it is a plain non-match. So in `allow: read_file,
+unless: { args: { path: { glob: "/home/me/.ssh/**" } } }` a call without `path` is allowed (the exception does not
+hold), while a `path` that is a number or an object is indeterminate (not allowed). When the field must be present,
+require it in `when`: `when: { args: { path: { exists: true } } }`.
+
+Path globs. A `glob` pattern containing `/` matches the path after lexical normalization, as in Viewport core: `//`
+and `./` collapse and `..` resolves inside the path, so `/tmp/a/../b` matches `/tmp/**` and `/tmp/../etc/passwd`
+does not. A `..` that would climb above the root, or a NUL byte, makes the condition indeterminate (an allow rule does
+not apply; a deny or ask rule does), and a pattern that itself contains a `..` segment is a load error
+(`glob_invalid`). The rules are core's matcher semantics; HITL applies them through its tri-state. Limits to keep in
+mind:
+
+- Case-sensitive. On a case-insensitive filesystem (APFS and NTFS by default) `/ETC/passwd` names the same file as
+  `/etc/passwd` but does not match `/etc/**`.
+- No symlink resolution. On macOS `/etc` is a link to `/private/etc`; a policy sees only the path the agent passed.
+- Relative paths are matched as written (`../secret` against `/tmp/**` simply does not match).
+- `/etc/**` matches paths under `/etc`, not `/etc` itself: write `any_of: [{ equals: /etc }, { glob: "/etc/**" }]`.
+- Deny rules should cover every form that names the protected files (case variants, symlinked aliases such as
+  `/private/etc`), and a tool that opens files should resolve the real path and check it again.
+
 ## Approver
 
 | Key | Type | Meaning |

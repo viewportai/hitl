@@ -42,7 +42,8 @@ Only a key you pass is re-entrant. Without one, the gate generates a key, and ad
 its holder runs (`executionLease`, default 5 minutes on the gate's clock) another consume of the same call is refused
 with `hitl.execution_in_progress` (`retryable`), and after the lease the next consume takes it over exactly once. A
 replay after it settled is refused (`hitl.already_used`). Durable hosts pass an explicit execution key; adapters'
-derived keys are crash-safe only after the lease. Execution keys are tenant-scoped.
+derived keys are crash-safe only after the lease. Execution keys are tenant-scoped: two tenants may use the same
+key without colliding, and `settle`, `consume` and `execution` take the plain key with the tenant.
 
 While a granted effect runs, its holder renews the lease every third of `executionLease` (`gate.wrap` and every
 adapter wrapper do this; host code calls `authorization.keepAlive()` or `renew()`), so a long effect is never taken
@@ -52,6 +53,30 @@ the gate returned (`succeeded()` / `failed()`, which carry its owner); `gate.set
 pass yourself are settled by key, from any process. `sweep()` re-checks the lease when it writes, so a takeover
 between its scan and its write is never recorded unsettled. `Authorization.execution_key` / `executionKey` is the key in use: effects that can
 run twice across a crash should key their own idempotency on it.
+
+## Consume by approval id
+
+A gateway that verifies and runs the action later, in another request or process, has the approval id, not the
+original call. `gate.consume(approval_id, execution_key="msg-1", tenant="t1")` /
+`gate.consume(approvalId, { executionKey: "msg-1", tenant: "t1" })` loads the approval (another tenant's id is
+`hitl.not_found`), requires it to be approved, re-evaluates the current policy with fresh facts on the approved args
+(the edited ones, if edited), reserves limits and records the execution under the key. It is re-entrant like any
+consume: the same key and approval return the same grant, another key on a consumed approval is `hitl.already_used`.
+When the stored args were redacted, pass `args` (they must digest to the approved ones; otherwise
+`hitl.args_required`).
+
+**Bound keys.** To allow exactly one execution key, bind it when the request is created:
+`authorize(..., bind_execution_key="th:c1")` / `bindExecutionKey`, or `execution_key="call_id"` / `executionKey:
+"call_id"` to derive the key from the action's call id and bind the approval to it. The derived key is
+`callid:<tenant>:<adapter>:<scope>:<call_id>` (`-` for an absent part); call ids come from the client, so like other
+derived keys it is leased (a second consume while the first holds it is `hitl.execution_in_progress`), not
+re-entrant. A consume with any other key, or
+without one, is refused with `hitl.execution_key_mismatch`.
+
+**Reading an execution.** A settled key is never granted again (`hitl.already_used`). To answer a retry or a
+reconcile the same way after settle, read the record: `gate.execution(key, tenant=)` / `gate.execution(key, {
+tenant })` returns it (with `approval_id`, `settled_at` and the outcome), or none for an unknown key or another
+tenant's.
 
 ## Settle
 

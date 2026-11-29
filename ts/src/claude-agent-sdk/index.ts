@@ -169,34 +169,20 @@ function takeTicket(state: State, tool: string, args: unknown, session?: string)
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Glob (`*`, `?`, `[...]`) to an anchored regular expression, for the SDK matcher. */
-function globToRegex(glob: string): string {
-  let out = "";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i] as string;
-    if (c === "*") out += ".*";
-    else if (c === "?") out += ".";
-    else if (c === "[") {
-      const end = glob.indexOf("]", i + 1);
-      if (end < 0) out += "\\[";
-      else {
-        const body = glob.slice(i + 1, end).replace(/\\/g, "\\\\");
-        out += `[${body.startsWith("!") ? `^${body.slice(1)}` : body}]`;
-        i = end;
-      }
-    } else out += /[.+^${}()|\\/]/.test(c) ? `\\${c}` : c;
-  }
-  return out;
-}
-
+/**
+ * The `only` filter. The hooks register with no SDK matcher (every tool call reaches them; the SDK treats an absent
+ * matcher as all tools) and filter here with core's glob: a regex for the SDK could never be an exact superset of
+ * core's glob (path normalization of `..`, `.` and `//`, `*` across newlines), and a narrower one would let a call
+ * skip the hook and run ungated.
+ */
 function onlyFilter(only: HooksOptions["only"]): { matcher?: string; test: (name: string) => boolean } {
   if (only === undefined) return { test: () => true };
   const globs = typeof only === "string" ? [only] : [...only];
-  if (globs.length === 0) return { matcher: "^$", test: () => false };
+  if (globs.length === 0) return { test: () => false };
   const matchers = globs.map((g) => compileMatcher({ glob: g }));
   return {
-    matcher: `^(?:${globs.map(globToRegex).join("|")})$`,
-    test: (name) => matchers.some((m) => m.match(name).status === "pass"),
+    // An undecidable name (a path-like name with "..", a NUL) is gated: unknown never leaves a tool ungated.
+    test: (name) => matchers.some((m) => m.match(name).status !== "fail"),
   };
 }
 

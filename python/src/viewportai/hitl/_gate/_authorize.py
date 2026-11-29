@@ -3,6 +3,7 @@ through Evaluation, creates and solicits approvals through Approvals, and consum
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -40,9 +41,13 @@ from ._support import (
     ReceiptFailure,
     StoreFailure,
     about_call,
+    bad_key,
     error_type_of,
+    stored_key,
     validate_args,
 )
+
+_DIGEST_SUFFIX = re.compile(r":sha256:[0-9a-f]{64}$")
 
 
 class AuthorizeFlow:
@@ -102,6 +107,7 @@ class AuthorizeFlow:
         create: bool = True,
         tool_call_id: str | None = None,
         execution_key: str | None = None,
+        bind_execution_key: str | None = None,
     ) -> Authorization:
         a0 = self._evaluation.normalize_action(action)
         waiting = wait if wait is not None else self._c.mode == "wait"
@@ -119,6 +125,8 @@ class AuthorizeFlow:
             execution_key=execution_key if consume else None,
             explicit_key=consume and execution_key is not None,
             tool_call_id=tool_call_id,
+            bind_execution_key=bind_execution_key,
+            key_from_call_id=execution_key == "call_id",
         )
         try:
             env = await self._c.env_for(a0.tenant)
@@ -191,6 +199,24 @@ class AuthorizeFlow:
                 )
                 return self._evaluation.refuse(a0, d, "hitl.invalid_args", d.reason)
         a0 = a0.model_copy(update={"risk": await self._evaluation.score(env, a0)})
+        # ``execution_key="call_id"``: a key derived from the action's call id, namespaced by tenant, adapter and scope
+        # (``callid:<tenant>:<adapter>:<scope>:<call_id>``, ``-`` for an absent part). Call ids come from the client, so
+        # it is a derived key: leased (one holder at a time), not re-entrant. The approval is bound to it.
+        if opts.key_from_call_id:
+            if a0.call_id is None:
+                d = refusal(digest0, 'execution_key "call_id" needs an action with a call_id', a0.risk or 0)
+                return self._evaluation.refuse(a0, d, "hitl.key_required", d.reason)
+            tenant = a0.tenant if a0.tenant is not None else "-"
+            derived = f"callid:{tenant}:{opts.adapter or '-'}:{opts.scope or '-'}:{a0.call_id}"
+            if opts.consume:
+                opts.execution_key = derived
+            opts.explicit_key = False
+            if opts.bind_execution_key is None:
+                opts.bind_execution_key = derived
+        # A stored idempotency key (``<key>:<action digest>``) passed back as ``key`` finds its approval: the digest
+        # suffix is the gate's, so it is not appended twice.
+        if opts.key is not None:
+            opts.key = _DIGEST_SUFFIX.sub("", opts.key)
         if a0.call_id is not None:
             discriminator: str | None = None
         elif opts.key is not None:
@@ -211,6 +237,11 @@ class AuthorizeFlow:
                 if opts.execution_key is None and opts.adapter is not None and action.call_id is not None:
                     opts.execution_key = f"{opts.adapter}:{opts.scope or '-'}:{action.call_id}:{frozen.digest}"
                 if opts.execution_key is not None:
+                    if bad_key(opts.execution_key):
+                        d = refusal(digest0, "An execution key may not contain U+001F", action.risk or 0)
+                        return self._evaluation.refuse(action, d, "hitl.key_required", d.reason)
+                    # Stored per tenant, so tenants never share an execution key.
+                    opts.execution_key = stored_key(opts.execution_key, action.tenant)
                     existing = await self._c.io(env.store.get_execution(opts.execution_key))
                     if existing is not None:
                         return await self._executions.reenter(env, existing, action, frozen)
@@ -350,3 +381,60 @@ class AuthorizeFlow:
             a = await self._c.io(env.store.get(a.superseded_by))
             i += 1
         return await self._approvals.load(env, a.id) if a is not None else None
+
+    async def consume_by_id(
+        self, approval_id: str, *, execution_key: str, tenant: str | None = None, args: object = None
+    ) -> Authorization:
+        """Consume an approved approval by id, from any process that has the id (not the original call): load it
+        (another tenant's id is not found), require approved, re-evaluate the current policy on the approved args,
+        reserve limits and record the execution under ``execution_key``. Re-entrant like any consume: the same key and
+        approval return the same grant; another key on a consumed approval is ``hitl.already_used``; a bound approval
+        takes only its key."""
+        if not execution_key or bad_key(execution_key):
+            raise HitlError("hitl.key_required", "consume(approval_id) needs an execution_key (without U+001F)")
+        who = tenant if tenant is not None else self._c.tenant
+        env = await self._c.env_for(who)
+        try:
+            approval = await self._approvals.load(env, approval_id)
+        except StoreFailure as e:
+            raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e.__cause__
+        if approval is None or approval.tenant != who:
+            raise HitlError("hitl.not_found", f"No approval {approval_id}")
+        # The stored args are the approved ones unless redaction changed them; then the caller passes them, and the
+        # digest check proves they are the approved args.
+        if approval.granted_args is not None:
+            run_args: object = approval.granted_args
+        elif approval.redacted is True:
+            run_args = args
+        else:
+            run_args = approval.action.args
+        if run_args is None:
+            raise HitlError(
+                "hitl.args_required",
+                "The stored args of this approval are redacted: pass the args to execute (they must digest to the "
+                "approved ones)",
+            )
+        action = approval.action.model_copy(update={"args": run_args})
+        try:
+            frozen = self._evaluation.freeze(env, action, approval.nonce)
+        except ViewportError as e:
+            raise HitlError("hitl.invalid_args", f"Invalid args: {e.message}") from e
+        opts = Opts(
+            wait=False,
+            key=None,
+            adapter=None,
+            scope=None,
+            consume=True,
+            resume=None,
+            trace=None,
+            input_schema=None,
+            execution_key=stored_key(execution_key, who),
+            explicit_key=True,
+        )
+        try:
+            existing = await self._c.io(env.store.get_execution(stored_key(execution_key, who)))
+            if existing is not None:
+                return await self._executions.reenter(env, existing, frozen.action, frozen)
+            return await self._executions.settle_approval(env, approval, frozen.action, frozen, opts, 0)
+        except StoreFailure as e:
+            raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e.__cause__

@@ -126,7 +126,9 @@ export class Policy {
 
   /** The JSONPaths (over the Action document) this policy declares secret for `tool`. */
   secretPaths(tool: string): string[] {
-    return [...new Set(this.secrets.filter((d) => d.toolMatcher.match(tool).passed).flatMap((d) => d.paths))];
+    return [
+      ...new Set(this.secrets.filter((d) => d.toolMatcher.match(tool).status !== "fail").flatMap((d) => d.paths)),
+    ];
   }
 
   /** Pure, synchronous evaluation with the facts given (no IO). */

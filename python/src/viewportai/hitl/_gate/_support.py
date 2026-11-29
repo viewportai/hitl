@@ -238,6 +238,10 @@ class Opts:
     execution_key: str | None = None
     explicit_key: bool = False
     """The host passed ``execution_key`` (a durable identity): re-entrant. Keys the gate derives are leased."""
+    bind_execution_key: str | None = None
+    """Bind the approval this call creates to one execution key (stored as ``bound_execution_key``)."""
+    key_from_call_id: bool = False
+    """``execution_key="call_id"``: the action's call id is the execution key, and the approval is bound to it."""
     tool_call_id: str | None = None
     """The caller's tool call id (never the ambient span): the guarded event id for ``same: $.call_id``."""
     span: SpanLike = NOOP
@@ -283,3 +287,20 @@ def validate_args(schema: Mapping[str, Any], args: object, masked: Masked | None
     if not r.failures:
         return r.message
     return "\n".join(failure_line(replace(f, path=join_path("args", f.path)), masked) for f in r.failures)
+
+
+KEY_SEP: Final = "\u001f"
+"""Execution keys are tenant-scoped: two tenants may use the same key. A tenant's key is stored as
+``<key>\u001f<tenant>`` (U+001F cannot appear in a caller's key); callers always see and pass the plain key."""
+
+
+def stored_key(key: str, tenant: str | None) -> str:
+    return key if tenant is None else f"{key}{KEY_SEP}{tenant}"
+
+
+def caller_key(stored: str) -> str:
+    return stored.split(KEY_SEP, 1)[0]
+
+
+def bad_key(key: str) -> bool:
+    return KEY_SEP in key

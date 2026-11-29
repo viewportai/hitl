@@ -192,6 +192,10 @@
       ],
       "description": "set when use_by passed unused and the action was asked again"
     },
+    "bound_execution_key": {
+      "type": "string",
+      "description": "the only execution key that may consume this approval (bindExecutionKey / bind_execution_key); absent when unbound"
+    },
     "denied_code": {
       "type": "string",
       "description": "system denial code, e.g. hitl.no_approver"

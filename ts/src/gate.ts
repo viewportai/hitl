@@ -231,7 +231,7 @@ export class Gate {
    * Extend a derived key's lease while its owner still holds it: compare-and-set on the owner. Returns false when
    * the lease was lost (taken over, settled or unknown).
    */
-  renew(key: string, options: { owner: string }): Promise<boolean> {
+  renew(key: string, options: { owner: string; tenant?: string | null }): Promise<boolean> {
     return this.#executions.renew(key, options);
   }
 
@@ -245,6 +245,29 @@ export class Gate {
     outcome: { ok: boolean; errorType?: string; tenant?: string | null; owner?: string },
   ): Promise<{ execution: Execution; changed: boolean; reason?: string }> {
     return this.#executions.settle(key, outcome);
+  }
+
+  /**
+   * Consume an approved approval by id, in a process that has the id but not the original call (a gateway's
+   * verify-and-consume). Another tenant's id is `hitl.not_found`. Requires the approval to be approved, re-evaluates
+   * the current policy with fresh facts on the approved args (the edited ones, if edited), reserves limits and records
+   * the execution under `executionKey`. Re-entrant: the same key and approval return the same grant; another key on a
+   * consumed approval is `hitl.already_used`; a bound approval takes only its key (`hitl.execution_key_mismatch`).
+   * When the stored args were redacted, pass `args` (they must digest to the approved ones).
+   */
+  consume(
+    approvalId: string,
+    options: { executionKey: string; tenant?: string | null; args?: unknown },
+  ): Promise<Authorization> {
+    return this.#flow.consumeById(approvalId, options);
+  }
+
+  /**
+   * An execution record by key, tenant-checked (another tenant's record reads as null): how a key ended, for an
+   * idempotent verify after settle (a retry or a reconcile).
+   */
+  execution(key: string, options: { tenant?: string | null } = {}): Promise<Execution | null> {
+    return this.#executions.execution(key, options);
   }
 
   /**

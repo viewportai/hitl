@@ -1,0 +1,14 @@
+name: field patterns whose field names look like operators
+# A real field named like an operator lookalike is matched with `fields` (never checked); ordinary names such as
+# max, min and in stay plain field patterns.
+policy:
+  rules:
+    limited: { allow: set_limit, when: { args: { limits: { max: 5 } } } }
+    named: { allow: compare, when: { args: { fields: { greater: 5 } } } }
+cases:
+  - name: a field called max is a plain field pattern
+    action: { tool: set_limit, args: { limits: { max: 5 } } }
+    expect: { effect: allow, rules: [limited] }
+  - name: fields matches a field literally named greater
+    action: { tool: compare, args: { greater: 5 } }
+    expect: { effect: allow, rules: [named] }

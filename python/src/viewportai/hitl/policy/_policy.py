@@ -233,7 +233,7 @@ class Policy:
         """The JSONPaths (over the Action document) this policy declares secret for ``tool``."""
         out: list[str] = []
         for d in self._merged.secrets:
-            if d.tool_matcher.match(tool).passed:
+            if d.tool_matcher.match(tool).status != "fail":  # unless the tool pattern surely fails
                 out.extend(p for p in d.paths if p not in out)
         return out
 

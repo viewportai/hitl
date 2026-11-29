@@ -124,9 +124,14 @@ export function checkInvariants(
     // A write-ahead entry whose effect has not settled may or may not have happened: it counts for not_after
     // (conservative) but never satisfies an after precondition.
     const seen = inv.kind === "after" ? history.filter((e) => e.pending !== true) : history;
+    // Unknown never produces an allow: an event that might match satisfies no `after`, and counts for `not_after`.
+    const hit = (e: EventDoc) => {
+      const t = inv.target?.test(e) ?? "fail";
+      return inv.kind === "not_after" ? t !== "fail" : t === "pass";
+    };
     const found = [...seen, ...self].some(
       (e) =>
-        inv.target?.test(e) === "pass" &&
+        hit(e) &&
         inv.same.every((p, i) => {
           const v = resolvePath(e, p.other);
           return v !== undefined && deepEqual(v, want[i]);
@@ -178,14 +183,21 @@ function approvalByCall(
       ]
     : [];
   const events = [...history, ...self];
-  const candidate = (e: EventDoc) =>
-    e.type === "approval" &&
-    e.tool_name === action.tool &&
-    inv.target?.test(e) === "pass" &&
-    rest.every((p, i) => {
-      const v = resolvePath(e, p.other);
-      return v !== undefined && deepEqual(v, want[i]);
-    });
+  // Unknown never produces an allow: for `after` an approval must surely match and a call that might be this tool
+  // consumes one; for `not_after` an approval that might match counts and only a surely matching call consumes one.
+  const strict = inv.kind !== "not_after";
+  const candidate = (e: EventDoc) => {
+    const t = inv.target?.test(e) ?? "fail";
+    return (
+      e.type === "approval" &&
+      e.tool_name === action.tool &&
+      (strict ? t === "pass" : t !== "fail") &&
+      rest.every((p, i) => {
+        const v = resolvePath(e, p.other);
+        return v !== undefined && deepEqual(v, want[i]);
+      })
+    );
+  };
   const byId = (callId: unknown, eventId: unknown) =>
     events.some((e) => candidate(e) && correlate(e, callId, eventId) === true);
   if (byId(action.call_id, facts.toolCallId)) return true;
@@ -196,7 +208,7 @@ function approvalByCall(
     else if (
       e.type === "tool_call" &&
       e.tool_name === action.tool &&
-      (inv.each?.test(e) ?? "fail") !== "fail" &&
+      (strict ? (inv.each?.test(e) ?? "fail") !== "fail" : inv.each?.test(e) === "pass") &&
       !byId(e.call_id, e.id)
     )
       open.pop();

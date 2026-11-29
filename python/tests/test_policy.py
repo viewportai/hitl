@@ -114,6 +114,34 @@ def test_merge_rules_digest_and_overlays(tmp_path: Path) -> None:
     assert hitl.Policy.resolve([str(tmp_path / "a.yaml")]).rules[0].id == "r1"
 
 
+def test_operator_names_core_does_not_know_fail_at_load_with_file_line_and_path(tmp_path: Path) -> None:
+    f = tmp_path / "pay.yaml"
+    f.write_text("rules:\n  big:\n    ask: pay\n    when:\n      args:\n        amount: { greater: 5 }\n")
+    with pytest.raises(hitl.PolicyError) as e:
+        hitl.Policy.load(f)
+    [i] = e.value.issues
+    assert (i.path, i.code, i.suggestion, i.file, i.line) == (
+        "rules.big.when.args.amount.greater",
+        "unknown_operator",
+        "gt",
+        str(f),
+        6,
+    )
+
+
+def test_ordinary_field_names_are_left_alone_and_fields_matches_a_field_named_like_an_operator() -> None:
+    p = hitl.Policy.from_object(
+        {
+            "rules": {
+                "a": {"allow": "x", "when": {"args": {"limits": {"max": 5, "min": 1}, "in": "eu"}}},
+                "b": {"allow": "y", "when": {"args": {"fields": {"greater": 5}}}},
+            }
+        }
+    )
+    assert p.evaluate({"tool": "x", "args": {"limits": {"max": 5, "min": 1}, "in": "eu"}}).effect == "allow"
+    assert p.evaluate({"tool": "y", "args": {"greater": 5}}).effect == "allow"
+
+
 def test_yaml_issues_carry_locations() -> None:
     with pytest.raises(hitl.PolicyError) as e:
         hitl.Policy.parse("rules:\n  r:\n    allow: x\n    wehn: {}\n", file="p.yaml")

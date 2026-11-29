@@ -350,6 +350,46 @@ def test_not_after_uses_the_same_correlation_and_other_paths_fail_closed() -> No
     assert _status(both, _send(args={}), [_approval(args={"to": "a"})]) == "violated"
 
 
+def test_an_earlier_event_that_might_match_counts_for_not_after_and_satisfies_no_after() -> None:
+    def typed(kind: str) -> Any:
+        return parse_invariants(
+            [
+                {
+                    "name": "i",
+                    "each": {"tool": "send"},
+                    kind: {"tool": "check", "args": {"score": {"gt": 5}}},
+                    "same": "$.args.to",
+                }
+            ]
+        )
+
+    def event(score: object) -> dict[str, Any]:
+        return {"type": "tool_call", "tool_name": "check", "args": {"to": "a", "score": score}}
+
+    assert _status(typed("not_after"), _send(), [event("9")]) == "violated"
+    assert _status(typed("not_after"), _send(), [event(1)]) == "pass"
+    assert _status(typed("after"), _send(), [event("9")]) == "violated"
+    assert _status(typed("after"), _send(), [event(9)]) == "pass"
+
+
+def test_an_undecidable_tool_name_in_history_counts_for_not_after_and_satisfies_no_after() -> None:
+    def typed(kind: str) -> Any:
+        return parse_invariants([{"name": "i", "each": {"tool": "send"}, kind: {"tool": "fs/secrets/*"}}])
+
+    for name in ("../fs/secrets/read", "fs/secrets/read\u0000"):
+        event = {"type": "tool_call", "tool_name": name}
+        assert _status(typed("not_after"), _send(), [event]) == "violated", name
+        assert _status(typed("after"), _send(), [event]) == "violated", name
+    sure = {"type": "tool_call", "tool_name": "fs/secrets/read"}
+    assert _status(typed("after"), _send(), [sure]) == "pass"
+    assert _status(typed("not_after"), _send(), [{"type": "tool_call", "tool_name": "fs/public/read"}]) == "pass"
+
+
+def test_a_field_pattern_used_as_an_operator_names_the_likely_operator() -> None:
+    p = hitl.Policy.from_object({"rules": {"r": {"ask": "pay", "when": {"args": {"to": {"in": ["evil"]}}}}}})
+    assert "did you mean any_of" in p.evaluate({"tool": "pay", "args": {"to": "evil"}}).reason
+
+
 def test_calls_correlated_by_id_do_not_consume_id_less_approvals() -> None:
     history = [
         _approval(),

@@ -26,3 +26,7 @@ Security fixes land on the latest minor release.
 In scope: both packages (policy engine, gate, approval lifecycle, stores, channels and their signature
 verification, receipts, adapters, CLI) and the schemas in `spec/`. Out of scope: vulnerabilities in the agent
 frameworks themselves, and deployments that disable verification on purpose (for example `trust_resume`).
+
+Path conditions in policies use core's path glob semantics: lexical normalization, `..` above the root or a NUL is
+indeterminate (fails closed), and no symlink resolution. A tool that touches the filesystem should resolve and
+re-check the real path itself; a policy sees the path the agent passed.

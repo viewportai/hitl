@@ -44,3 +44,40 @@ describe("same: $.call_id against approval events (core correlation rule)", () =
     expect(status(inv("after"), send(), history)).toBe("pass");
   });
 });
+
+describe("unknown never produces an allow in invariants", () => {
+  const typed = (kind: "after" | "not_after") =>
+    parseInvariants([
+      { name: "i", each: { tool: "send" }, [kind]: { tool: "check", args: { score: { gt: 5 } } }, same: "$.args.to" },
+    ]);
+  const event = (score: unknown) => ({ type: "tool_call", tool_name: "check", args: { to: "a", score } });
+  it("an earlier event that might match counts for not_after and satisfies no after", () => {
+    expect(status(typed("not_after"), send(), [event("9")])).toBe("violated");
+    expect(status(typed("not_after"), send(), [event(1)])).toBe("pass");
+    expect(status(typed("after"), send(), [event("9")])).toBe("violated");
+    expect(status(typed("after"), send(), [event(9)])).toBe("pass");
+  });
+});
+
+describe("runtime did-you-mean for a field pattern used as an operator", () => {
+  it("names the likely operator in the indeterminate reason", async () => {
+    const { Policy } = await import("../src/policy/policy.js");
+    const p = Policy.fromObject({ rules: { r: { ask: "pay", when: { args: { to: { in: ["evil"] } } } } } });
+    expect(p.evaluate({ tool: "pay", args: { to: "evil" } }).reason).toMatch(/did you mean any_of/);
+  });
+});
+
+describe("invariant tool selectors with an undecidable tool name", () => {
+  const byTool = (kind: "after" | "not_after") =>
+    parseInvariants([{ name: "i", each: { tool: "send" }, [kind]: { tool: "/fs/**" }, same: "$.args.to" }]);
+  const call = (tool_name: string) => ({ type: "tool_call", tool_name, args: { to: "a" } });
+  it("might match: it counts for not_after and satisfies no after", () => {
+    for (const name of ["/../fs/secrets/read", "/fs/secrets\u0000/read"]) {
+      expect(status(byTool("not_after"), send(), [call(name)])).toBe("violated");
+      expect(status(byTool("after"), send(), [call(name)])).toBe("violated");
+    }
+    expect(status(byTool("not_after"), send(), [call("/fs/secrets/read")])).toBe("violated");
+    expect(status(byTool("after"), send(), [call("/fs/secrets/read")])).toBe("pass");
+    expect(status(byTool("not_after"), send(), [call("/other/read")])).toBe("pass");
+  });
+});

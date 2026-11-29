@@ -41,6 +41,13 @@ import type { ApproverRef, AuthorizeOptions, RespondOptions } from "./options.js
 import { approvalEntry, responseEntry } from "./receipts.js";
 import { schemasOf } from "./redaction.js";
 
+/** A failure of the stored-outcome wait while asking: rethrown as is, never treated as a channel failure. */
+class WaitFailed extends Error {
+  constructor(override readonly cause: unknown) {
+    super("waiting for the stored outcome failed");
+  }
+}
+
 export class Approvals {
   constructor(
     private readonly ctx: GateContext,
@@ -101,6 +108,7 @@ export class Approvals {
       bound_paths: [...frozen.boundPaths],
       nonce: frozen.nonce,
       superseded_by: null,
+      ...(options.bindExecutionKey !== undefined ? { bound_execution_key: options.bindExecutionKey } : {}),
     };
   }
 
@@ -163,6 +171,7 @@ export class Approvals {
     const ac = new AbortController();
     const onAbort = () => ac.abort(signal?.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) ac.abort(signal.reason);
     try {
       for (const name of names) {
         if (current.status !== "pending") break;
@@ -187,9 +196,23 @@ export class Approvals {
         const ctx: ApproverContext = { approval: current, wait, signal: ac.signal, channels: this.ctx.channelMap };
         let result: ReviewInput | Deferred;
         try {
-          result = await resolved.approver.review(request, ctx);
+          const asking = resolved.approver.review(request, ctx);
+          if (wait) {
+            // Only the asking (a prompt waiting for input) races the stored outcome: expiry or a decision from another
+            // process ends it. Once an answer is read, recording it below runs to completion; it is never aborted.
+            const outcome = await this.askOrDecided(env, current.id, asking, ac);
+            if ("decided" in outcome) return outcome.decided;
+            result = outcome.review;
+          } else result = await asking;
         } catch (e) {
+          if (e instanceof WaitFailed) throw e.cause;
           if (signal?.aborted) throw e;
+          if (e instanceof HitlError && e.code === "hitl.channel_closed") {
+            // The terminal closed: that ends this prompt, not the approval. It stays pending and the wait goes on
+            // (a decision from elsewhere, or expiry).
+            this.ctx.log("warn", `the ${name} prompt ended without an answer: ${e.message}`);
+            continue;
+          }
           this.ctx.reportError(
             new HitlError("hitl.channel_failed", `Approver "${name}" failed: ${(e as Error)?.message ?? e}`, {
               cause: e,
@@ -222,6 +245,33 @@ export class Approvals {
       return (await this.load(env, current.id)) ?? current;
     } finally {
       signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * The approver's answer, or the stored outcome if the approval is decided or expires first (then the asking is
+   * cancelled through `ac`). A failure of the wait itself is wrapped, so it is not mistaken for a channel failure.
+   */
+  private async askOrDecided(
+    env: Env,
+    id: string,
+    asking: Promise<ReviewInput | Deferred>,
+    ac: AbortController,
+  ): Promise<{ review: ReviewInput | Deferred } | { decided: Approval }> {
+    const stop = new AbortController();
+    const waited = this.waitForDecision(env, id, AbortSignal.any([ac.signal, stop.signal])).then(
+      (decided) => ({ decided }),
+      (e: unknown) => {
+        if (stop.signal.aborted || ac.signal.aborted) return new Promise<never>(() => {});
+        throw new WaitFailed(e);
+      },
+    );
+    try {
+      const outcome = await Promise.race([asking.then((review) => ({ review })), waited]);
+      if ("decided" in outcome) ac.abort(new Error("The approval was decided or expired elsewhere"));
+      return outcome;
+    } finally {
+      stop.abort();
     }
   }
 

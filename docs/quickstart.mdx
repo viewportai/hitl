@@ -8,11 +8,14 @@ Reading this on GitHub? The `<include>` tags below are filled in on
 [`examples/python/refund-threshold`](../examples/python/refund-threshold/main.py) and
 [`examples/ts/refund-threshold`](../examples/ts/refund-threshold/main.ts).
 
-**Status: In development.** Nothing is published yet; these install lines work once the first release ships.
+**Status: In development.** Packages are not on npm/PyPI yet; install from source:
 
 ```sh
-pip install viewport-hitl          # Python 3.11+
-npm install @viewportai/hitl       # Node 22+
+mkdir viewport && cd viewport
+git clone https://github.com/viewportai/core.git
+git clone https://github.com/viewportai/hitl.git
+(cd core && make setup-ts build-ts)
+cd hitl && make setup build-ts
 ```
 
 Python extras add optional pieces: `slack` (httpx), `postgres` (psycopg), `sign` (cryptography, for the Viewport
@@ -22,7 +25,7 @@ Console channel's Ed25519 reviews), `otel`, and one per framework (`langgraph`, 
 
 ## Run the examples
 
-Until the packages are published, run from a clone. You need [uv](https://docs.astral.sh/uv/) (it provides Python
+Run from a clone. You need [uv](https://docs.astral.sh/uv/) (it provides Python
 3.11+), git, make (on macOS: `xcode-select --install`), and for TypeScript Node 22.14+ with corepack; on Node 22.6 to
 22.13 run `npm install -g corepack@latest` first (a `Cannot find matching keyid` error from corepack means exactly
 this; see Troubleshooting in the [README](https://github.com/viewportai/hitl#getting-started-in-5-minutes)). HITL
@@ -104,7 +107,7 @@ uv run --project python viewport-hitl receipts verify <path>                    
 ok: 9 receipts, head seq 9 sha256:...
 ```
 
-Once published, the same command is `viewport-hitl receipts verify <path>` (Python) or
+From a package install the same command is `viewport-hitl receipts verify <path>` (Python) or
 `npx @viewportai/hitl receipts verify <path>` (TypeScript). The example then rewrites who approved the refund in a
 copy of the file, and both checks report that copy as broken.
 

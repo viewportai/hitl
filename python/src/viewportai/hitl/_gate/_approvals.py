@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import inspect
 import re
-from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import unquote
@@ -91,6 +91,14 @@ from ._support import (
 )
 
 
+class _WaitFailed(Exception):
+    """Carries an error from waiting for the decision past the approver's error handling."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
 class Approvals:
     """Approval records and everything that gets them answered.
 
@@ -149,6 +157,7 @@ class Approvals:
             trace=opts.trace if opts.trace is not None else ({"traceparent": tp} if tp else None),
             bound_paths=frozen.bound_paths,
             nonce=frozen.nonce,
+            bound_execution_key=opts.bind_execution_key,
         )
 
     @staticmethod
@@ -218,14 +227,28 @@ class Approvals:
                 # An approver (a terminal prompt, a slow code check) never outlives the approval: past expiry the
                 # request is deferred and lazy expiry decides.
                 until_expiry = parse_iso(current.expires_at) - env.clock.now()
-                result = await within(
+                review_call = within(
                     env.clock, until_expiry, approver.review(request, ApproverContext(current, wait, self._c.channels))
                 )
+                if wait:
+                    outcome = await self._review_or_decision(env, current.id, review_call)
+                    if isinstance(outcome, Approval):
+                        return outcome  # decided elsewhere (or expired) while the approver was still asked
+                    result = outcome
+                else:
+                    result = await review_call
             except ClockTimeout:
                 result = Deferred()
             except (asyncio.CancelledError, KeyboardInterrupt):
                 raise
+            except _WaitFailed as w:
+                raise w.error from None  # waiting for the decision failed: not the approver's failure
             except Exception as e:
+                if isinstance(e, HitlError) and e.code == "hitl.channel_closed":
+                    # The terminal closed: that ends this prompt, not the approval. It stays pending and the wait goes
+                    # on (a decision from elsewhere, or expiry).
+                    self._c.logger.warning("the %s prompt ended without an answer: %s", name, e)
+                    continue
                 err = HitlError("hitl.channel_failed", f'Approver "{name}" failed: {e}')
                 err.__cause__ = e
                 self._c.report(err)
@@ -256,6 +279,28 @@ class Approvals:
             if out.status == "rejected":
                 self._c.logger.warning("review from %s was rejected (%s)", review.by, out.code)
         return (await self.load(env, current.id)) or current
+
+    async def _review_or_decision(
+        self, env: Env, approval_id: str, review_call: Coroutine[Any, Any, ReviewInput | Deferred]
+    ) -> ReviewInput | Deferred | Approval:
+        """Wait mode: the approver's answer, or the approval's outcome if it is decided first (another process, the
+        CLI, a channel callback) or expires. Only the asking is cancelled, never the recording of an answer: the
+        review is recorded after this returns. Errors from either side propagate."""
+        asking = asyncio.ensure_future(review_call)
+        decided = asyncio.ensure_future(self.wait_for_decision(env, approval_id))
+        try:
+            await asyncio.wait({asking, decided}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (asking, decided):
+                task.cancel()
+            # Retrieve both outcomes (no "never retrieved" warnings), then report the one that ended the wait.
+            await asyncio.gather(asking, decided, return_exceptions=True)
+        if asking.done() and not asking.cancelled():
+            return asking.result()
+        error = decided.exception() if decided.done() and not decided.cancelled() else None
+        if error is not None:
+            raise _WaitFailed(error)  # the wait's own error: rethrown unchanged by solicit
+        return decided.result()
 
     async def _with_links(self, request: ApprovalRequest, ch: Links) -> ApprovalRequest:
         try:
@@ -333,14 +378,17 @@ class Approvals:
                         return a
                     until_expiry = parse_iso(a.expires_at) - env.clock.now()
                     ms = max(1.0, min(delay, until_expiry + 1 if until_expiry > 0 else 1))
-                    waits: set[asyncio.Future[Any]] = {asyncio.ensure_future(sleep_on(env.clock, ms))}
+                    nap = asyncio.ensure_future(sleep_on(env.clock, ms))
+                    waits: set[asyncio.Future[Any]] = {nap}
                     if pending_next is not None:
                         waits.add(pending_next)
-                    done, rest = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-                    for f in rest:
-                        if f is not pending_next:
-                            f.cancel()
-                    if pending_next is not None and pending_next in done:
+                    try:
+                        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        nap.cancel()  # also when this wait is cancelled: no timer outlives it
+                    if pending_next is not None and pending_next.done():
+                        if not pending_next.cancelled() and isinstance(pending_next.exception(), StopAsyncIteration):
+                            watcher = None  # the watch ended: poll from here on
                         pending_next = None
                     delay = min(delay * 2, hi)
             finally:

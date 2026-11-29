@@ -3,7 +3,7 @@
 Human approval and policy gates in front of an agent's side effects: YAML policy, approvers on Slack, webhooks, the
 terminal or Viewport Console, answers bound to the exact arguments, and hash-chained receipts.
 
-Not yet on npm or PyPI; the first release is planned for December 2026.
+Packages are not on npm/PyPI yet; install from source (see below).
 
 I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
 shaped by what I learned leading an agent platform in production.

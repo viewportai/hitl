@@ -1,0 +1,65 @@
+name: unknown never produces an allow
+# Allow rule: unknown in when, unless or the tool pattern means the rule does not apply (an undecidable exception
+# never keeps an allow). Deny and ask rules: unknown in when means the rule applies; unknown in unless means the
+# exception does not apply. not never turns unknown into known.
+policy:
+  rules:
+    allow-when: { allow: read_small, when: { args: { size: { lte: 10 } } } }
+    allow-unless: { allow: read_file, unless: { args: { path: { glob: "/home/me/.ssh/**" } } } }
+    allow-unless-operand: { allow: pay, unless: { args: { to: { in: [evil] } } } }
+    deny-when: { deny: drop, when: { args: { n: { gt: 5 } } } }
+    deny-unless: { deny: wipe, unless: { actor: { roles: { contains: sre } } } }
+    ask-when: { ask: send, when: { args: { amount: { gt: 50 } } } }
+    ask-unless: { ask: export, unless: { args: { dest: { glob: "/safe/**" } } } }
+    allow-not: { allow: credit, when: { args: { amount: { not: { gt: 100 } } } } }
+    deny-not: { deny: burn, when: { args: { amount: { not: { lte: 100 } } } } }
+    ask-not: { ask: grant, when: { args: { level: { not: { lte: 1 } } } } }
+cases:
+  - name: allow with an unknown when does not allow
+    action: { tool: read_small, args: { size: "9" } }
+    expect: { effect: deny, rules: [], trace: { allow-when: unknown } }
+  - name: allow with a decided when allows
+    action: { tool: read_small, args: { size: 9 } }
+    expect: { effect: allow, rules: [allow-when] }
+  - name: allow unless with a traversal above the root does not allow
+    action: { tool: read_file, args: { path: /../home/me/.ssh/id_rsa } }
+    expect: { effect: deny, rules: [], trace: { allow-unless: unknown } }
+  - name: allow unless with a traversal that climbs above the root through a valid prefix does not allow
+    action: { tool: read_file, args: { path: /home/../../home/me/.ssh/id_rsa } }
+    expect: { effect: deny, rules: [], trace: { allow-unless: unknown } }
+  - name: allow unless with a NUL in the path does not allow
+    action: { tool: read_file, args: { path: "/home/me/.ssh/id_rsa\u0000.txt" } }
+    expect: { effect: deny, rules: [], trace: { allow-unless: unknown } }
+  - name: allow unless with a decided exception does not allow
+    action: { tool: read_file, args: { path: /home/me/.ssh/id_rsa } }
+    expect: { effect: deny, rules: [], trace: { allow-unless: no_match } }
+  - name: allow unless with a decided non-exception allows
+    action: { tool: read_file, args: { path: /tmp/notes.txt } }
+    expect: { effect: allow, rules: [allow-unless] }
+  - name: allow unless with an undecidable operand (a field pattern on a string) does not allow
+    action: { tool: pay, args: { to: evil } }
+    expect: { effect: deny, rules: [], trace: { allow-unless-operand: unknown } }
+  - name: deny with an unknown when applies
+    action: { tool: drop, args: { n: "9" } }
+    expect: { effect: deny, rules: [deny-when], trace: { deny-when: unknown } }
+  - name: deny unless with an unknown exception applies
+    action: { tool: wipe, actor: { id: "user:1", roles: 5 } }
+    expect: { effect: deny, rules: [deny-unless], trace: { deny-unless: unknown } }
+  - name: ask with an unknown when asks
+    action: { tool: send, args: { amount: "900" } }
+    expect: { effect: ask, rules: [ask-when], trace: { ask-when: unknown } }
+  - name: ask unless with an unknown exception asks
+    action: { tool: export, args: { dest: /../safe/x } }
+    expect: { effect: ask, rules: [ask-unless], trace: { ask-unless: unknown } }
+  - name: ask unless with a decided exception does not ask (default deny)
+    action: { tool: export, args: { dest: /safe/x } }
+    expect: { effect: deny, rules: [], trace: { ask-unless: no_match } }
+  - name: not over unknown keeps an allow from applying
+    action: { tool: credit, args: { amount: x } }
+    expect: { effect: deny, rules: [], trace: { allow-not: unknown } }
+  - name: not over unknown makes a deny apply
+    action: { tool: burn, args: { amount: x } }
+    expect: { effect: deny, rules: [deny-not], trace: { deny-not: unknown } }
+  - name: not over unknown makes an ask apply
+    action: { tool: grant, args: { level: x } }
+    expect: { effect: ask, rules: [ask-not], trace: { ask-not: unknown } }

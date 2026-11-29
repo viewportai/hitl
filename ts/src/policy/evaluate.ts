@@ -149,6 +149,36 @@ const unknownLine = (r: MatchResult, masked?: Masked): string => {
   return f ? failureLine(f, masked) : firstLine(r, masked);
 };
 
+/** Common field names that are also other languages' operators: used by mistake, a did-you-mean in the reason. */
+const RUNTIME_HINTS: Readonly<Record<string, string>> = {
+  in: "any_of (of equals)",
+  enum: "any_of (of equals)",
+  max: "lte",
+  maximum: "lte",
+  min: "gte",
+  minimum: "gte",
+};
+
+/**
+ * A did-you-mean for an indeterminate field pattern: `{ in: [...] }` applied to a string compares it to an object and
+ * can never decide. Best effort, for field paths written directly in the condition.
+ */
+function operatorHint(spec: unknown, r: MatchResult): string {
+  const f = r.failures.find((x) => x.status === "unknown");
+  if (!f || !/expected an object/.test(f.message)) return "";
+  let node: unknown = spec;
+  for (const seg of f.path.split(/[.[\]]/).filter(Boolean)) {
+    if (node === null || typeof node !== "object" || Array.isArray(node)) return "";
+    node = (node as Record<string, unknown>)[seg];
+  }
+  if (node === null || typeof node !== "object" || Array.isArray(node)) return "";
+  for (const k of Object.keys(node)) {
+    const op = RUNTIME_HINTS[k.toLowerCase()];
+    if (op) return `; the field pattern { ${k}: ... } was applied to a non-object, did you mean ${op}?`;
+  }
+  return "";
+}
+
 /** Does a `limit.sum` JSONPath (`$.args.amount`) point at a masked value? Then the amount is not printed. */
 const sumMasked = (sum: string, masked: Masked | undefined): boolean =>
   masked !== undefined && touchesMasked(masked, sum.replace(/^\$\.?/, ""));
@@ -179,7 +209,7 @@ export function limitPartition(rule: Rule, action: Action): string {
 /** Does the rule's tool pattern and `when` match, ignoring `unless` and `limit`? Used for limit accounting. */
 export function ruleScopeMatches(rule: Rule, action: Action): boolean {
   if (rule.tenant !== undefined && action.tenant !== rule.tenant) return false;
-  if (!rule.toolMatcher.match(action.tool).passed) return false;
+  if (rule.toolMatcher.match(action.tool).status === "fail") return false;
   if (!rule.when) return true;
   return rule.when.match(matchTarget(action)).status !== "fail";
 }
@@ -200,22 +230,29 @@ function evaluateRule(
   });
   if (rule.tenant !== undefined && action.tenant !== rule.tenant)
     return t("no_match", `only for tenant ${rule.tenant}`);
-  if (!rule.toolMatcher.match(action.tool).passed)
-    return t("no_match", `tool "${action.tool}" is not ${rule.tools.join(" or ")}`);
-  let status: RuleStatus = "match";
-  let why = "";
+  // Unknown never produces an allow: an undecidable tool pattern makes the rule indeterminate (an allow rule does not
+  // apply, a deny or ask rule does), like `when`.
+  const tool = rule.toolMatcher.match(action.tool);
+  if (tool.status === "fail") return t("no_match", `tool "${action.tool}" is not ${rule.tools.join(" or ")}`);
+  let status: RuleStatus = tool.status === "unknown" ? "unknown" : "match";
+  let why = tool.status === "unknown" ? `indeterminate: tool "${action.tool}" against ${rule.tools.join(" or ")}` : "";
   if (rule.when) {
     const r = rule.when.match(target);
     if (r.status === "fail") return t("no_match", firstLine(r, masked));
     if (r.status === "unknown") {
       status = "unknown";
-      why = `indeterminate: ${unknownLine(r, masked)}`;
+      why = `indeterminate: ${unknownLine(r, masked)}${operatorHint(rule.when.spec, r)}`;
     }
   }
   if (rule.unless) {
     const r = rule.unless.match(target);
-    // unless: pass means the exception applies; unknown is treated as "the exception does not apply".
+    // unless: pass means the exception applies. Unknown fails closed by effect: the rule is indeterminate, so an
+    // allow rule does not apply (an undecidable exception never keeps an allow) and a deny or ask rule does.
     if (r.status === "pass") return t("no_match", "unless matched");
+    if (r.status === "unknown") {
+      status = "unknown";
+      why = `indeterminate unless: ${unknownLine(r, masked)}${operatorHint(rule.unless.spec, r)}`;
+    }
   }
   if (rule.limit) {
     const amount = limitAmount(rule, action);

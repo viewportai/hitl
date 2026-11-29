@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 
 from viewportai.core import MatchResult, ViewportError, format_number, jcs, query_path
 
@@ -17,7 +18,7 @@ from ._masked import Masked, failure_line, touches_masked
 from ._normalize import MergedPolicy, Rule, effect_rank
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
 RuleStatus: TypeAlias = Literal["match", "no_match", "unknown"]
 
@@ -214,11 +215,42 @@ def limit_partition(rule: Rule, action: Action) -> str:
         return "-"
 
 
+_RUNTIME_HINTS: Final[Mapping[str, str]] = {
+    "in": "any_of (of equals)",
+    "enum": "any_of (of equals)",
+    "max": "lte",
+    "maximum": "lte",
+    "min": "gte",
+    "minimum": "gte",
+}
+"""Common field names that are also other languages' operators: used by mistake, a did-you-mean in the reason."""
+
+
+def _operator_hint(spec: object, r: MatchResult) -> str:
+    """A did-you-mean for an indeterminate field pattern: ``{ in: [...] }`` applied to a string compares it to an
+    object and can never decide. Best effort, for field paths written directly in the condition."""
+    f = next((x for x in r.failures if x.status == "unknown"), None)
+    if f is None or "expected an object" not in f.message:
+        return ""
+    node: object = spec
+    for seg in (x for x in re.split(r"[.\[\]]", f.path) if x):
+        if not isinstance(node, Mapping):
+            return ""
+        node = cast("Mapping[str, object]", node).get(seg)
+    if not isinstance(node, Mapping):
+        return ""
+    for k in cast("Mapping[str, object]", node):
+        op = _RUNTIME_HINTS.get(str(k).lower())
+        if op:
+            return f"; the field pattern {{ {k}: ... }} was applied to a non-object, did you mean {op}?"
+    return ""
+
+
 def rule_scope_matches(rule: Rule, action: Action) -> bool:
     """Does the rule's tenant, tool pattern and ``when`` match, ignoring ``unless`` and ``limit``? Limit accounting."""
     if rule.tenant is not None and action.tenant != rule.tenant:
         return False
-    if not rule.tool_matcher.match(action.tool).passed:
+    if rule.tool_matcher.match(action.tool).status == "fail":
         return False
     if rule.when is None:
         return True
@@ -238,20 +270,29 @@ def _evaluate_rule(
 
     if rule.tenant is not None and action.tenant != rule.tenant:
         return t("no_match", f"only for tenant {rule.tenant}")
-    if not rule.tool_matcher.match(action.tool).passed:
+    # Unknown never produces an allow: an undecidable tool pattern makes the rule indeterminate (an allow rule does not
+    # apply, a deny or ask rule does), like ``when``.
+    tool = rule.tool_matcher.match(action.tool)
+    if tool.status == "fail":
         return t("no_match", f'tool "{action.tool}" is not {" or ".join(rule.tools)}')
-    status: RuleStatus = "match"
-    why = ""
+    status: RuleStatus = "unknown" if tool.status == "unknown" else "match"
+    why = f'indeterminate: tool "{action.tool}" against {" or ".join(rule.tools)}' if tool.status == "unknown" else ""
     if rule.when is not None:
         r = rule.when.match(target)
         if r.status == "fail":
             return t("no_match", _first_line(r, masked))
         if r.status == "unknown":
             status = "unknown"
-            why = f"indeterminate: {_unknown_line(r, masked)}"
-    # unless: pass means the exception applies; unknown is treated as "the exception does not apply".
-    if rule.unless is not None and rule.unless.match(target).status == "pass":
-        return t("no_match", "unless matched")
+            why = f"indeterminate: {_unknown_line(r, masked)}{_operator_hint(rule.when.spec, r)}"
+    if rule.unless is not None:
+        r = rule.unless.match(target)
+        # unless: pass means the exception applies. Unknown fails closed by effect: the rule is indeterminate, so an
+        # allow rule does not apply (an undecidable exception never keeps an allow) and a deny or ask rule does.
+        if r.status == "pass":
+            return t("no_match", "unless matched")
+        if r.status == "unknown":
+            status = "unknown"
+            why = f"indeterminate unless: {_unknown_line(r, masked)}{_operator_hint(rule.unless.spec, r)}"
     if rule.limit is not None:
         amount = limit_amount(rule, action)
         usage = facts.usage.get(rule.id) if facts.usage is not None else None

@@ -24,7 +24,6 @@ import asyncio
 import contextlib
 import dataclasses
 import math
-import re
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
@@ -48,7 +47,7 @@ from claude_agent_sdk import (
     ToolPermissionContext,
 )
 from claude_agent_sdk.types import HookEvent, PermissionUpdate
-from viewportai.core import glob_to_regex, jcs_digest
+from viewportai.core import compile_matcher, glob_to_regex, jcs_digest
 
 from ._authorization import Authorization
 from ._clock import ClockTimeout, within
@@ -229,64 +228,25 @@ def _is_mapping(v: object) -> TypeGuard[Mapping[str, Any]]:
     return isinstance(v, Mapping)
 
 
-def _matcher_regex(glob: str) -> str:
-    """For a glob core already validated: a regular expression matching at least every name the glob matches, for the
-    SDK matcher (an exact string or an unanchored regex there). Character classes widen to ``.``; the hook re-checks
-    every name with core's glob, so the matcher only ever filters out calls the glob cannot match."""
-    out: list[str] = []
-    i = 0
-    while i < len(glob):
-        c = glob[i]
-        if c == "*":
-            out.append(".*")
-        elif c == "?":
-            out.append(".")
-        elif c == "\\" and i + 1 < len(glob):
-            i += 1
-            out.append(re.escape(glob[i]))
-        elif c == "[":
-            # Skip the class exactly as core parses it (``]`` first is literal, ``\\x`` escapes) and widen it to ``.``.
-            j = i + 1
-            if j < len(glob) and glob[j] in "!^":
-                j += 1
-            first = True
-            while j < len(glob) and not (glob[j] == "]" and not first):
-                first = False
-                j += 2 if glob[j] == "\\" else 1
-            out.append(".")
-            i = j
-        else:
-            out.append(re.escape(c))
-        i += 1
-    return "".join(out)
-
-
-class _Regex(Protocol):
-    def test(self, text: str, /) -> bool: ...
-
-
 @dataclass(frozen=True, slots=True)
 class _Filter:
-    matcher: str | None
     test: Callable[[str], bool]
 
 
 def _only_filter(only: str | Sequence[str] | None) -> _Filter:
+    """Which tool names the hooks gate. The SDK hooks register with no matcher (every tool call reaches them) and
+    filter here with core's glob: a matcher regex there would be narrower than the glob (core normalizes ``..``, ``.``
+    and ``//`` in path-like names, and ``*`` matches newlines), and a name it missed would run ungated."""
     if only is None:
-        return _Filter(None, lambda _name: True)
+        return _Filter(lambda _name: True)
     globs = [only] if isinstance(only, str) else list(only)
-    if not globs:
-        return _Filter("^$", lambda _name: False)
-    compiled: list[_Regex] = []
     for g in globs:
         rx = glob_to_regex(g)
         if isinstance(rx, str):
             raise HitlError("hitl.adapter_options", f"only: {rx}")
-        compiled.append(rx)
-    return _Filter(
-        "^(?:" + "|".join(_matcher_regex(g) for g in globs) + ")$",
-        lambda name: any(rx.test(name) for rx in compiled),
-    )
+    matchers = [compile_matcher({"glob": g}) for g in globs]
+    # An undecidable name (a path-like name with "..", a NUL) is gated: unknown never leaves a tool ungated.
+    return _Filter(lambda name: any(m.match(name).status != "fail" for m in matchers))
 
 
 def _build_action(call: ClaudeToolCall, extra: ActionFields, *, with_call_id: bool = True) -> dict[str, Any]:
@@ -498,9 +458,10 @@ def hooks(
         return {}
 
     return {
-        "PreToolUse": [HookMatcher(matcher=flt.matcher, hooks=[pre], timeout=timeout, on_failure="block")],
-        "PostToolUse": [HookMatcher(matcher=flt.matcher, hooks=[post], timeout=timeout)],
-        "PostToolUseFailure": [HookMatcher(matcher=flt.matcher, hooks=[post], timeout=timeout)],
+        # No matcher: every tool call reaches the hooks, which apply ``only`` themselves (see _only_filter).
+        "PreToolUse": [HookMatcher(matcher=None, hooks=[pre], timeout=timeout, on_failure="block")],
+        "PostToolUse": [HookMatcher(matcher=None, hooks=[post], timeout=timeout)],
+        "PostToolUseFailure": [HookMatcher(matcher=None, hooks=[post], timeout=timeout)],
     }
 
 

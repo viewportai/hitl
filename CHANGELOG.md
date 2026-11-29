@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.1.0] - Unreleased
 
-Nothing has been published yet. This section describes what the first release contains: the TypeScript package
+Nothing has been published yet. This section describes what 0.1.0 contains: the TypeScript package
 `@viewportai/hitl` and the Python package `viewport-hitl` (import `from viewportai import hitl`), built on
 `@viewportai/core` / `viewport-core`, with the same concepts, names, wire shapes and error codes in both.
 
@@ -65,6 +65,11 @@ Nothing has been published yet. This section describes what the first release co
   pending, approve, deny, init.
 - Cross-language conformance vectors in `spec/`; 28 examples (14 per language) that run with no API keys and check
   their own outcome; docs whose every code sample is pulled from those examples.
+
+### Planned for 0.2.0
+
+- A per-transaction `connect` hook on the Postgres store, so a host can set the session state its forced row-level
+  security policies need (for example `SET LOCAL app.tenant`) on every connection the store uses.
 
 ### Not in 0.1.0
 

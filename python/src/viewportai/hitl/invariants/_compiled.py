@@ -114,14 +114,18 @@ def compile_selector(spec: Mapping[str, Any]) -> CompiledSelector:
 
         def test_tool(e: EventDoc) -> Tri:
             name = e.get("tool_name")
-            if e.get("type") != "tool_call" or not isinstance(name, str) or not tm.match(name).passed:
+            if e.get("type") != "tool_call" or not isinstance(name, str):
+                return "fail"
+            # An undecidable tool name (a traversal, a NUL) might be this tool: unknown, never a plain no.
+            tool: Tri = tm.match(name).status
+            if tool == "fail":
                 return "fail"
             if ok is not None and e.get("ok", True) is not ok:
                 return "fail"
             if args_m is None:
-                return "pass"
+                return tool
             args = e.get("args")
-            return args_m.match(args if args is not None else {}).status
+            return _and(tool, args_m.match(args if args is not None else {}).status)
 
         return CompiledSelector(spec, test_tool, arg_keys)
     if "approval" in spec:
@@ -133,12 +137,17 @@ def compile_selector(spec: Mapping[str, Any]) -> CompiledSelector:
             if e.get("type") != "approval":
                 return "fail"
             name = e.get("tool_name")
-            if tm2 is not None and not (isinstance(name, str) and tm2.match(name).passed):
-                return "fail"
+            tool: Tri = "pass"
+            if tm2 is not None:
+                if not isinstance(name, str):
+                    return "fail"
+                tool = tm2.match(name).status  # undecidable: unknown, never a plain no
+                if tool == "fail":
+                    return "fail"
             status = e.get("status")
             if statuses is not None and not (isinstance(status, str) and status in statuses):
                 return "fail"
-            return "pass"
+            return tool
 
         return CompiledSelector(spec, test_approval, ())
     etype = spec["event"]

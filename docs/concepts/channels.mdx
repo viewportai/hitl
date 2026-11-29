@@ -19,7 +19,17 @@ the policy (`channel: slack`), so the YAML stays readable and secrets stay in co
 | Your own | any object with `name` and `deliver` | any object with `name` and `deliver` | `gate.respond(...)` |
 
 With no channel configured, the gate uses the terminal when stdin is a TTY. With no terminal either, an `ask` is
-denied with `hitl.no_approver`. The signed-links channel signs and verifies the links; the approval page itself
+denied with `hitl.no_approver`.
+
+A terminal prompt is one way to answer, not the only one. While it waits, the approval can still be decided elsewhere
+(another process, `viewport-hitl approve`, Slack) or expire; either ends the prompt. Closing stdin (EOF) ends the
+prompt too, but it is not a decision: the approval stays pending and ends as decided elsewhere, or `expired` at its
+timeout. An unfinished line before EOF never answers. After EOF, Python reads stdin again at the next prompt; in
+TypeScript a closed stdin stays closed, so later prompts end at once the same way. A line typed while no request is on screen is ignored, never applied to the next request: when a
+prompt starts, input the terminal still delivers is dropped until it has been quiet for 50 ms (at most 1 s), and the
+prompt says so ("Input typed before this request appeared was discarded."). On a machine so loaded that buffered
+keystrokes arrive more than a second late, they would count for the request then on screen; answer again if the
+note appears. The signed-links channel signs and verifies the links; the approval page itself
 ships in a later release.
 
 ## Slack and a signed webhook

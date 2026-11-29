@@ -64,7 +64,13 @@ async def test_execution_keys_are_tenant_scoped() -> None:
         with pytest.raises(hitl.HitlError) as e:
             await gate.settle("k1", ok=True, tenant=tenant)
         assert e.value.code == "hitl.unknown_execution"
+    # The same key in another tenant is that tenant's own execution, never a collision.
     other = await gate.authorize({"tool": "x", "tenant": "beta"}, execution_key="k1")
-    assert other.code == "hitl.execution_key_mismatch"
+    assert other.status == "allowed"
+    assert other.execution_key == "k1"
     await a.succeeded()
     assert (await gate.settle("k1", ok=True, tenant="acme")).changed is False
+    assert (await gate.settle("k1", ok=True, tenant="beta")).changed is True
+    for tenant in ("acme", "beta"):
+        found = await gate.execution("k1", tenant=tenant)
+        assert found is not None and found.key == "k1" and found.action.tenant == tenant

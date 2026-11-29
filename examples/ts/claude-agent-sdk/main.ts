@@ -107,8 +107,9 @@ const smallOut = (
 assert.equal(smallOut?.permissionDecision, "allow");
 assert.equal(requests.length, 1);
 
-// Tools outside `only` are left to Claude: the hook is not even registered for them.
-assert.equal(new RegExp(options.hooks?.PreToolUse?.[0]?.matcher as string).test("Bash"), false);
+// Tools outside `only` are left to Claude: the hook returns no decision for them.
+const bash = { ...call("toolu_03", {}), tool_name: "Bash", tool_input: { command: "ls" } };
+assert.deepEqual(await preToolUse(bash, bash.tool_use_id, { signal: AbortSignal.timeout(1000) }), {});
 
 console.log("claude-agent-sdk: ok");
 

@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping, Sequence
 
     from .._authorization import Authorization
+    from .._types import Execution
     from ..channel import (
         RespondResult,
     )
@@ -292,9 +293,21 @@ class SyncGate:
         """``gate.rotate_redact_key``: replace the stored redaction key for a tenant."""
         run_sync(self._gate.rotate_redact_key(tenant))
 
-    def renew(self, execution_key: str, *, owner: str) -> bool:
+    def consume(
+        self, approval_id: str, *, execution_key: str, tenant: str | None = None, args: object = None
+    ) -> Authorization:
+        """``gate.consume``: consume an approved approval by id under ``execution_key``."""
+        return _drained(
+            self._gate, self._gate.consume(approval_id, execution_key=execution_key, tenant=tenant, args=args)
+        )
+
+    def execution(self, key: str, *, tenant: str | None = None) -> Execution | None:
+        """``gate.execution``: an execution record by key, tenant-checked."""
+        return run_sync(self._gate.execution(key, tenant=tenant))
+
+    def renew(self, execution_key: str, *, owner: str, tenant: str | None = None) -> bool:
         """``gate.renew``: extend a derived key's lease while ``owner`` still holds it."""
-        return run_sync(self._gate.renew(execution_key, owner=owner))
+        return run_sync(self._gate.renew(execution_key, owner=owner, tenant=tenant))
 
     def succeeded(self, authorization: Authorization) -> None:
         """``await authorization.succeeded()`` for sync code: commit reservations, write the ``executed`` receipt."""

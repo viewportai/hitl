@@ -118,9 +118,13 @@ export function compileSelector(spec: Selector): CompiledSelector {
       spec,
       argKeys,
       test: (e) => {
-        if (e.type !== "tool_call" || typeof e.tool_name !== "string" || !tm.match(e.tool_name).passed) return "fail";
+        if (e.type !== "tool_call" || typeof e.tool_name !== "string") return "fail";
+        // An undecidable tool name (a path-like name with "..", a NUL) might match: unknown, never a plain fail.
+        const tool = tm.match(e.tool_name).status;
+        if (tool === "fail") return "fail";
         if (ok !== undefined && (e.ok ?? true) !== ok) return "fail";
-        return args ? args.match(e.args ?? {}).status : "pass";
+        const rest = args ? args.match(e.args ?? {}).status : "pass";
+        return tool === "unknown" && rest !== "fail" ? "unknown" : rest;
       },
     };
   }
@@ -133,9 +137,10 @@ export function compileSelector(spec: Selector): CompiledSelector {
       argKeys: [],
       test: (e) => {
         if (e.type !== "approval") return "fail";
-        if (tm && !(typeof e.tool_name === "string" && tm.match(e.tool_name).passed)) return "fail";
+        const tool = tm ? (typeof e.tool_name === "string" ? tm.match(e.tool_name).status : "fail") : "pass";
+        if (tool === "fail") return "fail";
         if (statuses && !(typeof e.status === "string" && statuses.includes(e.status))) return "fail";
-        return "pass";
+        return tool;
       },
     };
   }

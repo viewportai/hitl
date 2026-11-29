@@ -103,12 +103,24 @@ describe("approvers", () => {
   });
 });
 
+/**
+ * A fake terminal. Input typed before a request is on screen is dropped by design, so `lines` are typed as soon as
+ * the first prompt shows (type-ahead within that one request).
+ */
 function terminal(lines: string[]) {
   const input = new PassThrough();
   const output = new PassThrough();
   let text = "";
-  output.on("data", (d) => (text += String(d)));
-  for (const l of lines) input.write(`${l}\n`);
+  let typed = false;
+  output.on("data", (d) => {
+    text += String(d);
+    if (!typed && text.includes("[a]pprove") && text.endsWith(": ")) {
+      typed = true;
+      setImmediate(() => {
+        for (const l of lines) input.write(`${l}\n`);
+      });
+    }
+  });
   return { input, output, text: () => text };
 }
 
@@ -206,10 +218,15 @@ process.stdout.write("\\nANSWER " + r.answer + "\\n");`,
       child.stderr.on("data", (d) => {
         err += String(d);
       });
+      // Answer once the request is on screen (input typed before that is dropped by design).
+      let answered = false;
       child.stdout.on("data", (d) => {
         out += String(d);
+        if (!answered && out.includes("[a]pprove")) {
+          answered = true;
+          child.stdin.write("a\n\n");
+        }
       });
-      child.stdin.write("a\n\n");
       const code = await new Promise<number | null>((resolve) => {
         const timer = setTimeout(() => {
           child.kill();

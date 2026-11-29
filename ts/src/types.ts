@@ -124,6 +124,8 @@ export interface Approval {
   superseded_by: string | null;
   /** The execution key whose consume used this approval; set with `consumed_at`. */
   execution_key?: string;
+  /** The only execution key that may consume this approval (`bindExecutionKey`); absent when unbound. */
+  bound_execution_key?: string;
   [key: string]: unknown;
 }
 

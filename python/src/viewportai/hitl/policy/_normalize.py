@@ -336,7 +336,109 @@ def tool_pattern_matcher(patterns: Sequence[str]) -> object:
     return one(patterns[0]) if len(patterns) == 1 else {"any_of": [one(p) for p in patterns]}
 
 
+_OPERATOR_LOOKALIKES: Final[Mapping[str, str]] = {
+    "greater": "gt",
+    "greaterthan": "gt",
+    "morethan": "gt",
+    "above": "gt",
+    "ge": "gte",
+    "greaterorequal": "gte",
+    "atleast": "gte",
+    "less": "lt",
+    "lesser": "lt",
+    "lessthan": "lt",
+    "below": "lt",
+    "le": "lte",
+    "lessorequal": "lte",
+    "atmost": "lte",
+    "eq": "equals",
+    "equal": "equals",
+    "ne": "not",
+    "neq": "not",
+    "notequal": "not",
+    "notequals": "not",
+    "matches": "regex",
+    "like": "glob",
+    "greaterthanorequal": "gte",
+    "greaterthanorequalto": "gte",
+    "lessthanorequal": "lte",
+    "lessthanorequalto": "lte",
+    "gtr": "gt",
+    "great": "gt",
+    "over": "gt",
+    "under": "lt",
+    "lessthen": "lt",
+    "oneof": "any_of",
+    "equalto": "equals",
+    "isnot": "not",
+    "notequalto": "not",
+    "exceeds": "gt",
+    "bigger": "gt",
+    "larger": "gt",
+    "nin": "not",
+    "notin": "not",
+    "regexp": "regex",
+    "between": "all_of",
+    "includes": "contains",
+}
+"""Operator names from other languages that core does not know. Written as a field-pattern key with a scalar or list
+value (``{ amount: { greater: 5 } }``), the condition would compare ``amount`` to an object and stay indeterminate for
+every call: a policy that loads fine and then denies everything. Such a key is a load error with the right operator. A
+field that is really named like this is matched with ``{ fields: { greater: ... } }``, whose keys are never checked.
+Comparison and equality words only: common field names (in, min, max, maximum, enum, type) are never rejected; used
+by mistake they stay indeterminate at run time (an allow never applies) with a did-you-mean reason."""
+
+_MATCHER_OPERANDS: Final = frozenset({"any_of", "all_of", "not", "len"})
+"""Operators whose operand is itself a matcher (or a list of them)."""
+
+_LOOKALIKE_KEY: Final = re.compile(r"[_\s-]")
+
+
+def _scalar_or_list(v: object) -> bool:
+    return v is None or isinstance(v, (str, int, float, bool, list))
+
+
+def _lookalike_operators(issues: _Issues, spec: object, path: Path) -> None:
+    if isinstance(spec, list):
+        for i, v in enumerate(cast("list[object]", spec)):
+            _lookalike_operators(issues, v, [*path, i])
+        return
+    if not isinstance(spec, Mapping):
+        return
+    obj = cast("Mapping[str, object]", spec)
+    ops = [name for name in obj if name in _OPS]
+    if ops:
+        for name in ops:
+            operand = obj[name]
+            if name in _MATCHER_OPERANDS:
+                _lookalike_operators(issues, operand, [*path, name])
+            elif name == "jsonpath" and isinstance(operand, Mapping):
+                for jp, m in cast("Mapping[str, object]", operand).items():
+                    _lookalike_operators(issues, m, [*path, name, jp])
+            elif name == "fields" and isinstance(operand, Mapping):
+                for f, fv in cast("Mapping[str, object]", operand).items():
+                    _lookalike_operators(issues, fv, [*path, name, f])
+        return
+    for k, v in obj.items():
+        op = _OPERATOR_LOOKALIKES.get(_LOOKALIKE_KEY.sub("", str(k).lower()))
+        if op is not None and _scalar_or_list(v):
+            shown = json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+            issues.add(
+                [*path, k],
+                "unknown_operator",
+                f'"{k}" is not an operator, so this condition could never be decided: write {{ {op}: {shown} }}, '
+                f"or use fields: {{ {k}: ... }} if this is a real field",
+                op,
+            )
+            continue
+        _lookalike_operators(issues, v, [*path, k])
+
+
 def _compile_condition(issues: _Issues, spec: object, path: Path, file: str | None) -> CompiledMatcher | None:
+    before = len(issues.list)
+    _lookalike_operators(issues, spec, path)
+    if len(issues.list) > before:
+        return None
     try:
         return compile_matcher(
             spec,

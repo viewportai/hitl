@@ -163,8 +163,14 @@ export interface AuthorizeOptions {
    * Durable execution key. A consume under a key is recorded; consuming again with the same key and action
    * returns the same granted Authorization (crash recovery), and `gate.settle(key)` settles it from any process.
    * Default: `<adapter>:<scope>:<call_id>:<action_digest>` when `adapter` and a call id are given, else generated.
+   * `"call_id"` means the action's `call_id` is the key, and the approval is bound to it (as `bindExecutionKey`).
    */
   executionKey?: string;
+  /**
+   * Bind the approval this call creates to one execution key: any consume with another key (or none) is refused with
+   * `hitl.execution_key_mismatch`. Stored on the approval; set when the request is created.
+   */
+  bindExecutionKey?: string;
   /** Id of the recorded `tool_call` event this action belongs to (set by `gate.wrap`; adapters may pass it). */
   toolCallId?: string;
   signal?: AbortSignal;

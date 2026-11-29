@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -139,7 +140,7 @@ def hook_fns(h: Any) -> tuple[Any, Any, Any]:
 # ---------------------------------------------------------------- hooks()
 
 
-def test_hooks_shape_fails_closed_and_compiles_only_to_an_anchored_regex(world: World) -> None:
+def test_hooks_shape_fails_closed_and_registers_with_no_matcher(world: World) -> None:
     h = cas.hooks(world.gate, only=["mcp__payments__*", "Ba?h", "x[ab]y", "a\\*b", "k[!\\]]z", "q[]]"])
     pre = h["PreToolUse"][0]
     assert pre.on_failure == "block"
@@ -148,10 +149,11 @@ def test_hooks_shape_fails_closed_and_compiles_only_to_an_anchored_regex(world: 
     assert cas.hooks(world.gate, timeout=60)["PreToolUse"][0].timeout == 60
     assert cas.default_hook_timeout_s(hitl.Gate({"x": "ask"}, default_timeout="10m")) == 630
     assert cas.default_hook_timeout_s(hitl.Gate(policy_resolver=lambda t: {})) == 3630
-    assert pre.matcher == "^(?:mcp__payments__.*|Ba.h|x.y|a\\*b|k.z|q.)$"
-    assert h["PostToolUse"][0].matcher == pre.matcher
+    # No matcher: every call reaches the hooks, which filter with core's glob (a regex there could miss names).
+    assert pre.matcher is None
+    assert h["PostToolUse"][0].matcher is None
     assert cas.hooks(world.gate)["PreToolUse"][0].matcher is None
-    assert cas.hooks(world.gate, only=[])["PreToolUse"][0].matcher == "^$"
+    assert cas.hooks(world.gate, only=[])["PreToolUse"][0].matcher is None
     with pytest.raises(hitl.HitlError):
         cas.hooks(world.gate, only="c[d")
     with pytest.raises(hitl.HitlError):
@@ -178,6 +180,41 @@ async def test_deny_returns_the_reason_and_the_tool_never_runs(world: World) -> 
 async def test_tools_outside_only_are_left_to_claude(world: World) -> None:
     pre, _, _ = hook_fns(cas.hooks(world.gate, only="mcp__payments__*"))
     assert await pre(pre_input("Bash", {"command": "rm -rf /"}), "toolu_1", CTX) == {}
+
+
+def _selected(matcher: str | None, name: str) -> bool:
+    """How Claude Code selects a hook group for a tool name: no matcher (or "*", "") selects every call; a matcher
+    of exact-match characters compares names; anything else is an unanchored JavaScript regex (``RegExp.test``)."""
+    if matcher in (None, "", "*"):
+        return True
+    assert matcher is not None
+    if re.fullmatch(r"[A-Za-z0-9_\- ,|]+", matcher):
+        return name in {x.strip() for x in re.split(r"[|,]", matcher)}
+    return re.search(matcher, name) is not None
+
+
+@pytest.mark.parametrize(
+    ("only", "name"),
+    [
+        ("fs/*", "x/../fs/write_file"),
+        ("fs/*", "./fs/write"),
+        ("fs/*", "fs//write"),
+        ("fs/*", "fs/write\nx"),
+        ("mcp__db__*", "mcp__db__drop\nx"),
+    ],
+)
+async def test_every_name_core_s_glob_matches_reaches_the_hook_and_is_gated(world: World, only: str, name: str) -> None:
+    h = cas.hooks(world.gate, only=only)
+    assert all(_selected(m.matcher, name) for m in h["PreToolUse"])  # Claude Code calls the hook for this name
+    pre, _, _ = hook_fns(h)
+    assert await pre(pre_input(name, {}), "toolu_1", CTX) != {}  # gated: the policy decides
+
+
+async def test_a_name_the_only_glob_cannot_decide_is_gated_not_left_to_claude(world: World) -> None:
+    pre, _, _ = hook_fns(cas.hooks(world.gate, only="mcp/*"))
+    assert await pre(pre_input("other/tool", {}), "toolu_1", CTX) == {}  # surely outside: Claude's own permissions
+    out = await pre(pre_input("mcp/../../secrets", {}), "toolu_2", CTX)  # climbs above the root: undecidable
+    assert out != {}  # gated: the policy decides (no rule covers it, so it is denied)
 
 
 async def test_wait_mode_asks_then_runs_the_wrapped_tool_once_with_approved_args(world: World) -> None:

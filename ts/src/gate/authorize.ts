@@ -9,7 +9,16 @@ import type { Approvals } from "./approvals.js";
 import type { CallOptions, GateContext } from "./context.js";
 import type { Evaluation } from "./evaluation.js";
 import type { Executions } from "./executions.js";
-import { type Env, errorType, type Frozen, PolicyUnavailable, ReceiptFailure, StoreFailure } from "./internals.js";
+import {
+  badKey,
+  type Env,
+  errorType,
+  type Frozen,
+  PolicyUnavailable,
+  ReceiptFailure,
+  StoreFailure,
+  storedKey,
+} from "./internals.js";
 import type { AuthorizeOptions } from "./options.js";
 import { approvalEntry, decisionEntry } from "./receipts.js";
 import { schemasOf } from "./redaction.js";
@@ -129,6 +138,22 @@ export class AuthorizeFlow {
       }
     }
     action0.risk = await this.evaluation.score(env, action0);
+    // `executionKey: "call_id"`: a key derived from the action's call id, namespaced by tenant, adapter and scope
+    // (`callid:<tenant>:<adapter>:<scope>:<call_id>`, `-` for an absent part). Call ids come from the client, so it is
+    // a derived key: leased (one holder at a time), not re-entrant. The approval is bound to it.
+    if (options.executionKey === "call_id") {
+      if (action0.call_id === undefined) {
+        const d = refusal(digest0, 'executionKey "call_id" needs an action with a call_id', action0.risk);
+        return this.evaluation.refuse(action0, d, "hitl.key_required", d.reason);
+      }
+      const derived = `callid:${action0.tenant ?? "-"}:${options.adapter ?? "-"}:${options.scope ?? "-"}:${action0.call_id}`;
+      options.executionKey = derived;
+      options.explicitKey = false;
+      options.bindExecutionKey ??= derived;
+    }
+    // A stored idempotency key (`<key>:<action digest>`) passed back as `key` finds its approval: the digest suffix
+    // is the gate's, so it is not appended twice.
+    if (options.key !== undefined) options.key = options.key.replace(/:sha256:[0-9a-f]{64}$/, "");
     const discriminator =
       action0.call_id !== undefined
         ? null
@@ -155,11 +180,17 @@ export class AuthorizeFlow {
               ? `${options.adapter}:${options.scope ?? "-"}:${action.call_id}:${frozen.digest}`
               : undefined));
       if (execKey !== undefined) {
+        if (badKey(execKey)) {
+          const d = refusal(digest0, "An execution key may not contain U+001F", action.risk);
+          return this.evaluation.refuse(action, d, "hitl.key_required", d.reason);
+        }
         // Only a key the host passed is re-entrant (a durable identity such as `<workflow_id>:<step_id>`); keys the
         // gate derives from client-visible ids are leased.
         options.explicitKey ??= options.executionKey !== undefined;
-        options.executionKey = execKey;
-        const existing = await this.ctx.io(() => env.store.getExecution(execKey));
+        // Stored per tenant, so tenants never share an execution key.
+        options.executionKey = storedKey(execKey, action.tenant);
+        const stored = options.executionKey;
+        const existing = await this.ctx.io(() => env.store.getExecution(stored));
         if (existing) return await this.executions.reenter(env, existing, action, frozen);
       }
       // 2. Evaluate with fresh facts.
@@ -306,5 +337,52 @@ export class AuthorizeFlow {
       if (presented === current.granted_digest) return current;
     }
     return null;
+  }
+
+  /**
+   * Consume an approved approval by id, from any process that has the id (not the original call): load it (another
+   * tenant's id is not found), require approved, re-evaluate the current policy on the approved args, reserve limits
+   * and record the execution under `executionKey`. Re-entrant like any consume: the same key and approval return the
+   * same grant; another key on a consumed approval is `hitl.already_used`; a bound approval takes only its key.
+   */
+  async consumeById(
+    approvalId: string,
+    options: { executionKey: string; tenant?: string | null; args?: unknown },
+  ): Promise<Authorization> {
+    if (typeof options?.executionKey !== "string" || options.executionKey.length === 0 || badKey(options.executionKey))
+      throw new HitlError("hitl.key_required", "consume(approvalId) needs an executionKey (without U+001F)");
+    const tenant = options.tenant ?? this.ctx.options.tenant ?? null;
+    const env = await this.ctx.envFor(tenant);
+    const started = env.clock.now();
+    const approval = await this.approvals.load(env, approvalId);
+    if (!approval || (approval.tenant ?? null) !== tenant)
+      throw new HitlError("hitl.not_found", `No approval ${approvalId}`);
+    // The stored args are the approved ones unless redaction changed them; then the caller passes them, and the digest
+    // check below proves they are the approved args.
+    const args = approval.granted_args ?? (approval.redacted === true ? options.args : approval.action.args);
+    if (args === undefined)
+      throw new HitlError(
+        "hitl.args_required",
+        "The stored args of this approval are redacted: pass the args to execute (they must digest to the approved ones)",
+      );
+    const action: Action = { ...approval.action, args };
+    const frozen = this.evaluation.freeze(env, action, approval.nonce);
+    const key = storedKey(options.executionKey, tenant);
+    const call: CallOptions = {
+      wait: false,
+      consume: true,
+      executionKey: key,
+      explicitKey: true,
+      ...(tenant !== null ? { tenant } : {}),
+    };
+    try {
+      const existing = await this.ctx.io(() => env.store.getExecution(key));
+      if (existing) return await this.executions.reenter(env, existing, frozen.action, frozen);
+      return await this.executions.settleApproval(env, approval, frozen.action, frozen, call, started, 0);
+    } catch (e) {
+      if (e instanceof StoreFailure)
+        throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", { cause: e.cause });
+      throw e;
+    }
   }
 }

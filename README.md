@@ -104,14 +104,18 @@ repo's example files then check their own outcome and print `quickstart: ok`.
 
 ## Install
 
-Not yet on npm or PyPI; the first release is planned for December 2026.
-
-Until then, install from source (next section). Once published:
+Packages are not on npm/PyPI yet; install from source:
 
 ```sh
-npm install @viewportai/hitl       # Node 22+
-pip install viewport-hitl          # Python 3.11+, import: from viewportai import hitl
+mkdir viewport && cd viewport
+git clone https://github.com/viewportai/core.git
+git clone https://github.com/viewportai/hitl.git
+(cd core && make setup-ts build-ts)
+cd hitl && make setup build-ts
 ```
+
+The Python import is `from viewportai import hitl`; prerequisites and a lighter Python-only path are in the next
+section.
 
 Python extras add optional pieces: `slack`, `postgres`, `sign` (Ed25519 for the Viewport Console channel), `otel`,
 and one per framework (`langgraph`, `claude-agent-sdk`, `openai-agents`, `pydantic-ai`). In TypeScript the same
@@ -128,7 +132,7 @@ You need:
   Troubleshooting).
 - No API keys.
 
-Until `@viewportai/core` is published, HITL builds against a `core` checkout next to it:
+HITL builds against a `core` checkout next to it:
 
 ```sh
 mkdir viewport && cd viewport

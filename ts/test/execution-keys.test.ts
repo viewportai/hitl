@@ -56,9 +56,14 @@ describe("one approval, one execution under a derived key", () => {
       code: "hitl.unknown_execution",
     });
     await expect(gate.settle("k1", { ok: true })).rejects.toMatchObject({ code: "hitl.unknown_execution" });
+    // The same key in another tenant is that tenant's own execution, never a collision.
     const other = await gate.authorize({ tool: "x", tenant: "beta" }, { executionKey: "k1" });
-    expect(other.code).toBe("hitl.execution_key_mismatch");
+    expect(other.status).toBe("allowed");
+    expect(other.executionKey).toBe("k1");
     await a.succeeded();
+    expect((await gate.settle("k1", { ok: true, tenant: "beta" })).changed).toBe(true);
+    expect(await gate.execution("k1", { tenant: "acme" })).toMatchObject({ key: "k1", action: { tenant: "acme" } });
+    expect(await gate.execution("k1", { tenant: "beta" })).toMatchObject({ key: "k1", action: { tenant: "beta" } });
   });
 
   it("AI SDK: a parallel client replay of one approved call runs the side effect once (review repro a4)", async () => {

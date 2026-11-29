@@ -80,3 +80,31 @@ cases:
       - { do: advance, by: 1m }
       - { gate: B, do: sweep, expect: { count: 1 } }
     expect: { usage: { send-budget: 1 }, executed: [{ ok: false, error_type: hitl.unsettled }] }
+  - name: consume by approval id, re-entrant under its key, another key already used, read the execution
+    steps:
+      - { gate: A, do: authorize, action: { tool: deploy, call_id: d9, tenant: t1 }, wait: false, expect: { status: pending } }
+      - { gate: B, do: consume, approval_from: 0, key: m1, tenant: t1, expect: { status: pending } }
+      - { gate: B, do: respond, approval_from: 0, review: { answer: approve, by: "durable:ops" }, expect: { status: accepted } }
+      - { gate: C, do: consume, approval_from: 0, key: m1, tenant: t2, expect: { error: hitl.not_found } }
+      - { gate: C, do: consume, approval_from: 0, key: m1, tenant: t1, expect: { status: approved, consumed: true } }
+      - { gate: D, do: consume, approval_from: 0, key: m1, tenant: t1, expect: { status: approved, consumed: true } }
+      - { gate: D, do: consume, approval_from: 0, key: m2, tenant: t1, expect: { status: denied, code: hitl.already_used } }
+      - { gate: D, do: settle, key: m1, tenant: t1, ok: true, expect: { changed: true } }
+      - { gate: E, do: execution, key: m1, tenant: t1, expect: { found: true, settled: true } }
+      - { gate: E, do: execution, key: m1, tenant: t2, expect: { found: false } }
+    expect: { executed: [] }
+  - name: an approval bound to one execution key refuses every other key
+    steps:
+      - { gate: A, do: authorize, action: { tool: deploy, call_id: d10 }, bind: msg-10, wait: false, expect: { status: pending } }
+      - { gate: B, do: respond, approval_from: 0, review: { answer: approve, by: "durable:ops" }, expect: { status: accepted } }
+      - { gate: C, do: authorize, action: { tool: deploy, call_id: d10 }, key: other, expect: { status: denied, code: hitl.execution_key_mismatch } }
+      - { gate: C, do: consume, approval_from: 0, key: other, expect: { status: denied, code: hitl.execution_key_mismatch } }
+      - { gate: D, do: consume, approval_from: 0, key: msg-10, expect: { status: approved, consumed: true } }
+    expect: { executed: [] }
+  - name: executionKey call_id binds the approval to the action's call id
+    steps:
+      - { gate: A, do: authorize, action: { tool: deploy, call_id: msg-11 }, key: call_id, expect: { status: pending } }
+      - { gate: B, do: respond, approval_from: 0, review: { answer: approve, by: "durable:ops" }, expect: { status: accepted } }
+      - { gate: C, do: authorize, action: { tool: deploy, call_id: msg-11 }, key: anything, expect: { status: denied, code: hitl.execution_key_mismatch } }
+      - { gate: D, do: authorize, action: { tool: deploy, call_id: msg-11 }, key: call_id, expect: { status: approved, consumed: true } }
+    expect: { executed: [] }

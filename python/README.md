@@ -8,8 +8,7 @@ a tamper-evident receipt for all of it.
 Status: in development (v0.1). Python >= 3.11. The TypeScript twin is `@viewportai/hitl`; both pass the same
 conformance vectors.
 
-Not yet on npm or PyPI; the first release is planned for December 2026. Until then, run it from a checkout, next to
-a `core` checkout it builds against:
+Packages are not on npm/PyPI yet; install from source (next to a `core` checkout it builds against):
 
 ```sh
 mkdir viewport && cd viewport
@@ -18,11 +17,6 @@ git clone https://github.com/viewportai/hitl.git
 cd hitl && uv run --no-dev --project python python examples/python/quickstart/main.py
 ```
 
-Once published:
-
-```bash
-pip install viewport-hitl            # Python >= 3.11
-```
 
 | Extra | Adds |
 | --- | --- |

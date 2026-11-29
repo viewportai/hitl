@@ -64,3 +64,16 @@ export const errorType = (e: unknown): string =>
         ? "Error"
         : e.constructor.name
       : typeof e;
+
+/**
+ * Execution keys are tenant-scoped: two tenants may use the same key. A tenant's key is stored as
+ * `<key>\u001f<tenant>` (U+001F cannot appear in a caller's key); callers always see and pass the plain key.
+ */
+const KEY_SEP = "\u001f";
+export const storedKey = (key: string, tenant: string | null | undefined): string =>
+  tenant === null || tenant === undefined ? key : `${key}${KEY_SEP}${tenant}`;
+export const callerKey = (stored: string): string => {
+  const i = stored.indexOf(KEY_SEP);
+  return i < 0 ? stored : stored.slice(0, i);
+};
+export const badKey = (key: string): boolean => key.includes(KEY_SEP);

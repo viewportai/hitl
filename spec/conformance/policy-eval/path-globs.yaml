@@ -1,0 +1,31 @@
+name: path globs through the policy's tri-state
+# Core's glob semantics: a pattern containing "/" matches the lexically normalized path ("//" and "./" collapse, ".."
+# resolves within the path); a ".." that escapes the root, or a NUL, is indeterminate (allow rules do not apply, deny
+# and ask rules do). No symlink resolution; case-sensitive.
+policy:
+  rules:
+    tmp-reads: { allow: read_file, when: { args: { path: { glob: "/tmp/**" } } } }
+    no-etc: { deny: write_file, when: { args: { path: { glob: "/etc/**" } } } }
+    writes: { allow: write_file }
+cases:
+  - name: a traversal out of the allowed tree is not allowed (default deny)
+    action: { tool: read_file, args: { path: /tmp/../etc/passwd } }
+    expect: { effect: deny, rules: [] }
+  - name: a ".." that stays inside the tree normalizes and matches
+    action: { tool: read_file, args: { path: /tmp/a/../b } }
+    expect: { effect: allow, rules: [tmp-reads] }
+  - name: doubled slashes collapse
+    action: { tool: read_file, args: { path: /tmp//x } }
+    expect: { effect: allow, rules: [tmp-reads] }
+  - name: a "./" segment collapses
+    action: { tool: read_file, args: { path: /tmp/./x } }
+    expect: { effect: allow, rules: [tmp-reads] }
+  - name: a ".." escaping the root is indeterminate, so the allow rule does not apply
+    action: { tool: read_file, args: { path: /../tmp/x } }
+    expect: { effect: deny, rules: [], trace: { tmp-reads: unknown } }
+  - name: a deny rule catches a traversal into its tree
+    action: { tool: write_file, args: { path: /tmp/../etc/passwd } }
+    expect: { effect: deny, rules: [no-etc] }
+  - name: a ".." escaping the root makes a deny rule apply (indeterminate)
+    action: { tool: write_file, args: { path: /../etc/passwd } }
+    expect: { effect: deny, rules: [no-etc], trace: { no-etc: unknown } }

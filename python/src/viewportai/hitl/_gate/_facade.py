@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 
     from .._authorization import Authorization
     from .._scope import FakeScope
+    from .._types import Execution
     from .._webhooks import WebhookApp
     from ..approvers import Approver
     from ..channel import (
@@ -355,6 +356,7 @@ class Gate:
         create: bool = True,
         tool_call_id: str | None = None,
         execution_key: str | None = None,
+        bind_execution_key: str | None = None,
     ) -> Authorization:
         """The full lifecycle: evaluate, create or find the approval, ask approvers, wait or suspend, consume. Never
         raises for denied, expired or pending outcomes. Raises ``HitlError("hitl.key_required")`` in suspend mode
@@ -376,7 +378,25 @@ class Gate:
             create=create,
             tool_call_id=tool_call_id,
             execution_key=execution_key,
+            bind_execution_key=bind_execution_key,
         )
+
+    async def consume(
+        self, approval_id: str, *, execution_key: str, tenant: str | None = None, args: object = None
+    ) -> Authorization:
+        """Consume an approved approval by id, in a process that has the id but not the original call (a gateway's
+        verify-and-consume). Another tenant's id is ``hitl.not_found``. Requires the approval to be approved,
+        re-evaluates the current policy with fresh facts on the approved args (the edited ones, if edited), reserves
+        limits and records the execution under ``execution_key``. Re-entrant: the same key and approval return the
+        same grant; another key on a consumed approval is ``hitl.already_used``; a bound approval takes only its key
+        (``hitl.execution_key_mismatch``). When the stored args were redacted, pass ``args`` (they must digest to the
+        approved ones)."""
+        return await self._flow.consume_by_id(approval_id, execution_key=execution_key, tenant=tenant, args=args)
+
+    async def execution(self, key: str, *, tenant: str | None = None) -> Execution | None:
+        """An execution record by key, tenant-checked (another tenant's record reads as None): how a key ended, for
+        an idempotent verify after settle (a retry or a reconcile)."""
+        return await self._executions.execution(key, tenant=tenant)
 
     async def rotate_redact_key(self, tenant: str | None = None) -> None:
         """Replace the stored redaction key for a tenant (``redact_key="store"`` only; explicit rotation). Markers
@@ -387,10 +407,10 @@ class Gate:
         """What ``gate.webhooks()`` routes to: the configured channels, or the implicit Console channel."""
         return self._c.inbound_channels()
 
-    async def renew(self, execution_key: str, *, owner: str) -> bool:
+    async def renew(self, execution_key: str, *, owner: str, tenant: str | None = None) -> bool:
         """Extend a derived key's lease while its owner still holds it: compare-and-set on the owner. False when
         the lease was lost (taken over, settled or unknown)."""
-        return await self._executions.renew(execution_key, owner=owner)
+        return await self._executions.renew(execution_key, owner=owner, tenant=tenant)
 
     async def settle(
         self,
