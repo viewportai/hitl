@@ -31,7 +31,7 @@ Path conditions in policies use core's path glob semantics: lexical normalizatio
 indeterminate (fails closed), and no symlink resolution. A tool that touches the filesystem should resolve and
 re-check the real path itself; a policy sees the path the agent passed.
 
-## Known limits
+## Known limits in 0.1.0
 
 Documented behavior of v0.1 that matters for security. Each is a design limit, not an open bug.
 
@@ -58,6 +58,12 @@ Documented behavior of v0.1 that matters for security. Each is a design limit, n
 - **Approval routing that reads model-written args.** `to:` routing that reads model-written args (`$.args.*`) lets
   the model choose where the approval card goes; route from `context` instead. `viewport-hitl check` warns
   (`model_routed_approver`).
+- **Edits over redacted requests replace every masked value.** With `edits: redacted`, an edit must supply a real
+  value for every masked field; an edit that still holds a redaction marker is refused (`hitl.edit_touches_redacted`).
+  Restoring unchanged masked values from the original args is not in 0.1.0.
+- **Session grants through Claude Agent SDK `can_use_tool` need `session`.** The SDK gives `can_use_tool` no session
+  id, so it stores session grants only when the host passes `session`; without it, each call is asked again. See
+  [Claude Agent SDK](docs/guides/claude-agent-sdk.mdx).
 - **Heuristic redaction is best effort.** Only declared secrets (`x-viewport-secret`, `writeOnly`,
   `format: password`, or policy `secrets:`) are guaranteed to be masked. See
   [Approvals](docs/concepts/approvals.mdx).

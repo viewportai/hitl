@@ -123,6 +123,7 @@ Packages are not on npm/PyPI yet; install from source:
 ```sh
 mkdir viewport && cd viewport
 git clone https://github.com/viewportai/core.git
+git -C core checkout ed0dabc   # the core version hitl 0.1.0 is tested against
 git clone https://github.com/viewportai/hitl.git
 (cd core && make setup-ts build-ts)
 cd hitl && make setup build-ts
@@ -156,6 +157,7 @@ HITL builds against a `core` checkout next to it:
 ```sh
 mkdir viewport && cd viewport
 git clone https://github.com/viewportai/core.git
+git -C core checkout ed0dabc   # the core version hitl 0.1.0 is tested against
 git clone https://github.com/viewportai/hitl.git
 cd hitl
 ```

@@ -13,6 +13,7 @@ Reading this on GitHub? The `<include>` tags below are filled in on
 ```sh
 mkdir viewport && cd viewport
 git clone https://github.com/viewportai/core.git
+git -C core checkout ed0dabc   # the core version hitl 0.1.0 is tested against
 git clone https://github.com/viewportai/hitl.git
 (cd core && make setup-ts build-ts)
 cd hitl && make setup build-ts
@@ -33,6 +34,7 @@ with corepack. On Node 25 and later corepack is not bundled; `make` falls back t
 ```sh
 mkdir viewport && cd viewport
 git clone https://github.com/viewportai/core.git
+git -C core checkout ed0dabc   # the core version hitl 0.1.0 is tested against
 git clone https://github.com/viewportai/hitl.git
 (cd core && make setup-ts build-ts)
 cd hitl && make setup build-ts

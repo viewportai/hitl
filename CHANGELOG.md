@@ -6,7 +6,8 @@ All notable changes to this project are documented here. The format follows
 ## [0.1.0] - Unreleased
 
 Nothing has been published yet. This section describes what 0.1.0 contains: the TypeScript package
-`@viewportai/hitl` and the Python package `viewport-hitl` (import `from viewportai import hitl`), built on
+`@viewportai/hitl` 0.1.0 (npm) and the Python package `viewport-hitl` 0.1.0 (PyPI, import
+`from viewportai import hitl`), built on
 `@viewportai/core` / `viewport-core`, with the same concepts, names, wire shapes and error codes in both.
 
 ### Policies
@@ -77,9 +78,9 @@ Nothing has been published yet. This section describes what 0.1.0 contains: the 
   is not found by `settle`: it fails closed (`hitl.unknown_execution`) and the sweep releases it as unsettled. This is
   pre-release, so there is no migration.
 
-### Known limits
+### Known limits in 0.1.0
 
-Security-relevant limits are listed in [SECURITY.md](./SECURITY.md#known-limits).
+Security-relevant limits are listed in [SECURITY.md](./SECURITY.md#known-limits-in-010).
 
 - The TypeScript terminal channel keeps stdin closed after end of input; the Python channel reads again. A documented
   divergence.
@@ -99,6 +100,11 @@ Security-relevant limits are listed in [SECURITY.md](./SECURITY.md#known-limits)
   `hitl.openai_agents.tools(gate, ...)`. Hosted MCP `on_approval` is TypeScript only in 0.1.
 - The TypeScript SQLite store uses `node:sqlite` on Node 22.13 or later, else the optional `better-sqlite3` peer.
 - `better-sqlite3` 13 needs Node 22.14 or later (it crashes on Node 22.12 and 22.13); use 12.x on older Node 22.
+- `hitl.args_unstable` is raised only by the TypeScript LangGraph and OpenAI Agents adapters; core tools raise
+  `core.tool_args_unstable`.
+- Python typing: `mypy --strict` runs on the package source only; the test suite is type-checked with pyright (strict).
+- Extra (undeclared) arguments: Python's pydantic-derived tools reject them, while a TS tool accepts them and passes them
+  to `execute` unless its input schema sets `additionalProperties: false`.
 
 ### Planned for 0.2.0
 

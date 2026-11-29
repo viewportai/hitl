@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: hitl }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: viewportai/core, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", persist-credentials: false }
+        with: { repository: viewportai/core, ref: ed0dabc850797cfa912b48144f6c84f1a6b49da8, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", persist-credentials: false }
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { package_json_file: hitl/package.json }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: hitl }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: viewportai/core, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", persist-credentials: false }
+        with: { repository: viewportai/core, ref: ed0dabc850797cfa912b48144f6c84f1a6b49da8, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", persist-credentials: false }
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with: { python-version: "${{ matrix.python }}", cache-dependency-glob: hitl/python/uv.lock }
       - run: make setup-py lint-py types-py test-py build-py
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: hitl }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: viewportai/core, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", persist-credentials: false }
+        with: { repository: viewportai/core, ref: ed0dabc850797cfa912b48144f6c84f1a6b49da8, path: core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", persist-credentials: false }
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { package_json_file: hitl/package.json }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
