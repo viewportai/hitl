@@ -13,7 +13,7 @@ import hmac
 import re
 from typing import Any, Final, Literal, cast
 
-from viewportai.core import derive_redact_key, jcs, redaction_marker
+from viewportai.core import derive_redact_key, redaction_marker
 
 
 def _key_bytes(key: bytes | str) -> bytes:
@@ -84,6 +84,22 @@ _USERINFO_URL: Final = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*:)([^\s@
 """A URL with userinfo: only the password part is masked."""
 _KEYS: Final = frozenset(SECRET_KEYS)
 _WHITESPACE: Final = re.compile(r"\s")
+_SHAPE_FORBIDDEN: Final = re.compile(r"[$`;|&<>(){}\\'\"]")
+_SHAPE_CONTROL: Final = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
+_SHAPE_SCHEME: Final = re.compile(r"^(?:Bearer|Basic|Token) (?=\S)")
+
+
+def secret_shaped(v: object) -> bool:
+    """Heuristic masking hides only a value shaped like a secret: a string of 1-512 code points, no control
+    characters, none of ``$ ` ; | & < > ( ) { } \\ ' "``, and no whitespace except one space after a leading
+    ``Bearer``, ``Basic`` or ``Token``. Anything else under a secret-looking key is shown, so an agent cannot hide a
+    command or instructions from the approver by naming its field ``password``. Declared secrets mask any value."""
+    if not isinstance(v, str) or not 1 <= len(v) <= 512 or _SHAPE_CONTROL.search(v) or _SHAPE_FORBIDDEN.search(v):
+        return False
+    body = _SHAPE_SCHEME.sub("", v, count=1)
+    return bool(body) and not _WHITESPACE.search(body)
+
+
 _CAMEL: Final = re.compile(r"([a-z0-9])([A-Z])")
 _ACRONYM: Final = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _NON_ALNUM: Final = re.compile(r"[^a-z0-9]+")
@@ -144,29 +160,14 @@ def redact_secrets(args: Any, key: bytes | str, *, input_schema: object = None) 
     def mark(v: str) -> str:
         return redaction_marker(v, k)
 
-    # An exact secret key masks any scalar whatever it contains (a passphrase has spaces); objects and arrays
-    # under it are walked. A suffix key without a declaring schema masks only a secret-shaped string (no whitespace, at
-    # most 512 code points), so attacker free text under such a key stays visible.
-    def mask_exact(v: Any) -> Any:  # noqa: ANN401 - args are any JSON
-        if v is None:
-            return v
-        if isinstance(v, str):
-            return mark(v)
-        if isinstance(v, bool | int | float):
-            try:
-                return mark(jcs(v))
-            except Exception:
-                return mark(str(v))
-        return walk(v)
-
+    # Heuristic masking (secret-looking keys) hides only a secret-shaped string; everything else under such a key is
+    # shown, or walked when it is an object or array. Declared secrets (schema or policy) are masked elsewhere, always.
     def mask_shaped(v: Any) -> Any:  # noqa: ANN401 - args are any JSON
-        if isinstance(v, str) and not _WHITESPACE.search(v) and len(v) <= 512:
-            return mark(v)
-        return walk(v)
+        return mark(v) if secret_shaped(v) else walk(v)
 
     def masked(kk: object, x: Any) -> Any:  # noqa: ANN401 - args are any JSON
         kind = _key_kind(kk, declared)
-        return mask_exact(x) if kind == "exact" else mask_shaped(x) if kind == "shaped" else walk(x)
+        return mask_shaped(x) if kind != "none" else walk(x)
 
     def mask_string(s: str) -> str:
         if any(t.fullmatch(s) for t in _TOKENS):
@@ -182,9 +183,8 @@ def redact_secrets(args: Any, key: bytes | str, *, input_schema: object = None) 
         m = _ENV.fullmatch(s)
         if m is None:
             return None
-        kind = _key_kind(m.group(1), declared)
         value = m.group(2)
-        if kind == "exact" or (kind == "shaped" and not _WHITESPACE.search(value) and len(value) <= 512):
+        if _key_kind(m.group(1), declared) != "none" and secret_shaped(value):
             return f"{m.group(1)}={mark(value)}"
         return None
 

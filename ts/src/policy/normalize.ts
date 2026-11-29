@@ -166,7 +166,10 @@ export interface NormalizeOptions {
 
 class Issues {
   readonly list: SpecIssue[] = [];
-  constructor(private readonly options: NormalizeOptions) {}
+  private readonly options: NormalizeOptions;
+  constructor(options: NormalizeOptions) {
+    this.options = options;
+  }
   add(path: readonly (string | number)[], code: string, message: string, suggestion?: string): void {
     const pos = this.options.locate?.(path);
     this.list.push({

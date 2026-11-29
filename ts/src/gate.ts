@@ -32,7 +32,9 @@ import {
   jcs,
   type StandardJsonSchema,
   type Tool,
+  type ToolCall,
   type ToolContext,
+  type ToolNext,
   toolMiddleware,
   wrapTool,
 } from "@viewportai/core";
@@ -40,6 +42,7 @@ import { scopeKeys } from "./approval/grants.js";
 import type { approvalRequest } from "./approval/request.js";
 import type { Authorization } from "./authorization.js";
 import type { Channel, RespondResult } from "./channel/types.js";
+import { HitlError } from "./errors.js";
 import { Approvals } from "./gate/approvals.js";
 import { AuthorizeFlow } from "./gate/authorize.js";
 import { GateContext } from "./gate/context.js";
@@ -58,7 +61,6 @@ import {
   type Scorer,
   type ToolCallOptions,
 } from "./gate/options.js";
-import { coreParser, stableArgs } from "./gate/stable.js";
 import type { ToolArgs } from "./gate/tools.js";
 import { type WebhookOptions, webhookHandler } from "./gate/webhooks.js";
 import type { Decision } from "./policy/evaluate.js";
@@ -92,6 +94,32 @@ export type {
 } from "./gate/options.js";
 export { gatedBy } from "./gate/options.js";
 export type { WebhookOptions } from "./gate/webhooks.js";
+
+/**
+ * Every top-level argument as a bracket JSONPath (`$['card']`, `$[0]`), to mask the whole arguments.
+ * TODO(core): `call.mask(["$"])` masks nothing (core's applyMasks skips the root path, where the last step is
+ * undefined). Switch back to `["$"]` once core masks the root.
+ */
+export function allArgPaths(args: unknown): string[] {
+  if (Array.isArray(args)) return args.map((_, i) => `$[${i}]`);
+  if (args === null || typeof args !== "object") return [];
+  return Object.keys(args).map((k) => `$['${k.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}']`);
+}
+
+/**
+ * Policy secret paths are JSONPaths over the action; core masks JSONPaths over the arguments. `$.args...` (or a
+ * wildcard in its place) maps to `$...`, and a recursive `$..x` applies to the arguments as is; paths into other parts
+ * of the action are not arguments.
+ */
+export function argPathsOf(actionPaths: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const p of actionPaths) {
+    const m = /^\$(?:\.args(?=$|[.[])|\['args'\]|\["args"\]|\.\*(?=$|[.[])|\[\*\])(.*)$/.exec(p);
+    if (m) out.add(`$${m[1]}`);
+    else if (p.startsWith("$..")) out.add(p);
+  }
+  return [...out];
+}
 
 export class Gate {
   readonly #ctx: GateContext;
@@ -326,8 +354,7 @@ export class Gate {
     if (mark?.gate === this) return tool;
     const inner = (mark?.tool ?? tool) as Tool<A, R>;
     const schema = inner.input_schema;
-    const parser = coreParser(tool) ?? coreParser(inner);
-    const mw = toolMiddleware(async (call, next) => {
+    const gateCall = async (call: ToolCall, next: ToolNext): Promise<unknown> => {
       const per = (call.context.attributes?.hitl ?? {}) as ToolCallOptions;
       // A resource callback that throws must not drop the field a deny or ask rule may match on: fail closed below.
       let resource = per.resource;
@@ -350,6 +377,24 @@ export class Gate {
           ? { context: { ...(defaults.context ?? {}), ...(per.context ?? {}) } }
           : {}),
       };
+      // Policy `secrets:` for this call's tenant are masked in everything core records from it (the refused call's
+      // event too). A policy that cannot be resolved masks the whole arguments: fail closed.
+      let paths: string[] = ["$"];
+      try {
+        const env = await this.#ctx.envFor(action.tenant ?? this.#ctx.options.tenant ?? null);
+        paths = argPathsOf(env.policy.secretPaths(inner.name));
+      } catch {
+        // authorize below refuses this tenant (hitl.policy_unavailable); until then the whole arguments are masked.
+      }
+      if (paths.length > 0) {
+        try {
+          call.mask(paths.includes("$") ? [...paths.filter((p) => p !== "$"), ...allArgPaths(call.args)] : paths);
+        } catch (e) {
+          // A path core cannot use (core.path_invalid) never fails open: mask everything and refuse the call.
+          call.mask(allArgPaths(call.args));
+          throw e;
+        }
+      }
       // Per-call attributes never pick the execution identity: consume, executionKey and key are host options only.
       const {
         actor: _a,
@@ -378,13 +423,19 @@ export class Gate {
         ...(currentSpanId() !== undefined ? { toolCallId: currentSpanId() as string } : {}),
       });
       auth.raiseForStatus();
-      // Core passes args JCS-equal to the call's validated args straight through and validates other args once;
-      // edited args must survive that validation unchanged, so what runs is what the approver approved.
+      // The granted args are what runs. Unedited: the call's own view, no substitution. Edited: core validates them
+      // into a fresh view (refusing a validator that would change them again), the view must digest to what the
+      // approver approved, and next(view) runs it and records it as the args that ran.
       const granted = auth.args;
-      let runWith: unknown = granted;
+      let view: unknown;
       if (jcs(granted as never) !== jcs(call.args as never)) {
         try {
-          runWith = await stableArgs(parser, granted, inner.name);
+          view = await call.revalidate(granted);
+          const approval = auth.approval;
+          const approved = approval ? (approval.granted_digest ?? approval.action_digest) : null;
+          const presented = approval ? this.#evaluation.digestFor({ ...auth.action, args: view }, approval) : "";
+          if (approved === null || presented !== approved)
+            throw new HitlError("hitl.digest_mismatch", "The args to run differ from what was approved; nothing ran");
         } catch (e) {
           await auth.failed(e);
           throw e;
@@ -393,7 +444,7 @@ export class Gate {
       let result: unknown;
       const stop = auth.keepAlive();
       try {
-        result = await next(runWith, call.context);
+        result = await (view === undefined ? next() : next(view, call.context));
       } catch (e) {
         stop();
         await auth.failed(e);
@@ -402,7 +453,10 @@ export class Gate {
       stop();
       await auth.succeeded();
       return result;
-    });
+    };
+    // The name core records as `viewport.args.substituted_by` when edited args run.
+    Object.defineProperty(gateCall, "name", { value: "hitl" });
+    const mw = toolMiddleware(gateCall);
     const wrapped = wrapTool(inner, mw) as Tool<A, R>;
     Object.defineProperty(wrapped, GATED, { value: { gate: this, tool: inner }, enumerable: false });
     return wrapped;

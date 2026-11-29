@@ -42,6 +42,13 @@ if (!process.stdin.isTTY) {
 
 assert.equal(await issueRefund({ order_id: "A-1001", amount: 20 }), "Refunded $20 on A-1001");
 
+// A negative amount never runs, with or without a person.
+await assert.rejects(issueRefund({ order_id: "A-1003", amount: -900 }), (e: unknown) => {
+  assert.ok(e instanceof ActionDenied);
+  assert.deepEqual((e.authorization as Authorization).decision.rules, ["negative-refunds"]);
+  return true;
+});
+
 // #region test
 await fakeApprovals.run({ answer: "approve" }, async (approvals) => {
   assert.equal(await issueRefund({ order_id: "A-1002", amount: 900 }), "Refunded $900 on A-1002");

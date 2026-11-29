@@ -81,6 +81,7 @@ const click = await slackRequest({
   signingSecret: SLACK_SIGNING_SECRET,
   approvalId: pending.viewport.approval_id,
   digest: pending.viewport.action_digest,
+  approver: "support-leads", // the card was sent for this approver; the click counts only for it
   userId: "ULEAD",
   now: clock.now(),
 });

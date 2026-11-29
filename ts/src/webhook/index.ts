@@ -13,6 +13,7 @@ import type { Channel, Inbound, Receiver } from "../channel/types.js";
 
 export type { FetchLike } from "../channel/util.js";
 
+import { BAD_REVIEWER_BODY, reviewerNamed } from "../channel/identity.js";
 import { defaultFetch, env, type FetchLike, required } from "../channel/util.js";
 import {
   DEFAULT_TOLERANCE_S,
@@ -109,6 +110,8 @@ export function webhook(options: WebhookOptions = {}): Channel {
       }
       if (typeof b.by !== "string" || typeof b.digest !== "string")
         return { reply: { status: 400, body: "by and digest are required" } };
+      // An empty or blank by would be the channel itself, not a person: refused.
+      if (!reviewerNamed(`webhook:${name}:${b.by}`)) return { reply: { status: 400, body: BAD_REVIEWER_BODY } };
       return {
         approvalId: b.approval_id,
         review: {

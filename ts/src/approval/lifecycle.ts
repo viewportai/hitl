@@ -1,4 +1,6 @@
 import { isoTimestamp } from "@viewportai/core";
+import { EDIT_TOUCHES_REDACTED, hasRedactionMarker } from "../channel/hidden.js";
+import { BAD_REVIEWER, reviewerNamed } from "../channel/identity.js";
 import type { ApproverSpec } from "../policy/normalize.js";
 import type { Approval, Effect, Requirement, Review } from "../types.js";
 
@@ -43,8 +45,9 @@ export function identityChannel(by: string): string {
   const namespace = by.slice(0, i);
   if (namespace === "webhook") {
     const j = by.indexOf(":", i + 1);
-    // `webhook:<channel>:<by>`: the channel that authenticated it. A bare `webhook:<x>` (from code) stays `webhook`.
-    if (j > i + 1 && j < by.length - 1) return by.slice(i + 1, j);
+    // `webhook:<channel>:<by>`: the channel that authenticated it, even with an empty last segment (never another
+    // channel). A bare `webhook:<x>` (from code) stays `webhook`.
+    if (j > i + 1) return by.slice(i + 1, j);
   }
   return namespace;
 }
@@ -209,6 +212,7 @@ export function applyReview(approval: Approval, review: Review, ctx: ReviewConte
       message: "The review is for a different version of this action",
     };
   }
+  if (!reviewerNamed(review.by)) return { kind: "rejected", approval, ...BAD_REVIEWER };
   const names = [...new Set(approval.requirements.map((r) => r.approver))];
   // Self-approval runs before membership, so a host reviewer is never asked about the requester themself.
   const declared = names.filter((n) => structurallyEligible(review.by, n, ctx));
@@ -269,6 +273,8 @@ export function applyReview(approval: Approval, review: Review, ctx: ReviewConte
         message: "This approval does not allow edits",
       };
     }
+    // An edit that still carries a redaction marker would run the marker in place of the secret.
+    if (hasRedactionMarker(review.edited_args)) return { kind: "rejected", approval, ...EDIT_TOUCHES_REDACTED };
     const edit = ctx.edit;
     if (!edit) throw new Error("applyReview: edited_args needs ctx.edit (the gate re-evaluates the edited action)");
     if (edit.effect === "deny") {

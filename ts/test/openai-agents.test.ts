@@ -42,7 +42,10 @@ type Step = { call: { name: string; args: unknown; id: string } } | { text: stri
 /** A scripted Model: each getResponse returns the next step. Records the inputs it saw. */
 class ScriptedModel implements Model {
   readonly seen: ModelRequest[] = [];
-  constructor(private readonly steps: Step[]) {}
+  private readonly steps: Step[];
+  constructor(steps: Step[]) {
+    this.steps = steps;
+  }
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
     this.seen.push(request);
     const step = this.steps.shift() ?? { text: "done" };

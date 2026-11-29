@@ -133,6 +133,23 @@ export function declaredKeys(schema: unknown, out: Set<string> = new Set()): Set
   return out;
 }
 
+const SHAPE_FORBIDDEN = /[$`;|&<>(){}\\'"]/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
+const SHAPE_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * Could this value be a secret, rather than text an approver must read? A string of 1-512 code points, no control
+ * characters, none of $ ` ; | & < > ( ) { } \ ' ", and no whitespace except one space after a leading `Bearer`,
+ * `Basic` or `Token`. Heuristic (key-based) masking hides only such values; everything else is shown.
+ */
+export function secretShaped(v: unknown): v is string {
+  if (typeof v !== "string") return false;
+  const n = [...v].length;
+  if (n < 1 || n > 512 || SHAPE_CONTROL.test(v) || SHAPE_FORBIDDEN.test(v)) return false;
+  const body = v.replace(/^(?:Bearer|Basic|Token) (?=\S)/, "");
+  return body.length > 0 && !/\s/.test(body);
+}
+
 /**
  * Mask secrets by key and by whole-string value, recursively, with markers keyed by `key` (at least 16 bytes; the
  * gate passes its redaction key). Returns a new value; the input is not changed.
@@ -144,17 +161,11 @@ export function redactSecrets(
 ): unknown {
   const declared = options.inputSchema === undefined ? undefined : declaredKeys(options.inputSchema);
   const mark = (v: string) => redactionMarker(v, key);
-  // An exact secret key masks any scalar whatever it contains (a passphrase has spaces); objects and arrays under
-  // it are walked. A suffix key without a declaring schema masks only a secret-shaped string (no whitespace, at most
-  // 512 code points), so attacker free text under such a key stays visible.
-  const maskExact = (v: unknown): unknown => {
-    if (v === null || v === undefined) return v;
-    if (typeof v === "string") return mark(v);
-    if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return mark(String(v));
-    return walk(v);
-  };
-  const maskShaped = (v: unknown): unknown =>
-    typeof v === "string" && !/\s/.test(v) && [...v].length <= 512 ? mark(v) : walk(v);
+  // Heuristic masking never hides text the approver must read: under a secret-looking key (exact or suffix) only a
+  // secret-shaped string is masked (see `secretShaped`); free text, commands and non-strings stay visible (non-strings
+  // are walked). Declared secrets are masked whatever they contain, before this runs.
+  const maskExact = (v: unknown): unknown => (secretShaped(v) ? mark(v) : walk(v));
+  const maskShaped = maskExact;
   const maskString = (s: string): string => {
     if (TOKENS.some((re) => re.test(s))) return mark(s);
     const url = USERINFO_URL.exec(s);
@@ -171,8 +182,7 @@ export function redactSecrets(
     if (!m) return undefined;
     const kind = keyKind(m[1] as string, declared);
     const value = m[2] as string;
-    if (kind === "exact" || (kind === "shaped" && !/\s/.test(value) && [...value].length <= 512))
-      return `${m[1]}=${mark(value)}`;
+    if (kind !== "none" && secretShaped(value)) return `${m[1]}=${mark(value)}`;
     return undefined;
   };
   const walk = (v: unknown): unknown => {

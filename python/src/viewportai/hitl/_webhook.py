@@ -18,6 +18,7 @@ from viewportai.core import iso_timestamp, new_id
 from ._errors import HitlError
 from ._http import Transport, default_transport, env, required
 from ._types import Approval, Delivery, ReviewInput
+from .approval._lifecycle import reviewer_named
 from .channel import InboundRequest, InboundResponse, InboundReview, Rejected, Verified
 from .crypto import DEFAULT_TOLERANCE_S, standard_webhook_headers, status_request_payload, verify_standard_webhook
 
@@ -74,6 +75,9 @@ class WebhookReceiver:
             return InboundResponse(400, "expected { approval_id, answer, by, digest }")
         if not isinstance(d.get("by"), str) or not isinstance(d.get("digest"), str):
             return InboundResponse(400, "by and digest are required")
+        # An empty or blank by would be the channel itself, not a person: refused.
+        if not reviewer_named(f"webhook:{self._c.name}:{d['by']}"):
+            return InboundResponse(400, "hitl.bad_request: by must name the reviewer")
         return InboundReview(
             approval_id=d["approval_id"],
             review=ReviewInput(

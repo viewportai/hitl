@@ -37,7 +37,7 @@ function covers(d: Rule, p: string): boolean {
 }
 
 /** Paths a matcher reads under `args`: `{ args: { amount: ... } }` gives `amount`. */
-function argPaths(spec: unknown): string[] {
+export function argPaths(spec: unknown): string[] {
   if (typeof spec !== "object" || spec === null || Array.isArray(spec)) return [];
   const args = (spec as Record<string, unknown>).args;
   if (typeof args !== "object" || args === null || Array.isArray(args)) return [];
@@ -185,7 +185,7 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
       }
     }
     for (const r of policy.rules) {
-      if (r.effect === "allow" || !r.when) continue;
+      if (!r.when) continue;
       for (const p of argPaths(r.when.spec)) {
         const named = options.tools.filter((t) => r.toolMatcher.match(t.name).passed);
         const known = named.filter((t) => t.input_schema && typeof t.input_schema.properties === "object");
@@ -193,8 +193,9 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
           known.length > 0 &&
           known.every((t) => !match({ fields: { [p]: { exists: true } } }, t.input_schema?.properties).passed)
         ) {
+          // On an ask or deny rule a dead path silently turns the gate off (a misspelled field): an error.
           out.push({
-            level: "warning",
+            level: r.effect === "allow" ? "warning" : "error",
             code: "dead_path",
             ...at(r, ".when"),
             message: `args.${p} is in no input schema of the tools this rule names; the rule never applies`,

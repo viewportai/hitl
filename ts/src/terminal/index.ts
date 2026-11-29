@@ -10,6 +10,8 @@ import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
+import { EDIT_TOUCHES_REDACTED, escapeInvisible, hasRedactionMarker, hiddenLine } from "../channel/hidden.js";
+import { BAD_REVIEWER, reviewerNamed } from "../channel/identity.js";
 import type { ApprovalRequest, Channel } from "../channel/types.js";
 import { shortDigest } from "../digest.js";
 import { HitlError } from "../errors.js";
@@ -27,9 +29,13 @@ export interface TerminalChannelOptions {
   editor?: (json: string) => string;
 }
 
-/** Strip terminal control sequences from model-written text so args cannot repaint the prompt. */
+/**
+ * Neutralize model-written text so args cannot repaint the prompt or disguise themselves: control sequences become
+ * `?`, and bidi overrides and invisible characters (U+202A-202E, U+2066-2069, U+200B-200F, U+061C, U+FEFF) are shown
+ * as `\\uXXXX`.
+ */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
-const clean = (s: string): string => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "?");
+const clean = (s: string): string => escapeInvisible(s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "?"));
 
 function defaultIdentity(): string {
   let user = "unknown";
@@ -41,14 +47,64 @@ function defaultIdentity(): string {
   return `terminal:${user}@${hostname()}`;
 }
 
+/**
+ * The editor command: `VISUAL`, else `EDITOR` (an empty or blank value counts as unset), else `vi`, split into words
+ * the way a POSIX shell does (single quotes literal, double quotes with backslash escapes, backslash outside quotes),
+ * so `EDITOR="code --wait"` runs `code` with `--wait`. Never run through a shell.
+ */
+export function editorCommand(env: Record<string, string | undefined>): string[] {
+  for (const v of [env.VISUAL, env.EDITOR]) {
+    if (v === undefined || v.trim() === "") continue;
+    const words = shellWords(v);
+    if (words.length > 0) return words;
+  }
+  return ["vi"];
+}
+
+export function shellWords(s: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let started = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] as string;
+    if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      if (end < 0) throw new Error("unterminated single quote in the editor command");
+      cur += s.slice(i + 1, end);
+      i = end;
+      started = true;
+    } else if (c === '"') {
+      i++;
+      for (; i < s.length && s[i] !== '"'; i++) {
+        if (s[i] === "\\" && i + 1 < s.length && '"\\$`\n'.includes(s[i + 1] as string)) i++;
+        cur += s[i];
+      }
+      if (i >= s.length) throw new Error("unterminated double quote in the editor command");
+      started = true;
+    } else if (c === "\\") {
+      if (i + 1 < s.length) cur += s[++i];
+      started = true;
+    } else if (/\s/.test(c)) {
+      if (started) out.push(cur);
+      cur = "";
+      started = false;
+    } else {
+      cur += c;
+      started = true;
+    }
+  }
+  if (started) out.push(cur);
+  return out;
+}
+
 function openEditor(json: string): string {
   const dir = mkdtempSync(join(tmpdir(), "viewport-hitl-"));
   const file = join(dir, "args.json");
   try {
     writeFileSync(file, json);
-    const editor = process.env.VISUAL ?? process.env.EDITOR ?? "vi";
-    const r = spawnSync(editor, [file], { stdio: "inherit", shell: false });
-    if (r.status !== 0) throw new Error(`${editor} exited with ${r.status}`);
+    const [command, ...args] = editorCommand(process.env);
+    const r = spawnSync(command as string, [...args, file], { stdio: "inherit", shell: false });
+    if (r.status !== 0) throw new Error(`${command} exited with ${r.status}`);
     return readFileSync(file, "utf8");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -60,6 +116,7 @@ export function renderRequest(r: ApprovalRequest): string {
   const lines = [
     `Approval needed: ${clean(r.tool)}  (${r.approval_id})`,
     `Why: ${clean(r.reason)}`,
+    ...(hiddenLine(r.hidden) ? [`!! ${clean(hiddenLine(r.hidden) as string)}`] : []),
     `Rules: ${r.rules.join(", ") || "-"}   Risk: ${r.risk}   Expires: ${r.expires_at}`,
     ...(r.requester ? [`Requested for: ${clean(r.requester)}`] : []),
     `Digest: ${shortDigest(r.digest)}`,
@@ -248,6 +305,7 @@ export function terminal(options: TerminalChannelOptions = {}): Channel {
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   const identity = options.identity ?? defaultIdentity();
+  if (!reviewerNamed(identity)) throw new HitlError(BAD_REVIEWER.code, `${BAD_REVIEWER.message} (terminal identity)`);
   const editor = options.editor ?? openEditor;
   const question = (text: string, signal: AbortSignal) => promptsFor(input).question(output, text, signal);
 
@@ -310,6 +368,11 @@ export function terminal(options: TerminalChannelOptions = {}): Channel {
           edited = JSON.parse(editor(JSON.stringify(request.args, null, 2)));
         } catch (e) {
           output.write(`Could not use the edit: ${(e as Error).message}\n`);
+          continue;
+        }
+        // The gate refuses an edit that still carries a redaction marker; say so here and ask again.
+        if (hasRedactionMarker(edited)) {
+          output.write(`${EDIT_TOUCHES_REDACTED.message}.\n`);
           continue;
         }
         return {

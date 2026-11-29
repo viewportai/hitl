@@ -3,7 +3,8 @@
  * Frameworks validate (and may transform: zod `.transform`, `.default`, coercion, stripped keys) both before the gate
  * sees a call and again when the granted args are handed back to the tool. When the second validation is not
  * idempotent, what runs would differ from what was approved. `stableArgs` runs that validation up front and refuses
- * the call when it changes the granted args, so the tool never runs with something nobody approved.
+ * the call when it changes the granted args, so the tool never runs with something nobody approved. Used by the
+ * adapters that hand args to a framework's own tool; core tools go through `call.revalidate` and `next(view)` instead.
  */
 import { jcs } from "@viewportai/core";
 import { HitlError } from "../errors.js";

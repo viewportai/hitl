@@ -113,12 +113,9 @@ export class ReceiptLog {
   private readonly now: () => string;
   private readonly sleep: (ms: number) => Promise<void>;
 
-  constructor(
-    readonly store: ReceiptStore,
-    ids?: () => string,
-    now?: () => string,
-    options: ReceiptLogOptions = {},
-  ) {
+  readonly store: ReceiptStore;
+  constructor(store: ReceiptStore, ids?: () => string, now?: () => string, options: ReceiptLogOptions = {}) {
+    this.store = store;
     this.ids = ids ?? (() => newId("rcp"));
     this.now = now ?? (() => isoTimestamp(Date.now()));
     this.sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));

@@ -13,7 +13,7 @@ One setting, ``VIEWPORT_HITL_CONSOLE_URL=<scheme>://<source_id>:<delivery_secret
   Ed25519-signed and about the same approval), and Console asks the gate (Ed25519-signed; the answer is HMAC-signed).
 
 Explicit options win over the environment; ``VIEWPORT_HITL_CONSOLE_PUBLIC_KEY`` and the URL's ``k`` must agree.
-Ed25519 needs the ``sign`` extra (``pip install 'viewport-hitl[sign]'``)."""
+Ed25519 needs the ``sign`` extra (from a hitl checkout: ``uv sync --extra sign``)."""
 
 from __future__ import annotations
 
@@ -134,7 +134,7 @@ def console_by(by: object, name: str = "console") -> str | None:
     if not isinstance(by, str):
         return None
     user = by.removeprefix(f"{name}:")
-    if not user or len(user) > 256 or _CONTROL.search(user):
+    if not user.strip() or len(user) > 256 or _CONTROL.search(user):
         return None
     return f"{name}:{user}"
 

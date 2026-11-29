@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from viewportai.core import match
+from viewportai.core import did_you_mean, match
 
 if TYPE_CHECKING:
     from ._normalize import Rule
@@ -248,7 +248,7 @@ def lint_policy(
                     )
                 )
         for r in policy.rules:
-            if r.effect == "allow" or r.when is None:
+            if r.when is None:
                 continue
             for p in _arg_paths(r.when.spec):
                 named = [t for t in tools if r.tool_matcher.match(t.name).passed]
@@ -257,9 +257,10 @@ def lint_policy(
                     not match({"fields": {p: {"exists": True}}}, (t.input_schema or {}).get("properties")).passed
                     for t in known
                 ):
+                    # On ask and deny a misspelled field silently turns the gate off: an error. On allow a warning.
                     out.append(
                         LintFinding(
-                            level="warning",
+                            level="warning" if r.effect == "allow" else "error",
                             code="dead_path",
                             message=f"args.{p} is in no input schema of the tools this rule names; "
                             "the rule never applies",
@@ -269,4 +270,31 @@ def lint_policy(
     return out
 
 
-__all__ = ["LintFinding", "ToolSpec", "lint_policy"]
+def unknown_condition_field(policy: Policy, tool: str, schema: Mapping[str, Any] | None) -> str | None:
+    """At run time, for a tool whose input schema is known and does not explicitly allow other fields: the first ask
+    or deny rule for ``tool`` whose condition (``when`` or ``unless``) names an args field the schema does not have, as
+    a reason. A misspelled field there makes the rule never apply, silently turning the gate off. ``None`` when every
+    field is known, or the schema allows other fields or is unknown."""
+    if not schema:
+        return None
+    extra = schema.get("additionalProperties")
+    if extra is True or isinstance(extra, Mapping):
+        return None
+    props = schema.get("properties")
+    if not isinstance(props, Mapping):
+        return None
+    fields = [str(k) for k in cast("Mapping[str, object]", props)]
+    for r in policy.rules:
+        if r.effect == "allow" or r.tool_matcher.match(tool).status == "fail":
+            continue
+        for cond in (r.when, r.unless):
+            for p in _arg_paths(cond.spec if cond is not None else None):
+                # A field-pattern key is a literal field name (not a path), compared whole, as in TS.
+                if p in fields:
+                    continue
+                close = did_you_mean(p, fields)
+                return f"rule {r.id}: args.{p} is not a field of {tool}{f'; did you mean {close}?' if close else ''}"
+    return None
+
+
+__all__ = ["LintFinding", "ToolSpec", "lint_policy", "unknown_condition_field"]

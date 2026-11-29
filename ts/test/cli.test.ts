@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { answer, check, explain, init, pending, receiptsVerify, test } from "../src/cli/commands.js";
 import { Gate } from "../src/gate.js";
 import { sqlite } from "../src/sqlite/index.js";
+import { SQLITE_DRIVER } from "./sqlite-driver.js";
 
 function io() {
   const out: string[] = [];
@@ -102,7 +103,7 @@ describe("viewport-hitl", () => {
   it("pending, approve and receipts verify work on a shared sqlite store", async () => {
     const dir = workspace(POLICY.replace("channel: terminal, on_timeout: allow", "channel: terminal"));
     const db = join(dir, "hitl.sqlite");
-    const store = sqlite(db, { driver: "better-sqlite3" });
+    const store = sqlite(db, { driver: SQLITE_DRIVER });
     const gate = new Gate({
       policy: join(dir, "policies"),
       store,

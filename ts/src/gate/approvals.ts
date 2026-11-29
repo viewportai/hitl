@@ -9,6 +9,7 @@ import { grantFrom } from "../approval/grants.js";
 import { applyReview, assignReviews, cancel as cancelTransition, expireIfDue } from "../approval/lifecycle.js";
 import { approvalRequest } from "../approval/request.js";
 import { type Approver, type ApproverContext, type Deferred, human, isDeferred } from "../approvers/index.js";
+import { EDIT_TOUCHES_REDACTED, hasRedactionMarker } from "../channel/hidden.js";
 import type { ApprovalRequest, Channel, RespondResult } from "../channel/types.js";
 import { actionDigest, freezeArgs } from "../digest.js";
 import { HitlError } from "../errors.js";
@@ -43,16 +44,20 @@ import { schemasOf } from "./redaction.js";
 
 /** A failure of the stored-outcome wait while asking: rethrown as is, never treated as a channel failure. */
 class WaitFailed extends Error {
-  constructor(override readonly cause: unknown) {
+  override readonly cause: unknown;
+  constructor(cause: unknown) {
     super("waiting for the stored outcome failed");
+    this.cause = cause;
   }
 }
 
 export class Approvals {
-  constructor(
-    private readonly ctx: GateContext,
-    private readonly evaluation: Evaluation,
-  ) {}
+  private readonly ctx: GateContext;
+  private readonly evaluation: Evaluation;
+  constructor(ctx: GateContext, evaluation: Evaluation) {
+    this.ctx = ctx;
+    this.evaluation = evaluation;
+  }
 
   newApproval(
     env: Env,
@@ -534,6 +539,16 @@ export class Approvals {
         const message = "Edits are refused: the approver saw redacted args (a rule allows it with edits: redacted)";
         await this.ctx.receipt(env, responseEntry(a, review, "hitl.edits_redacted"), false);
         return { status: "rejected", approval: a, code: "hitl.edits_redacted", message };
+      }
+      // An edit built from the masked view would run the marker in place of the secret: refuse it, still pending.
+      if (
+        review.answer === "approve" &&
+        a.edits &&
+        review.edited_args !== undefined &&
+        hasRedactionMarker(review.edited_args)
+      ) {
+        await this.ctx.receipt(env, responseEntry(a, review, EDIT_TOUCHES_REDACTED.code), false);
+        return { status: "rejected", approval: a, ...EDIT_TOUCHES_REDACTED };
       }
       let edit: Parameters<typeof applyReview>[2]["edit"];
       if (review.answer === "approve" && review.edited_args !== undefined && a.edits) {

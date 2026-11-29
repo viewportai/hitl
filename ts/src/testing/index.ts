@@ -67,7 +67,9 @@ export class FakeApprovals implements FakeScope, Disposable {
   private readonly queues = new Map<string, ScriptedAnswer[]>();
   private restore: (() => void) | undefined;
 
-  constructor(private readonly options: FakeApprovalsOptions = {}) {
+  private readonly options: FakeApprovalsOptions;
+  constructor(options: FakeApprovalsOptions = {}) {
+    this.options = options;
     this.clock = new FakeClock(options.now);
     this.script = options.answer ?? "approve";
   }
@@ -227,6 +229,8 @@ export function decide(policy: PolicyInput, action: Action, facts: Facts = {}): 
 
 export interface SlackRequestOptions {
   signingSecret: string;
+  /** The approver the card was sent for (bound into the button). Default `default`; null leaves it out (an old card). */
+  approver?: string | null;
   approvalId: string;
   digest: string;
   answer?: "approve" | "deny";
@@ -248,7 +252,12 @@ export async function slackRequest(o: SlackRequestOptions): Promise<Request> {
     actions: [
       {
         action_id: answer === "approve" ? "viewport_hitl_approve" : "viewport_hitl_deny",
-        value: JSON.stringify({ a: o.approvalId, d: o.digest, x: answer }),
+        value: JSON.stringify({
+          a: o.approvalId,
+          d: o.digest,
+          x: answer,
+          ...(o.approver !== null ? { p: o.approver ?? "default" } : {}),
+        }),
         action_ts: o.actionTs ?? String((o.now ?? Date.now()) / 1000),
       },
     ],

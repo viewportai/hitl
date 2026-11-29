@@ -69,6 +69,7 @@ describe("slack", () => {
     expect((slackApi.calls[0]?.body as { channel?: string } | undefined)?.channel).toBe("#finance");
     const req = await slackRequest({
       signingSecret: "slack-secret",
+      approver: "finance",
       approvalId: a.id,
       digest: a.action_digest,
       userId: "UDANA",
@@ -93,6 +94,7 @@ describe("slack", () => {
     expect((await handler(forged)).status).toBe(401);
     const stale = await slackRequest({
       signingSecret: "slack-secret",
+      approver: "finance",
       approvalId: a.id,
       digest: a.action_digest,
       userId: "UDANA",
@@ -101,6 +103,7 @@ describe("slack", () => {
     expect((await handler(stale)).status).toBe(401);
     const tampered = await slackRequest({
       signingSecret: "slack-secret",
+      approver: "finance",
       approvalId: a.id,
       digest: a.action_digest,
       userId: "UDANA",
@@ -115,6 +118,7 @@ describe("slack", () => {
     // A replay of a valid request is a duplicate, never a second transition.
     const ok = await slackRequest({
       signingSecret: "slack-secret",
+      approver: "finance",
       approvalId: a.id,
       digest: a.action_digest,
       userId: "UDANA",
@@ -318,8 +322,17 @@ describe("identities are namespaced by the receiving channel's name", () => {
     });
     return { gate, handler: gate.webhooks({ basePath: "/hitl" }) };
   }
-  const click = (secret: string, id: string, digest: string, user: string, path: string, ts: string) =>
+  const click = (
+    secret: string,
+    id: string,
+    digest: string,
+    user: string,
+    path: string,
+    ts: string,
+    approver: string,
+  ) =>
     slackRequest({
+      approver,
       signingSecret: secret,
       approvalId: id,
       digest,
@@ -334,14 +347,14 @@ describe("identities are namespaced by the receiving channel's name", () => {
     const a = (await gate.authorize({ tool: "spend", call_id: "c1" }, { wait: false })).approval as NonNullable<
       Awaited<ReturnType<Gate["authorize"]>>["approval"]
     >;
-    await handler(await click("s-fin", a.id, a.action_digest, "UFIN1", "/hitl/slack_fin", "1.1"));
-    await handler(await click("s-fin", a.id, a.action_digest, "UOTHER", "/hitl/slack_fin", "1.2"));
+    await handler(await click("s-fin", a.id, a.action_digest, "UFIN1", "/hitl/slack_fin", "1.1", "finance"));
+    await handler(await click("s-fin", a.id, a.action_digest, "UOTHER", "/hitl/slack_fin", "1.2", "marketing"));
     const after = await gate.get(a.id);
     expect(after?.status).toBe("pending");
     expect(after?.reviews.map((r) => r.by)).toContain("slack_fin:UFIN1");
     expect(after?.requirements.find((r) => r.approver === "finance")?.satisfied).toBe(true);
     expect(after?.requirements.find((r) => r.approver === "marketing")?.satisfied).toBe(false);
-    await handler(await click("s-mkt", a.id, a.action_digest, "UMKT", "/hitl/slack", "1.3"));
+    await handler(await click("s-mkt", a.id, a.action_digest, "UMKT", "/hitl/slack", "1.3", "marketing"));
     expect((await gate.get(a.id))?.status).toBe("approved");
   });
 
@@ -386,5 +399,88 @@ describe("slack card text limits", () => {
         expect(t).not.toContain("<");
       }
     }
+  });
+});
+
+describe("slack buttons bind the approver", () => {
+  it("a click on #support's card never satisfies exec; an old card without an approver is refused", async () => {
+    const clock = new FakeClock(NOW);
+    const api = fakeFetch();
+    const gate = new Gate(
+      {
+        approvers: { support: { channel: "slack", to: "#support" }, exec: { channel: "slack", to: "#exec" } },
+        rules: { big: { ask: "refund", approver: ["support", "exec"] } },
+      },
+      { store: new MemoryStore(), clock, channels: [slack({ token: "t", signingSecret: "s", fetch: api.fetch })] },
+    );
+    const handler = gate.webhooks({ basePath: "/hitl" });
+    const a = (await gate.authorize({ tool: "refund", call_id: "c1" }, { wait: false })).approval as NonNullable<
+      Awaited<ReturnType<Gate["authorize"]>>["approval"]
+    >;
+    const click = (user: string, approver: string | null, ts: string) =>
+      slackRequest({
+        signingSecret: "s",
+        approvalId: a.id,
+        digest: a.action_digest,
+        userId: user,
+        approver,
+        now: NOW,
+        actionTs: ts,
+      });
+    expect((await handler(await click("U1", "support", "1.1"))).status).toBe(200);
+    expect((await handler(await click("U2", "support", "1.2"))).status).toBe(200);
+    const after = await gate.get(a.id);
+    expect(after?.status).toBe("pending");
+    expect(after?.requirements.find((r) => r.approver === "exec")?.satisfied).toBe(false);
+    const old = await handler(await click("U3", null, "1.3"));
+    expect(old.status).toBe(400);
+    expect(await old.text()).toContain("hitl.bad_request");
+    expect((await handler(await click("U4", "exec", "1.4"))).status).toBe(200);
+    expect((await gate.get(a.id))?.status).toBe("approved");
+  });
+});
+
+describe("cards neutralize invisible and bidi characters", () => {
+  it("terminal and Slack show them as \\uXXXX", async () => {
+    const { renderRequest } = await import("../src/terminal/index.js");
+    const { escapeMrkdwn } = await import("../src/slack/index.js");
+    const tricky = "pay‮evil⁦​؜﻿";
+    const req = {
+      approval_id: "apr_1",
+      tool: tricky,
+      reason: tricky,
+      rules: [],
+      risk: 0,
+      expires_at: "2026-11-25T10:00:00Z",
+      digest: "sha256:abc",
+      args: { to: tricky },
+    } as never;
+    const text = renderRequest(req);
+    expect(text).toContain("\\u202E");
+    expect(text).not.toMatch(/[‪-‮⁦-⁩​-‏؜﻿]/);
+    expect(escapeMrkdwn(tricky)).toBe("pay\\u202Eevil\\u2066\\u200B\\u061C\\uFEFF");
+  });
+});
+
+describe("webhook status reads with a malformed id", () => {
+  it("answer 404 without reporting an error", async () => {
+    const errors: unknown[] = [];
+    const clock = new FakeClock(NOW);
+    const gate = new Gate(policy, {
+      store: new MemoryStore(),
+      clock,
+      onError: (e) => void errors.push(e),
+      channels: [
+        webhook({
+          url: "https://ops.example/hook",
+          secret: "whsec_c2VjcmV0LXNlY3JldA==",
+          fetch: fakeFetch().fetch,
+          now: () => clock.now(),
+        }),
+      ],
+    });
+    const res = await gate.webhooks({ basePath: "/hitl" })(new Request("https://x/hitl/webhook/approvals/%E0%A4%A"));
+    expect(res.status).toBe(404);
+    expect(errors).toEqual([]);
   });
 });

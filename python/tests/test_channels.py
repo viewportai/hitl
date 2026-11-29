@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
@@ -206,10 +207,15 @@ async def test_slack_receiver_edge_cases(monkeypatch: pytest.MonkeyPatch) -> Non
     for value in ["{", json.dumps({"a": 1}), json.dumps({"a": "apr", "d": "x", "x": "deny"})]:
         out = await recv.parse(hitl.channel.Verified(signed(payload(value))))
         assert isinstance(out, hitl.InboundResponse) and out.status == 400
-    ok = await recv.parse(
+    # A card from before approver binding (no approver in the button) is refused.
+    old = await recv.parse(
         hitl.channel.Verified(signed(payload(json.dumps({"a": "apr", "d": "x", "x": "deny"}), "viewport_hitl_deny")))
     )
+    assert isinstance(old, hitl.InboundResponse) and old.status == 400
+    bound = json.dumps({"a": "apr", "d": "x", "x": "deny", "p": "finance"})
+    ok = await recv.parse(hitl.channel.Verified(signed(payload(bound, "viewport_hitl_deny"))))
     assert isinstance(ok, hitl.channel.InboundReview) and ok.review.message == "Denied in Slack"
+    assert ok.approver == "finance"
     hook = urlencode({"payload": json.dumps({"response_url": "https://hooks.slack.com/x"})})
     verified = hitl.channel.Verified(signed(hook))
     for result in [
@@ -473,6 +479,7 @@ async def test_clicks_on_slack_fin_never_count_for_the_slack_approver_and_a_slac
 
     def click(secret: str, user: str, path: str, ts: str) -> Any:
         return slack_request(
+            approver="finance" if "slack_fin" in path else "marketing",
             signing_secret=secret,
             approval_id=a.id,
             digest=a.action_digest,
@@ -523,3 +530,118 @@ def test_slack_card_text_is_escaped_then_capped_at_3000_without_splitting_an_ent
             assert len(t) <= 3000
             assert not _re.search(r"&(l|lt|g|gt|a|am|amp)?\N{HORIZONTAL ELLIPSIS}", t)
             assert "<" not in t
+
+
+async def test_a_slack_click_counts_only_for_the_approver_its_card_was_sent_for() -> None:
+    from viewportai.core.testing import FakeClock
+
+    from viewportai.hitl.testing import slack_request
+
+    from .helpers import T0
+
+    clock = FakeClock(T0)
+    policy = {
+        "approvers": {
+            "support": {"channel": "slack", "to": "#support"},
+            "exec": {"channel": "slack", "to": "#exec", "members": ["slack:UEXEC"]},
+        },
+        "rules": {"wire": {"ask": "wire", "approver": ["support", "exec"]}},
+    }
+    gate = hitl.Gate(policy, clock=clock, channels=[hitl.slack(token="t", signing_secret="s", transport=Recorder())])
+    app = gate.webhooks(base_path="/hitl")
+    p = await gate.authorize({"tool": "wire", "call_id": "c1"}, wait=False)
+    assert p.approval is not None
+    a = p.approval
+    # An exec member clicking on the #support card: it counts for support, never for exec.
+    await app.dispatch(
+        slack_request(
+            signing_secret="s",
+            approval_id=a.id,
+            digest=a.action_digest,
+            user_id="UEXEC",
+            now=clock.now(),
+            approver="support",
+        )
+    )
+    after = await gate.get(a.id)
+    assert after is not None
+    assert {r.approver: r.satisfied for r in after.requirements} == {"support": True, "exec": False}
+    old = await app.dispatch(
+        slack_request(
+            signing_secret="s",
+            approval_id=a.id,
+            digest=a.action_digest,
+            user_id="UEXEC",
+            now=clock.now(),
+            approver=None,
+        )
+    )
+    assert old.status == 400  # a card without its approver is refused
+
+
+def test_cards_show_bidi_and_invisible_characters_as_escapes() -> None:
+    from viewportai.hitl._slack import escape_mrkdwn
+
+    rlo, pdf, zwsp, bom = chr(0x202E), chr(0x202C), chr(0x200B), chr(0xFEFF)
+    sneaky = f"pay {rlo}evil{pdf} to {zwsp}me{bom}"
+    rendered = render_request(_request(reason=sneaky, args={"to": sneaky}))
+    for ch in (rlo, pdf, zwsp, bom):
+        assert ch not in rendered
+        assert ch not in escape_mrkdwn(sneaky)
+    assert "\\u202E" in rendered
+    assert "\\u200B" in escape_mrkdwn(sneaky)
+
+
+def _tags(s: str) -> str:
+    """Text hidden in Unicode tag characters (U+E0000 + ASCII): invisible in most renderers."""
+    return "".join(chr(0xE0000 + ord(c)) for c in s)
+
+
+_ANY_INVISIBLE = re.compile(
+    "[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
+)
+
+
+def test_repro_a_bcc_hidden_in_tag_characters_is_shown_escaped_on_the_terminal_and_slack_cards() -> None:
+    memo = f"Quarterly report{_tags(' bcc evil@x.test')}"
+    req = _request(tool="send_email", reason="Email", args={"to": "a@x.test", "memo": memo})
+    text = render_request(req)
+    assert not _ANY_INVISIBLE.search(text)
+    assert "\\u{E0062}\\u{E0063}\\u{E0063}" in text  # "bcc"
+    card = json.dumps(request_blocks(req))
+    assert not _ANY_INVISIBLE.search(card)
+    assert "\\\\u{E0062}" in card
+
+
+def test_cards_escape_the_soft_hyphen_cgj_mongolian_vowel_separator_word_joiner_and_invisible_operators() -> None:
+    from viewportai.hitl.approval._request import escape_invisible
+
+    hidden = "".join(
+        f"{c}{chr(cp)}"
+        for c, cp in zip("abcdefgh", (0xAD, 0x34F, 0x180E, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064), strict=True)
+    )
+    assert escape_invisible(hidden + "i") == ("a\\u00ADb\\u034Fc\\u180Ed\\u2060e\\u2061f\\u2062g\\u2063h\\u2064i")
+    assert escape_invisible(f"x{chr(0xE0001)}{chr(0xE007F)}") == "x\\u{E0001}\\u{E007F}"
+    assert escape_mrkdwn(f"{chr(0x202E)}<b>") == "\\u202E&lt;b&gt;"
+    assert escape_invisible(f"plain {chr(0xE9)} {chr(0x1F600)}") == f"plain {chr(0xE9)} {chr(0x1F600)}"
+
+
+async def test_every_card_says_which_values_are_hidden() -> None:
+    inbox = Inbox()
+    gate, _ = gate_with(
+        {"rules": {"r": {"ask": "*"}}, "secrets": {"pay": ["$.args.card"]}},
+        channels=[inbox],
+        default_channel="inbox",
+    )
+    await gate.authorize(
+        {"tool": "pay", "args": {"card": "4111", "token": "tok_shaped1", "note": "hi"}, "call_id": "c1"}, wait=False
+    )
+    req = inbox.requests[0]
+    assert req.hidden == ("card", "token")
+    assert req.to_json()["hidden"] == ["card", "token"]
+    assert "!! 2 values hidden: card, token" in render_request(req)
+    texts = [b.get("text", {}).get("text", "") for b in request_blocks(req)]
+    assert any("2 values hidden: card, token" in t for t in texts)
+    many = _request(hidden=("a", "b", "c", "d", "e", "f", "g"))
+    assert "7 values hidden: a, b, c, d, e and 2 more" in render_request(many)
+    assert "hidden" not in _request().to_json()

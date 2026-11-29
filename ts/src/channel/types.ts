@@ -23,6 +23,8 @@ export interface ApprovalRequest {
   edits: boolean;
   /** The `redact` hook changed the args shown here. Always set by the gate; never offer edits unless `edits`. */
   redacted?: boolean;
+  /** Paths in `args` whose values are hidden (masked), for the "N values hidden" line every card shows. */
+  hidden?: string[];
   answers: readonly ("approve" | "deny")[];
   /** Signed response links by answer, when a `web` channel is configured. */
   links?: Readonly<Record<string, string>>;

@@ -251,10 +251,14 @@ def slack_request(
     path: str = "/hitl/slack",
     action_ts: str | None = None,
     response_url: str | None = None,
+    approver: str | None = "default",
 ) -> InboundRequest:
     """A correctly signed Slack ``block_actions`` request for testing a mounted ``gate.webhooks()``::
 
     await gate.webhooks().dispatch(slack_request(signing_secret=..., approval_id=a.id, digest=a.action_digest))
+
+    ``approver`` is the approver the card was sent for, bound into the button (default ``default``); ``None`` leaves it
+    out, as on a card from before approver binding.
     """
     at = now if now is not None else time.time() * 1000
     payload: dict[str, Any] = {
@@ -263,7 +267,10 @@ def slack_request(
         "actions": [
             {
                 "action_id": "viewport_hitl_approve" if answer == "approve" else "viewport_hitl_deny",
-                "value": json.dumps({"a": approval_id, "d": digest, "x": answer}, separators=(",", ":")),
+                "value": json.dumps(
+                    {"a": approval_id, "d": digest, "x": answer, **({"p": approver} if approver is not None else {})},
+                    separators=(",", ":"),
+                ),
                 "action_ts": action_ts or str(at / 1000),
             }
         ],

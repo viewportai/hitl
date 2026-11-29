@@ -6,9 +6,14 @@ description: Gate OpenAI Agents SDK function tools; approvals flow through the S
 Code blocks on this page are excerpts of tested programs; each block's title names its file in
 [examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
 
+Packages are not on npm/PyPI yet; install from source. With `core` and `hitl` cloned side by side as in the
+[README](https://github.com/viewportai/hitl#getting-started-in-5-minutes) (`make setup` there installs every extra):
+
 ```sh
-pip install "viewport-hitl[openai-agents]"          # openai-agents >= 0.26
-npm install @viewportai/hitl @openai/agents zod     # @openai/agents >= 0.22
+# from the folder that holds the core and hitl clones
+uv sync --inexact --project hitl/python --extra openai-agents    # openai-agents >= 0.26
+# in your own project folder next to them, after `make setup build-ts` in hitl
+npm install ../hitl/ts @openai/agents zod    # @openai/agents >= 0.22
 ```
 
 Verified against openai-agents 0.26.0 (Python) and @openai/agents 0.22.0 (TypeScript). The example uses a scripted

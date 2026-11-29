@@ -120,6 +120,7 @@ async def main() -> None:
         user_id="UMAYA",
         now=clock.now(),
         path="/hitl/slack",
+        approver="marketing",  # the card was sent for this approver; the click counts only for it
     )
     slack_reply = await webhooks.dispatch(click)  # 200; marketing is satisfied, compliance is not yet
     # endregion

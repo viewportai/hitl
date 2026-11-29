@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
 from pydantic import AfterValidator, BaseModel, SecretStr
-from viewportai.core import ToolContext, jcs_digest
+from viewportai.core import SpecError, ToolContext, jcs_digest
 from viewportai.core import tool as core_tool
 
 import viewportai.hitl
@@ -711,7 +711,20 @@ async def test_defaults_and_coercion_bind_what_executes(adapter: str) -> None:
 
 @pytest.mark.parametrize("adapter", sorted(set(FIXTURES) - JSON_ONLY))
 async def test_a_validator_that_is_not_idempotent_never_runs_unapproved_args(adapter: str) -> None:
-    """A validator that changes its own output: what runs is still exactly what was approved."""
+    """A validator that changes its own output: what runs is still exactly what was approved. Core tools (gate.wrap,
+    @gate) never get that far: core refuses such a tool at the call (core.tool_args_unstable), before anything is asked
+    or run."""
+    if adapter in ("gate.wrap", "gate.decorator"):
+        gate, _ = gate_with(POLICY, channels=[Inbox()])
+        ran_: list[dict[str, Any]] = []
+        wrapped = gate.wrap(core_tool(pay_tool("transform", ran_)))
+        ctx = ToolContext(call_id="c1", attributes={"hitl": {"adapter": "x", "scope": "s", "wait": False}})
+        with pytest.raises(SpecError) as refused:
+            await wrapped.execute(copy.deepcopy(ARGS), ctx)
+        assert refused.value.code == "core.tool_args_unstable"
+        assert ran_ == []
+        assert [a async for a in gate.pending()] == []
+        return
     digest, ran = await FIXTURES[adapter]("transform").approve_and_run(copy.deepcopy(ARGS))
     for executed in ran:
         assert jcs_digest(executed) == digest, f"{adapter}: executed {executed} is not what the approval digested"

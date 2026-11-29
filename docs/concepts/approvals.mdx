@@ -136,17 +136,21 @@ reason names the path, the operator and the value's type instead: `args.card: gt
 camelCase and PascalCase are split (`accessToken`, `APIKey`), everything is lowercased, and any run of `-`, `.`,
 spaces or `_` becomes one `_` (`x.api.key`, `Api Key`):
 
-- Exact secret keys mask any value, spaces included; objects and arrays under them are walked, so a nested
-  `Authorization` header is masked too. The full list (after normalization): `access_token`, `api_key`, `apikey`, `auth_token`, `authorization`, `aws_secret_access_key`, `client_secret`, `cookie`, `cvc`, `cvv`, `db_password`, `encryption_key`, `id_token`, `master_key`, `otp`, `passcode`, `passphrase`, `passwd`, `password`, `pin`, `private_key`, `private_key_pem`, `proxy_authorization`, `refresh_token`, `secret`, `secret_key`, `security_token`, `session_token`, `set_cookie`, `signing_key`, `token`, `x_api_key`, `x_auth_token`.
-- Keys ending in `_password`, `_secret` or `_token` behave like exact keys when the tool's input schema declares them.
-  In a free-form map they mask only a secret-shaped string (no whitespace, at most 512 characters) and show anything
-  else, so text an agent wrote under such a key stays visible. Declare tool input schemas to get exact behaviour.
+- Under a secret key, only a **secret-shaped** string is masked: 1 to 512 characters, no control characters, none of
+  `` $ ` ; | & < > ( ) { } \ ' " ``, and no whitespace except one space after a leading `Bearer`, `Basic` or `Token`.
+  Anything else (free text, a command, a number) is shown, so an agent can never hide text from the approver under a
+  key that looks secret; declare a field secret to mask it whatever it holds. Objects and arrays under secret keys are
+  walked, so a nested `Authorization` header is masked too. The full list (after normalization): `access_token`, `api_key`, `apikey`, `auth_token`, `authorization`, `aws_secret_access_key`, `client_secret`, `cookie`, `cvc`, `cvv`, `db_password`, `encryption_key`, `id_token`, `master_key`, `otp`, `passcode`, `passphrase`, `passwd`, `password`, `pin`, `private_key`, `private_key_pem`, `proxy_authorization`, `refresh_token`, `secret`, `secret_key`, `security_token`, `session_token`, `set_cookie`, `signing_key`, `token`, `x_api_key`, `x_auth_token`.
+- Keys ending in `_password`, `_secret` or `_token` follow the same secret-shaped rule.
 - Secrets carried as data are treated as keys too: a `[name, value]` pair, a `{ name | key, value }` record (HAR
   headers, Kubernetes-style env lists), and a `NAME=value` string (`DB_PASSWORD=hunter2` keeps `DB_PASSWORD=` and
   masks the value).
 - Under any key, a string that is entirely a credential (`Bearer <token>`, `sk-...`, `ghp_...`, `AKIA...`, a JWT, a
   private key block) is masked, and a URL like `https://user:pass@host` masks only its password. A string that merely
   contains something token-like is shown: an approver always sees the command or account an agent chose.
+
+Every card (terminal, Slack, and the request payload webhooks and Console receive as `hidden`) says when anything is
+masked: "2 values hidden: card.number, headers[0].value" (up to five paths, then "and N more").
 
 A masked value reads `[redacted hmac:<12 hex>]`, an HMAC under the gate's redaction key, so approvers can tell values
 apart without anyone being able to guess a short secret from it. Markers never affect digests: approvals bind the
@@ -171,8 +175,10 @@ out.
 
 When the request shown to approvers was redacted (the gate's `redact` hook changed the args), the request carries
 `redacted: true` and edits are refused (`hitl.edits_redacted`, recorded on the receipt chain, the approval stays
-open): an approver cannot rewrite fields they cannot see. A rule opts in with `edits: redacted`. In the Console
-example, card numbers are redacted; refunds refuse edits and card updates opt in:
+open): an approver cannot rewrite fields they cannot see. A rule opts in with `edits: redacted`. The edit must then
+give a real value for every masked field: an edit that still contains a redaction marker is refused
+(`hitl.edit_touches_redacted`, the approval stays pending), so a marker never runs in place of the secret. In the
+Console example, card numbers are redacted; refunds refuse edits and card updates opt in:
 
 <include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#redacted-edits</include>
 <include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#redacted-edits</include>

@@ -26,12 +26,16 @@ import { schemasOf } from "./redaction.js";
 import { validateArgs } from "./tools.js";
 
 export class AuthorizeFlow {
-  constructor(
-    private readonly ctx: GateContext,
-    private readonly evaluation: Evaluation,
-    private readonly approvals: Approvals,
-    private readonly executions: Executions,
-  ) {}
+  private readonly ctx: GateContext;
+  private readonly evaluation: Evaluation;
+  private readonly approvals: Approvals;
+  private readonly executions: Executions;
+  constructor(ctx: GateContext, evaluation: Evaluation, approvals: Approvals, executions: Executions) {
+    this.ctx = ctx;
+    this.evaluation = evaluation;
+    this.approvals = approvals;
+    this.executions = executions;
+  }
 
   // ---------------------------------------------------------------- authorize
 
@@ -162,6 +166,13 @@ export class AuthorizeFlow {
         await this.ctx.receipt(env, decisionEntry(action0, null, d, "authorize", "hitl.invalid_args"), false);
         return this.evaluation.refuse(action0, d, "hitl.invalid_args", d.reason);
       }
+    }
+    // A condition on a field the tool does not have would never apply: deny rather than let the gate fall open.
+    const dead = this.evaluation.deadFieldProblem(env, action0.tool, options.inputSchema ?? options.secretsSchema);
+    if (dead !== null) {
+      const d = refusal(digest0, dead);
+      await this.ctx.receipt(env, decisionEntry(action0, null, d, "authorize", "hitl.policy_invalid"), false);
+      return this.evaluation.refuse(action0, d, "hitl.policy_invalid", d.reason);
     }
     action0.risk = await this.evaluation.score(env, action0);
     // `executionKey: "call_id"`: a key derived from the action's call id, namespaced by tenant, adapter and scope

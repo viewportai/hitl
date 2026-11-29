@@ -7,21 +7,22 @@ import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
 import { durableContract } from "../src/testing/durable-contract.js";
 import { storeContract } from "../src/testing/store-contract.js";
+import { SQLITE_DRIVER } from "./sqlite-driver.js";
 
 storeContract("memory", () => new MemoryStore());
 
 const dir = mkdtempSync(join(tmpdir(), "hitl-sqlite-"));
 let n = 0;
 storeContract(
-  "sqlite (better-sqlite3)",
-  () => new SqliteStore(join(dir, `s${++n}.sqlite`), { driver: "better-sqlite3" }),
+  `sqlite (${SQLITE_DRIVER})`,
+  () => new SqliteStore(join(dir, `s${++n}.sqlite`), { driver: SQLITE_DRIVER }),
   {
     cleanup: async (s) => {
       await s.close?.();
     },
   },
 );
-storeContract("sqlite (:memory:)", () => new SqliteStore(":memory:", { driver: "better-sqlite3" }), {
+storeContract("sqlite (:memory:)", () => new SqliteStore(":memory:", { driver: SQLITE_DRIVER }), {
   cleanup: async (s) => s.close?.(),
 });
 process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
@@ -50,7 +51,7 @@ storeContract("sqlite (node:sqlite)", () => new SqliteStore(join(dir, `n${++n}.s
 
 durableContract("memory", (o) => new Gate(o), { makeStore: () => new MemoryStore() });
 durableContract("sqlite", (o) => new Gate(o), {
-  makeStore: () => new SqliteStore(join(dir, `d${++n}.sqlite`), { driver: "better-sqlite3" }),
+  makeStore: () => new SqliteStore(join(dir, `d${++n}.sqlite`), { driver: SQLITE_DRIVER }),
   cleanup: async (s) => s.close?.(),
 });
 durableContract("postgres", (o) => new Gate(o), {

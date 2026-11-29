@@ -10,6 +10,7 @@ import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { HitlStore } from "../src/store/types.js";
 import { inbox, waitFor } from "./helpers.js";
+import { SQLITE_DRIVER } from "./sqlite-driver.js";
 
 const policy = {
   approvers: { finance: { channel: "inbox" } },
@@ -24,7 +25,7 @@ let pgSeq = 0;
 describe("leases are renewed while the effect runs; settle is owner-bound", () => {
   for (const [label, make] of [
     ["memory", () => new MemoryStore()],
-    ["sqlite", () => new SqliteStore(":memory:", { driver: "better-sqlite3" })],
+    ["sqlite", () => new SqliteStore(":memory:", { driver: SQLITE_DRIVER })],
     ...(dsn
       ? ([["postgres", () => new PostgresStore(dsn, { prefix: `hitl_n2_${process.pid}_${++pgSeq}_` })]] as const)
       : []),

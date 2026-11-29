@@ -117,11 +117,10 @@ function buildAction(call: AiSdkToolCall, options: ApprovalOptions): Action {
 /** Thrown inside `execute` when the gate refuses: the model gets the message as the tool error. */
 export class NotApproved extends Error {
   override readonly name = "NotApproved";
-  constructor(
-    message: string,
-    readonly code: string | undefined,
-  ) {
+  readonly code: string | undefined;
+  constructor(message: string, code: string | undefined) {
     super(message);
+    this.code = code;
   }
 }
 

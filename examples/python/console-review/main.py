@@ -2,7 +2,7 @@
 answers with Ed25519-signed reviews that only Console can produce; a review forged with the delivery secret is
 refused. Status is pulled both ways: Console reads an approval's status from the gate, and the gate pulls an answer
 whose webhook never arrived. A fake Console (a key pair and a recorder) stands in for the real one: no network.
-Needs the ``sign`` extra (``pip install "viewport-hitl[sign]"``)."""
+Needs the ``sign`` extra (``uv sync --inexact --project python --extra sign``; ``make setup`` installs every extra)."""
 
 from __future__ import annotations
 

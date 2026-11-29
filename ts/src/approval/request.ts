@@ -1,4 +1,5 @@
 import { queryPath } from "@viewportai/core";
+import { hiddenPaths } from "../channel/hidden.js";
 import type { ApprovalRequest } from "../channel/types.js";
 import { pathTarget } from "../policy/evaluate.js";
 import type { ApproverSpec } from "../policy/normalize.js";
@@ -16,10 +17,12 @@ export function resolveTo(spec: ApproverSpec | undefined, approval: Approval): s
 
 /** What a channel renders for one requirement of an approval. Args are the stored (redacted) args. */
 export function approvalRequest(approval: Approval, approver: string, spec: ApproverSpec | undefined): ApprovalRequest {
+  const args = approval.granted_args ?? approval.action.args ?? {};
+  const hidden = hiddenPaths(args);
   return {
     approval_id: approval.id,
     tool: approval.action.tool,
-    args: approval.granted_args ?? approval.action.args ?? {},
+    args,
     args_digest: approval.args_digest,
     digest: approval.granted_digest ?? approval.action_digest,
     risk: approval.decision.risk,
@@ -32,6 +35,7 @@ export function approvalRequest(approval: Approval, approver: string, spec: Appr
     to: resolveTo(spec, approval),
     edits: approval.edits,
     redacted: approval.redacted === true,
+    ...(hidden.length > 0 ? { hidden } : {}),
     answers: ["approve", "deny"],
   };
 }

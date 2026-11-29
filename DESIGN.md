@@ -34,6 +34,10 @@ issue_refund("A-1002", 900)   # asks you in the terminal first; raises hitl.Acti
 # policies/refunds.yaml
 rules:
   refunds: { allow: issue_refund }
+  negative-refunds:
+    deny: issue_refund
+    when: { args: { amount: { lt: 0 } } }
+    reason: A refund amount cannot be negative
   large-refunds:
     ask: issue_refund
     when: { args: { amount: { gt: 50 } } }
@@ -835,7 +839,8 @@ configuration and Viewport Evals can assert on them:
 ```yaml
 - type: approval
   approval_id: apr_01...        # absent when no human was needed
-  tool_call_id: evt_3           # the recorded tool call this action belongs to
+  tool_call_id: evt_3           # the recorded tool call this action belongs to (a call the gate denies or holds
+                                # pending is recorded once, as its final event, never as started)
   call_id: toolu_01
   tool_name: issue_refund
   tenant: acme
@@ -974,8 +979,10 @@ invariants:
 Approval requests reach people and stores; arguments may hold secrets. Two layers, with different promises:
 
 - **The guarantee: declared secrets.** A field declared secret is always masked, in every shape (any scalar, whole
-  objects and arrays), in channel deliveries, stored approvals, reasons, traces, `explain` output, events and
-  receipts. Declare it in the tool's input schema (`"x-viewport-secret": true`; `"writeOnly": true` and
+  objects and arrays), in channel deliveries, stored approvals, reasons, `explain` output, the events HITL emits,
+  errors and receipts, and in core's recorded `tool_call` trace events (core masks the schema markers itself;
+  `gate.wrap` and `gate.tool` hand core the policy's `secrets:` paths for each call with `call.mask`, before anything
+  is recorded). Declare it in the tool's input schema (`"x-viewport-secret": true`; `"writeOnly": true` and
   `"format": "password"` count too, through `$ref`, compositions, maps and tuples) or in the policy, with a top-level
   `secrets:` mapping tool patterns to JSONPaths (`secrets: { "payments_*": ["$.args.card.number", "$.args.cvv"] }`).
   Declared secrets are re-applied after a custom redactor. Adapters pass the framework's tool schema for this

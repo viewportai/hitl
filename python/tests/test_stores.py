@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -111,3 +112,50 @@ def test_root_factories_are_plain_functions_and_their_classes_are_exported() -> 
         assert factory in hitl.__all__ and cls in hitl.__all__
     assert isinstance(hitl.sqlite(":memory:"), hitl.SqliteStore)
     assert isinstance(hitl.terminal(tty=True), hitl.TerminalChannel)
+
+
+def test_sixteen_threads_opening_fresh_files_at_once_never_fail(tmp_path: Path) -> None:
+    """The WAL switch on a new file is contended: every opener waits or retries, none fails or leaks."""
+    import threading
+
+    errors: list[BaseException] = []
+    for n in range(8):
+        path = tmp_path / f"fresh{n}.sqlite"
+        start = threading.Barrier(16)
+
+        def open_and_use(path: Path = path, start: threading.Barrier = start) -> None:
+            store = hitl.sqlite(path)
+            try:
+                start.wait()
+                asyncio.run(store.usage("k", 1000, 0))
+            except BaseException as e:
+                errors.append(e)
+            finally:
+                asyncio.run(store.close())
+
+        threads = [threading.Thread(target=open_and_use) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+    assert errors == []
+
+
+async def test_a_failed_sqlite_setup_closes_the_connection_and_a_later_call_opens_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    store = SqliteStore(tmp_path / "x.sqlite")
+    real = SqliteStore._setup  # pyright: ignore[reportPrivateUsage]
+
+    def broken(self: SqliteStore, db: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(SqliteStore, "_setup", broken)
+    with pytest.raises(hitl.HitlError) as e:
+        await store.usage("k", 1000, 0)
+    assert e.value.code == "hitl.store_unavailable"
+    monkeypatch.setattr(SqliteStore, "_setup", real)
+    assert await store.usage("k", 1000, 0) == 0
+    await store.close()

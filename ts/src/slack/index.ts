@@ -6,6 +6,7 @@
  * in place when the approval is decided.
  */
 
+import { escapeInvisible, hiddenLine } from "../channel/hidden.js";
 import type {
   ApprovalRequest,
   Channel,
@@ -18,6 +19,7 @@ import type {
 
 export type { FetchLike } from "../channel/util.js";
 
+import { BAD_REVIEWER_BODY, reviewerNamed } from "../channel/identity.js";
 import { defaultFetch, env, type FetchLike, renderArgs, required } from "../channel/util.js";
 import { verifySlack } from "../crypto/index.js";
 import { shortDigest } from "../digest.js";
@@ -42,7 +44,7 @@ export interface SlackOptions {
 
 /** Escape Slack mrkdwn control characters so model-written text cannot inject links, mentions or formatting. */
 export function escapeMrkdwn(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return escapeInvisible(text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
 }
 
 /** Inside a code block: also neutralize backticks so text cannot close the block. */
@@ -69,7 +71,8 @@ const ACTION_DENY = "viewport_hitl_deny";
 /** The Block Kit card for a request. Exported for previews and tests. */
 export function requestBlocks(r: ApprovalRequest, maxArgsChars = 2500): unknown[] {
   const args = renderArgs(r.args, maxArgsChars);
-  const value = (x: "approve" | "deny") => JSON.stringify({ a: r.approval_id, d: r.digest, x });
+  // The button binds the approver: a click counts only for the approver this card was sent for.
+  const value = (x: "approve" | "deny") => JSON.stringify({ a: r.approval_id, d: r.digest, x, p: r.approver });
   return [
     { type: "header", text: { type: "plain_text", text: `Approval needed: ${r.tool}`.slice(0, 150), emoji: false } },
     {
@@ -79,6 +82,17 @@ export function requestBlocks(r: ApprovalRequest, maxArgsChars = 2500): unknown[
         text: capMrkdwn(`*Why:* ${escapeMrkdwn(r.reason || "Policy requires approval")}`, TEXT_MAX),
       },
     },
+    ...(hiddenLine(r.hidden)
+      ? [
+          {
+            type: "section",
+            text: {
+              type: "mrkdwn",
+              text: capMrkdwn(`:warning: *${escapeMrkdwn(hiddenLine(r.hidden) as string)}*`, TEXT_MAX),
+            },
+          },
+        ]
+      : []),
     {
       type: "context",
       elements: [
@@ -211,14 +225,19 @@ export function slack(options: SlackOptions = {}): Channel {
       const action = p.actions?.find((a) => a.action_id === ACTION_APPROVE || a.action_id === ACTION_DENY);
       const user = p.user?.id;
       if (p.type !== "block_actions" || !action?.value || !user) return { reply: { status: 200, body: "" } };
-      const v = JSON.parse(action.value) as { a?: unknown; d?: unknown; x?: unknown };
+      if (!reviewerNamed(`${name}:${user}`)) return { reply: { status: 400, body: BAD_REVIEWER_BODY } };
+      const v = JSON.parse(action.value) as { a?: unknown; d?: unknown; x?: unknown; p?: unknown };
       if (typeof v.a !== "string" || typeof v.d !== "string" || (v.x !== "approve" && v.x !== "deny")) {
         return { reply: { status: 400, body: "bad action value" } };
       }
+      // Cards from before approver binding carry no approver: refused, so a click never counts for the wrong one.
+      if (typeof v.p !== "string" || v.p.length === 0)
+        return { reply: { status: 400, body: "hitl.bad_request: this card is outdated; answer the new request" } };
       const answer = action.action_id === ACTION_APPROVE ? "approve" : "deny";
       if (answer !== v.x) return { reply: { status: 400, body: "action mismatch" } };
       return {
         approvalId: v.a,
+        approver: v.p,
         review: {
           id: `${name}:${user}:${action.action_ts ?? p.container?.message_ts ?? v.d}`,
           answer,

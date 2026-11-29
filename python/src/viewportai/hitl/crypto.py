@@ -134,7 +134,9 @@ def _ed25519() -> Any:  # noqa: ANN401 - the cryptography module
         from cryptography.hazmat.primitives.asymmetric import ed25519
     except ImportError as e:  # pragma: no cover - the extra is installed in development
         raise HitlError(
-            "hitl.channel_config", "Ed25519 needs the cryptography package: pip install 'viewport-hitl[sign]'"
+            "hitl.channel_config",
+            "Ed25519 needs the cryptography package: install the sign extra "
+            "(from a hitl checkout: uv sync --extra sign)",
         ) from e
     return ed25519
 

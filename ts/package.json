@@ -174,7 +174,6 @@
     "@types/pg": "8.23.1",
     "@vitest/coverage-v8": "5.1.2",
     "ai": "7.0.182",
-    "better-sqlite3": "12.11.1",
     "langchain": "1.6.8",
     "pg": "8.23.1",
     "publint": "^0.3.25",

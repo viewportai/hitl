@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from viewportai.core import iso_timestamp
 
 from .._time import parse_iso
 from .._types import Approval, Effect, Requirement, Review, requirement_rules
 from ..policy import ApproverSpec
+from ._request import EDIT_TOUCHES_REDACTED, contains_marker
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence, Set
@@ -73,10 +74,27 @@ def identity_channel(by: str) -> str:
     namespace = by[:i]
     if namespace == "webhook":
         j = by.find(":", i + 1)
-        # ``webhook:<channel>:<by>``: the channel that authenticated it. A bare ``webhook:<x>`` (from code) stays.
-        if j > i + 1 and j < len(by) - 1:
+        # ``webhook:<channel>:<by>``: the channel that authenticated it, even with an empty last segment (never another
+        # channel). A bare ``webhook:<x>`` (from code) stays ``webhook``.
+        if j > i + 1:
             return by[i + 1 : j]
     return namespace
+
+
+_CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def reviewer_named(by: str) -> bool:
+    """Does ``by`` name a reviewer? The part after its channel namespace (``webhook:<channel>:`` for a webhook id) must
+    be non-empty, not only whitespace, and free of control characters."""
+    if not by or _CONTROL.search(by):
+        return False
+    user = by
+    if by.startswith("webhook:") and by.find(":", 8) > 8:
+        user = by[by.find(":", 8) + 1 :]
+    elif ":" in by:
+        user = by[by.find(":") + 1 :]
+    return bool(user.replace("\ufeff", " ").strip())  # blank as JS trim() sees it (U+FEFF included)
 
 
 def structurally_eligible(
@@ -238,6 +256,8 @@ def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> Revi
             code="hitl.digest_mismatch",
             message="The review is for a different version of this action",
         )
+    if not reviewer_named(review.by):
+        return ReviewOutcome("rejected", approval, code="hitl.bad_request", message="by must name the reviewer")
     names = list(dict.fromkeys(r.approver for r in approval.requirements))
     # Self-approval runs before membership, so a host reviewer is never asked about the requester themself.
     declared = [n for n in names if _declared(review.by, n, ctx)]
@@ -308,6 +328,9 @@ def apply_review(approval: Approval, review: Review, ctx: ReviewContext) -> Revi
             return ReviewOutcome(
                 "rejected", approval, code="hitl.edits_not_allowed", message="This approval does not allow edits"
             )
+        # An edit still holding a redaction marker would run the marker as the secret's value.
+        if contains_marker(review.edited_args):
+            return ReviewOutcome("rejected", approval, code="hitl.edit_touches_redacted", message=EDIT_TOUCHES_REDACTED)
         edit = ctx.edit
         if edit is None:
             raise ValueError("apply_review: edited_args needs ctx.edit (the gate re-evaluates the edited action)")

@@ -6,6 +6,7 @@
  */
 
 import { newId } from "@viewportai/core";
+import { BAD_REVIEWER_BODY, reviewerNamed } from "../channel/identity.js";
 import type { ApprovalRequest, Channel, Inbound, Receiver } from "../channel/types.js";
 import { env, required } from "../channel/util.js";
 import { type LinkClaims, signLinkToken, verifyLinkToken } from "../crypto/index.js";
@@ -78,6 +79,8 @@ export function web(options: WebOptions): WebChannel {
       const answer = claims.ans ?? fields.answer;
       if (answer !== "approve" && answer !== "deny")
         return { reply: { status: 400, body: "answer must be approve or deny" } };
+      if (typeof claims.sub !== "string" || !reviewerNamed(`${name}:${claims.sub}`))
+        return { reply: { status: 400, body: BAD_REVIEWER_BODY } };
       return {
         approvalId: claims.apr,
         approver: claims.approver,

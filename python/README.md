@@ -56,6 +56,10 @@ except hitl.ActionDenied as denied:
 # policies/refunds.yaml
 rules:
   refunds: { allow: issue_refund }
+  negative-refunds:
+    deny: issue_refund
+    when: { args: { amount: { lt: 0 } } }
+    reason: A refund amount cannot be negative
   large-refunds:
     ask: issue_refund
     when: { args: { amount: { gt: 50 } } }

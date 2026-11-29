@@ -13,7 +13,7 @@ in the TypeScript sources is missing here, or listed here and gone from the sour
 
 | Error | Code | Raised when |
 |---|---|---|
-| `PolicyError` (a core `SpecError`) | `hitl.policy_invalid` | A policy fails the schema or a lint error, at construction or `reload()`. Each issue has a path, file, line, column and an issue code (below) |
+| `PolicyError` (a core `SpecError`) | `hitl.policy_invalid` | A policy fails the schema or a lint error, at construction or `reload()`. Each issue has a path, file, line, column and an issue code (below). Also an `Authorization` code: a `deny` or `ask` rule conditions on an args field the tool's input schema does not have ("rule large: args.amout is not a field of issue_refund; did you mean amount?"), so the call is denied |
 | `ActionDenied` | `hitl.denied` | A gated function, tool or `raise_for_status()` was not granted. `.status` says why (`denied`, `expired`, `cancelled`); `.authorization` carries the decision, message and code |
 | `ApprovalPending` | `hitl.approval_pending` | Suspend mode: the call waits for a person. `.approval` is the pending approval. Adapters turn it into the framework's interrupt |
 | `HitlError` | `hitl.<reason>` | Misuse or a broken world (the codes below marked "exception") |
@@ -54,6 +54,8 @@ are recorded on the receipt chain.
 | `hitl.digest_mismatch` | The review echoed a digest other than the one under review | No |
 | `hitl.edits_not_allowed` | An edit on a rule without `edits: true` | No |
 | `hitl.edits_redacted` | An edit over a redacted request on a rule without `edits: redacted` | No |
+| `hitl.bad_request` | A review without a reviewer identity (`by`), or an answer to an outdated Slack card | No |
+| `hitl.edit_touches_redacted` | An edit still contains a redaction marker (any string containing `[redacted`); the approval stays pending. Web, webhook and Console answer 422. The gate also refuses granted args that contain one | No |
 | `hitl.expired` | The approval expired before the answer arrived | No |
 | `hitl.already_decided` | (`conflict`) The approval was already decided | No |
 | `hitl.contention` | (`conflict`) Too many concurrent answers lost the compare-and-set | Yes |
@@ -107,7 +109,7 @@ Returned by `gate.webhooks()` before any review is read, as `{ "error": "<code>"
 | `hitl.checkpointer_required` | The LangGraph middleware ran without a checkpointer | No |
 | `hitl.adapter_options` | Invalid adapter options | No |
 | `hitl.adapter_unsupported` | (TypeScript, OpenAI Agents) A tool cannot be bound to the arguments it will execute with this SDK version | No |
-| `hitl.args_unstable` | Validating the granted arguments again changes them, so they would not run as approved | No |
+| `hitl.args_unstable` | (LangGraph, OpenAI Agents) Validating the granted arguments again changes them, so they would not run as approved. Core tools (`gate.wrap`, `gate.tool`) raise core's `core.tool_args_unstable` instead | No |
 | `hitl.scope_required` | The OpenAI Agents, Vercel AI SDK or Pydantic AI adapter got no `scope` or `action` hook | No |
 | `hitl.ticket_ambiguous` | (Claude Agent SDK) Identical calls from several sessions wait on an unbound tool server | No |
 | `hitl.too_many_interruptions` | An OpenAI Agents run kept pausing for approvals | No |
@@ -153,7 +155,9 @@ A `PolicyError` lists issues. Most are schema codes (`type`, `enum`, a missing o
 | `approver_unreachable` | error | An `ask` whose approver has no reachable channel |
 | `shared_secret_quorum` | error | As above |
 | `default_allow` | warning | `default: allow` |
+| `member_channel` | error | A `members` entry whose identity prefix is not the approver's channel (`auto:` entries excepted) |
+| `open_approver` | warning | An approver with no `members`: anyone who can answer on its channel counts as it |
 | `fail_open_timeout` | warning | `on_timeout: allow` on a rule or approver |
 | `allow_shadowed` | warning | An `allow` rule a `deny` rule fully covers |
 | `tool_uncovered` | warning | With `--tools`: a tool no rule mentions |
-| `dead_path` | warning | With `--tools`: a `deny` or `ask` condition on an argument path no named tool has |
+| `dead_path` | error on `deny` / `ask`, warning on `allow` | With `--tools`: a condition on an argument path no named tool has (a misspelled field turns the gate off). At run time, with the tool's input schema known, such a `deny` or `ask` rule denies the call with `hitl.policy_invalid` |

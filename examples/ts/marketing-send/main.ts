@@ -92,6 +92,7 @@ const click = await slackRequest({
   signingSecret: SLACK_SIGNING_SECRET,
   approvalId: approval.id,
   digest: approval.action_digest,
+  approver: "marketing", // the card was sent for this approver; the click counts only for it
   userId: "UMAYA",
   now: clock.now(),
   url: "https://app.example/hitl/slack",

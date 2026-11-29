@@ -16,6 +16,7 @@ import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { HitlStore, ReceiptStore } from "../src/store/types.js";
 import { inbox, waitFor } from "./helpers.js";
+import { HAS_BETTER_SQLITE3, SQLITE_DRIVER } from "./sqlite-driver.js";
 
 const dir = mkdtempSync(join(tmpdir(), "hitl-tenancy-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -238,7 +239,7 @@ describe("store reads filtered by tenant", () => {
   };
   const stores: [string, () => HitlStore, boolean][] = [
     ["memory", () => new MemoryStore(), true],
-    ["sqlite", () => new SqliteStore(join(dir, `f${Math.random()}.sqlite`), { driver: "better-sqlite3" }), true],
+    ["sqlite", () => new SqliteStore(join(dir, `f${Math.random()}.sqlite`), { driver: SQLITE_DRIVER }), true],
     ["postgres", () => new PostgresStore(dsn as string, { prefix: `hitl_tn${process.pid}_` }), dsn !== undefined],
   ];
   for (const [name, make, enabled] of stores) {
@@ -263,12 +264,12 @@ describe("store reads filtered by tenant", () => {
 describe("read-only stores", () => {
   it("sqlite: reads and paged receipt reads work; every write raises hitl.read_only; no migrations", async () => {
     const path = join(dir, "ro.sqlite");
-    const rw = new SqliteStore(path, { driver: "better-sqlite3" });
+    const rw = new SqliteStore(path, { driver: SQLITE_DRIVER });
     const { gate } = setup({}, rw);
     await gate.authorize(refund("acme", 900), { wait: false });
     await gate.authorize(refund("beta", 1));
     await rw.close();
-    for (const driver of ["better-sqlite3", "node:sqlite"] as const) {
+    for (const driver of [...(HAS_BETTER_SQLITE3 ? (["better-sqlite3"] as const) : []), "node:sqlite"] as const) {
       if (driver === "node:sqlite") {
         try {
           await import("node:sqlite");
@@ -307,7 +308,7 @@ describe("read-only stores", () => {
       await ro.close();
     }
     await expect(
-      new SqliteStore(join(dir, "missing.sqlite"), { readonly: true, driver: "better-sqlite3" }).get("x"),
+      new SqliteStore(join(dir, "missing.sqlite"), { readonly: true, driver: SQLITE_DRIVER }).get("x"),
     ).rejects.toMatchObject({
       code: "hitl.store_unavailable",
     });
@@ -386,7 +387,7 @@ describe("viewport-hitl receipts verify --chain", () => {
     expect(await receiptsVerify(file, { chain: "nobody" }, none.io)).toBe(1);
     expect(none.err[0]).toMatch(/no receipts on chain nobody/);
     const path = join(dir, "v.sqlite");
-    const store = new SqliteStore(path, { driver: "better-sqlite3" });
+    const store = new SqliteStore(path, { driver: SQLITE_DRIVER });
     await setup({}, store).gate.authorize(refund("beta", 5));
     await store.close();
     const b = io();

@@ -111,6 +111,18 @@ cases:
     context: { edit: { args: { amount: 50 }, digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", effect: allow, requirements: [], reason: ok } }
     review: { id: r1, answer: approve, by: "slack:UDANA", edited_args: { amount: 50 }, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
     expect: { kind: rejected, code: hitl.edits_not_allowed }
+  - name: an edit that still contains a redaction marker is refused and stays pending
+    op: review
+    approval: { edits: true }
+    context: { edit: { args: { card: "[redacted hmac:0123456789ab]", limit: 300 }, digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", effect: allow, requirements: [], reason: ok } }
+    review: { id: r1, answer: approve, by: "slack:UDANA", edited_args: { card: "[redacted hmac:0123456789ab]", limit: 300 }, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.edit_touches_redacted }
+  - name: a redaction marker nested in an array inside a longer string is refused too
+    op: review
+    approval: { edits: true }
+    context: { edit: { args: { notes: [{ text: "card [redacted hmac:0123456789ab] ok" }] }, digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", effect: allow, requirements: [], reason: ok } }
+    review: { id: r1, answer: approve, by: "slack:UDANA", edited_args: { notes: [{ text: "card [redacted hmac:0123456789ab] ok" }] }, digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.edit_touches_redacted }
   - name: an edit policy denies is denied
     op: review
     approval: { edits: true }
@@ -200,6 +212,36 @@ cases:
     approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
     context: { default_channel: ops-hook }
     review: { id: r1, answer: approve, by: "dana", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.not_a_member, status: pending }
+  - name: "reviewer identity: an empty by through webhook channel partner never counts for the default webhook channel"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: webhook }
+    review: { id: r1, answer: approve, by: "webhook:partner:", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.bad_request, status: pending }
+  - name: "reviewer identity: a blank by through a webhook channel is refused"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: webhook }
+    review: { id: r1, answer: approve, by: "webhook:partner:   ", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.bad_request, status: pending }
+  - name: "reviewer identity: an empty user after a namespace is refused"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: slack }
+    review: { id: r1, answer: approve, by: "slack:", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.bad_request, status: pending }
+  - name: "reviewer identity: control characters in by are refused"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: slack }
+    review: { id: r1, answer: approve, by: "slack:U\u0007DANA", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    expect: { kind: rejected, code: hitl.bad_request, status: pending }
+  - name: "reviewer identity: a named reviewer through webhook channel partner is channel partner, never webhook"
+    op: review
+    approval: { requirements: [{ rule: default, approver: default, quorum: 1, satisfied: false }] }
+    context: { default_channel: webhook }
+    review: { id: r1, answer: approve, by: "webhook:partner:bot", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
     expect: { kind: rejected, code: hitl.not_a_member, status: pending }
   - name: "one review counts toward one requirement only (H2)"
     op: review

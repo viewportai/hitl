@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
+import { SQLITE_DRIVER } from "./sqlite-driver.js";
 
 const src = join(import.meta.dirname, "../src");
 const url = (p: string) => JSON.stringify(pathToFileURL(join(src, p)).href);
@@ -29,7 +30,7 @@ writeFileSync(
   join(dir, "register.mjs"),
   `import { register } from "node:module"; register(${JSON.stringify(pathToFileURL(join(dir, "hooks.mjs")).href)});`,
 );
-const NODE = ["--experimental-transform-types", "--no-warnings", "--import", join(dir, "register.mjs")];
+const NODE = ["--experimental-strip-types", "--no-warnings", "--import", join(dir, "register.mjs")];
 const env = { ...process.env, VIEWPORT_REDACT_KEY: "two-process-redaction-key-0123456789abcdef" };
 
 function workspace(name: string, timeout: string) {
@@ -45,7 +46,7 @@ function workspace(name: string, timeout: string) {
     `import { Gate } from ${url("node.ts")};
 import { sqlite } from ${url("sqlite/index.ts")};
 import { terminal } from ${url("terminal/index.ts")};
-const store = sqlite(${JSON.stringify(db)}, { driver: "better-sqlite3" });
+const store = sqlite(${JSON.stringify(db)}, { driver: ${JSON.stringify(SQLITE_DRIVER)} });
 const gate = new Gate({ policy: ${JSON.stringify(join(ws, "policies"))}, store, channels: [terminal({ tty: true })] });
 const r = await gate.authorize({ tool: "send", args: { to: "ops@example.com" }, call_id: "c1" });
 console.log("STATUS " + r.status);

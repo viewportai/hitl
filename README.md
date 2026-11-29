@@ -18,6 +18,10 @@ Save the policy as `policies/refunds.yaml`:
 # policies/refunds.yaml
 rules:
   refunds: { allow: issue_refund }
+  negative-refunds:
+    deny: issue_refund
+    when: { args: { amount: { lt: 0 } } }
+    reason: A refund amount cannot be negative
   large-refunds:
     ask: issue_refund
     when: { args: { amount: { gt: 50 } } }
@@ -124,6 +128,9 @@ git clone https://github.com/viewportai/hitl.git
 cd hitl && make setup build-ts
 ```
 
+Runtime: Node 22 or later. Building from source: Node 22.18 or later (the build tooling needs it). On Node 25 and
+later, corepack is not bundled: run `npm install -g corepack` first.
+
 The Python import is `from viewportai import hitl`; prerequisites and a lighter Python-only path are in the next
 section.
 
@@ -138,7 +145,8 @@ You need:
 
 - [uv](https://docs.astral.sh/uv/) (it installs Python 3.11+ for you if needed), git and make (on macOS:
   `xcode-select --install`).
-- For TypeScript: Node 22.18 or later, with corepack.
+- For TypeScript: Node 22.18 or later to build from source (the build tooling needs it; the runtime needs Node 22),
+  with corepack. On Node 25 and later, corepack is not bundled: run `npm install -g corepack` first.
 - No API keys.
 
 HITL builds against a `core` checkout next to it:

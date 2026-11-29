@@ -16,6 +16,7 @@
  */
 
 import { newId } from "@viewportai/core";
+import { BAD_REVIEWER_BODY, reviewerNamed } from "../channel/identity.js";
 import type { ApprovalRequest, Channel, Inbound, Receiver, StatusQuery } from "../channel/types.js";
 import { env } from "../channel/util.js";
 import {
@@ -132,8 +133,7 @@ function resolve(options: ConsoleOptions): { url: ConsoleUrl; key: string | Uint
 export function consoleBy(by: unknown, name = "console"): string | null {
   if (typeof by !== "string") return null;
   const user = by.startsWith(`${name}:`) ? by.slice(name.length + 1) : by;
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
-  if (user.length === 0 || [...user].length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(user)) return null;
+  if ([...user].length > 256 || !reviewerNamed(`${name}:${user}`)) return null;
   return `${name}:${user}`;
 }
 
@@ -142,7 +142,7 @@ function toReview(d: unknown, id: string, name: string): ReviewInput | string {
   if (!isPlainObject(d)) return "expected an object";
   if (d.answer !== "approve" && d.answer !== "deny") return "answer must be approve or deny";
   const by = consoleBy(d.by, name);
-  if (by === null) return "by must be a Console user id";
+  if (by === null) return BAD_REVIEWER_BODY;
   if (typeof d.digest !== "string" || !d.digest.startsWith("sha256:")) return "digest is required";
   return {
     id,

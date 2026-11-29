@@ -207,3 +207,76 @@ describe("operator names core does not know", () => {
     expect(p.evaluate({ tool: "y", args: { greater: 5 } }).effect).toBe("allow");
   });
 });
+
+describe("a misspelled field in an ask or deny condition", () => {
+  const policy = {
+    approvers: { finance: { channel: "inbox" } },
+    rules: {
+      refunds: { allow: "issue_refund" },
+      large: { ask: "issue_refund", approver: "finance", when: { args: { amout: { gt: 50 } } } },
+    },
+  };
+  const schema = {
+    type: "object",
+    properties: { order_id: { type: "string" }, amount: { type: "number" } },
+    required: ["order_id", "amount"],
+  };
+
+  it("denies at run time with hitl.policy_invalid (never allows), naming the likely field", async () => {
+    const { Gate } = await import("../src/gate.js");
+    const gate = new Gate(policy, { channels: [{ name: "inbox", deliver: async () => undefined }] });
+    let ran = 0;
+    const refund = gate.tool({
+      name: "issue_refund",
+      input_schema: schema,
+      execute: async () => {
+        ran++;
+        return "ok";
+      },
+    });
+    await expect(refund({ order_id: "A", amount: 900 })).rejects.toMatchObject({
+      authorization: { code: "hitl.policy_invalid" },
+    });
+    const r = await gate.authorize(
+      { tool: "issue_refund", args: { order_id: "A", amount: 900 } },
+      { wait: false, inputSchema: schema },
+    );
+    expect(r.code).toBe("hitl.policy_invalid");
+    expect(r.decision.reason).toBe("rule large: args.amout is not a field of issue_refund; did you mean amount?");
+    expect(ran).toBe(0);
+  });
+
+  it("a correct path is unaffected, and a schema that allows other fields is not checked", async () => {
+    const { Gate } = await import("../src/gate.js");
+    const fixed = {
+      ...policy,
+      rules: { ...policy.rules, large: { ...policy.rules.large, when: { args: { amount: { gt: 50 } } } } },
+    };
+    const gate = new Gate(fixed, { channels: [{ name: "inbox", deliver: async () => undefined }] });
+    expect(
+      (
+        await gate.authorize(
+          { tool: "issue_refund", args: { order_id: "A", amount: 900 }, call_id: "c1" },
+          { wait: false, inputSchema: schema },
+        )
+      ).status,
+    ).toBe("pending");
+    const open = new Gate(policy, { channels: [{ name: "inbox", deliver: async () => undefined }] });
+    const r = await open.authorize(
+      { tool: "issue_refund", args: { order_id: "A", amount: 900 }, call_id: "c1" },
+      { wait: false, inputSchema: { ...schema, additionalProperties: true } },
+    );
+    expect(r.code).not.toBe("hitl.policy_invalid");
+  });
+
+  it("check reports it as an error on an ask or deny rule", () => {
+    const findings = lintPolicy(Policy.fromObject(policy), {
+      tools: [{ name: "issue_refund", input_schema: schema }],
+    });
+    expect(findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ level: "error", code: "dead_path", path: "rules.large.when" }),
+      ]),
+    );
+  });
+});

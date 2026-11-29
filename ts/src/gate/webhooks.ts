@@ -1,5 +1,6 @@
 /** `gate.webhooks()`: one Fetch handler routing to every channel receiver. Verifies over the raw body first. */
 
+import { EDIT_TOUCHES_REDACTED } from "../channel/hidden.js";
 import type {
   ApprovalStatusDoc,
   Channel,
@@ -59,7 +60,13 @@ export function webhookHandler(
       const statusPath = /^\/approvals\/([^/]+)$/.exec(inbound.path);
       if (request.method === "GET" && statusPath) {
         if (!receiver.verifyStatus) return json(404, { error: "not_found" });
-        const approvalId = decodeURIComponent(statusPath[1] as string);
+        let approvalId: string;
+        try {
+          approvalId = decodeURIComponent(statusPath[1] as string);
+        } catch {
+          // A malformed escape is not an approval id: not found, and not an error worth reporting.
+          return json(404, { error: "not_found" });
+        }
         const verified = await receiver.verifyStatus(inbound, approvalId, deps.now());
         if (!verified.ok) {
           deps.log("warn", `rejected a ${channel.name} status read`, { code: verified.code, reason: verified.reason });
@@ -84,10 +91,13 @@ export function webhookHandler(
         ...(parsed.approver !== undefined ? { forApprover: parsed.approver } : {}),
       });
       if (receiver.reply) return toResponse(await receiver.reply(result, verified));
-      return json(result.status === "not_found" ? 404 : 200, {
+      // An edit that still carries a redaction marker is the sender's to fix: 422 with the code, still pending.
+      const code = "code" in result ? result.code : undefined;
+      return json(result.status === "not_found" ? 404 : code === EDIT_TOUCHES_REDACTED.code ? 422 : 200, {
         status: result.status,
         ...("approval" in result ? { approval_status: result.approval.status } : {}),
         ...("code" in result ? { code: result.code } : {}),
+        ...(code === EDIT_TOUCHES_REDACTED.code ? { message: EDIT_TOUCHES_REDACTED.message } : {}),
       });
     } catch (e) {
       if (e instanceof HitlError && e.code === "hitl.review_invalid") return json(400, { error: e.code });

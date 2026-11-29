@@ -47,6 +47,7 @@ from ..approval import (
     grant_from,
 )
 from ..approval import cancel as cancel_transition
+from ..approval._request import EDIT_TOUCHES_REDACTED, contains_marker
 from ..approvers import Approver, ApproverContext, Deferred, human
 from ..channel import (
     Channel,
@@ -611,6 +612,20 @@ class Approvals:
                     code="hitl.edits_redacted",
                     message="Edits are refused: the approver saw redacted args (a rule allows it with edits: redacted)",
                 )
+            # An edit still holding a redaction marker would run the marker as the secret's value: refused, the
+            # approval stays pending (approve without editing, or deny).
+            # Order as in TS: edits_redacted first, then this (only when edits are allowed; otherwise the lifecycle
+            # answers edits_not_allowed).
+            if (
+                review.answer == "approve"
+                and review.edited_args is not None
+                and a.edits
+                and contains_marker(review.edited_args)
+            ):
+                await self._c.receipt(
+                    env, self._response_entry(a, review, "hitl.edit_touches_redacted"), required=False
+                )
+                return RespondResult("rejected", a, code="hitl.edit_touches_redacted", message=EDIT_TOUCHES_REDACTED)
             if review.answer == "approve" and review.edited_args is not None and a.edits:
                 try:
                     f = freeze_args(review.edited_args)
@@ -842,6 +857,9 @@ class Approvals:
                 body["approval_status"] = result.approval.status
             if result.code is not None:
                 body["code"] = result.code
+            if result.code == "hitl.edit_touches_redacted":
+                body["message"] = result.message
+                return json_response(422, body)  # the sender must change the answer, not retry it
             return json_response(404 if result.status == "not_found" else 200, body)
         except HitlError as e:
             if e.code == "hitl.review_invalid":

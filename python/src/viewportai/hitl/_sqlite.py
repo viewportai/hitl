@@ -10,6 +10,7 @@ import json
 import math
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -198,6 +199,10 @@ class SqliteReceipts:
         return [str(r[0]) for r in rows]
 
 
+_SETUP_RETRY_S = 5.0
+"""How long opening a new file keeps retrying a WAL switch or schema setup that another opener holds up."""
+
+
 class SqliteStore:
     """SQLite store. Construct with ``hitl.sqlite(path)``; the connection opens lazily on first use."""
 
@@ -241,14 +246,39 @@ class SqliteStore:
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             db = sqlite3.connect(self.path, isolation_level=None, timeout=self._busy_timeout_ms / 1000)
-            db.execute(f"PRAGMA busy_timeout = {max(0, int(self._busy_timeout_ms))}")
-            if self.path != ":memory:":
-                db.execute("PRAGMA journal_mode = WAL")
-            # FULL: an approval marked used is on disk before consume returns, so a power loss never lets it run twice.
-            db.execute("PRAGMA synchronous = FULL")
-            db.executescript(SCHEMA)
+            try:
+                # busy_timeout first: the WAL switch and the schema need locks other openers may hold.
+                db.execute(f"PRAGMA busy_timeout = {max(0, int(self._busy_timeout_ms))}")
+                self._setup(db)
+            except sqlite3.Error as e:
+                db.close()  # a later call opens again
+                raise HitlError("hitl.store_unavailable", f"Could not open {self.path}: {e}") from e
+            except BaseException:
+                db.close()
+                raise
             self._db = db
         return self._db
+
+    def _setup(self, db: sqlite3.Connection) -> None:
+        """WAL, sync mode and schema. Several threads or processes opening a new file at once contend for the WAL
+        switch, which SQLite may refuse as busy or locked without waiting: retried with backoff, about 5 s in all."""
+        deadline = time.monotonic() + _SETUP_RETRY_S
+        delay = 0.01
+        while True:
+            try:
+                if self.path != ":memory:":
+                    db.execute("PRAGMA journal_mode = WAL")
+                # FULL: an approval marked used is on disk before consume returns, so a power loss never lets it run
+                # twice.
+                db.execute("PRAGMA synchronous = FULL")
+                db.executescript(SCHEMA)
+                return
+            except sqlite3.OperationalError as e:
+                text = str(e).lower()
+                if ("locked" not in text and "busy" not in text) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 0.25)
 
     async def _run(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         loop = asyncio.get_running_loop()

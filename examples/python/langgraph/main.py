@@ -118,6 +118,7 @@ async def main() -> None:
         digest=pending["viewport"]["action_digest"],
         user_id="ULEAD",
         now=clock.now(),
+        approver="support-leads",  # the card was sent for this approver; the click counts only for it
     )
     await gate.webhooks(base_path="/hitl").dispatch(click)
 

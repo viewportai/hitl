@@ -35,6 +35,13 @@ if not sys.stdin.isatty():
 
 assert issue_refund("A-1001", 20) == "Refunded $20 on A-1001"
 
+# A negative amount never runs, with or without a person.
+try:
+    issue_refund("A-1003", -900)
+    raise AssertionError("a negative refund must be denied")
+except hitl.ActionDenied as negative:
+    assert negative.authorization.decision.rules == ("negative-refunds",)
+
 # region test
 with hitl.testing.fake_approvals(answer="approve") as approvals:
     assert issue_refund("A-1002", 900) == "Refunded $900 on A-1002"

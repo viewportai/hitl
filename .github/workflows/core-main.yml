@@ -23,6 +23,7 @@ jobs:
         include:
           - { node: 22, python: "3.11" }
           - { node: 24, python: "3.14" }
+          - { node: latest, python: "3.14" }
     services:
       postgres:
         image: postgres:17
@@ -47,7 +48,10 @@ jobs:
         with: { node-version: "${{ matrix.node }}", cache: pnpm, cache-dependency-path: hitl/pnpm-lock.yaml }
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with: { python-version: "${{ matrix.python }}", cache-dependency-glob: hitl/python/uv.lock }
-      - run: make setup-ts build-ts
+      # Node 25+ has no bundled corepack and core's Makefile has no fallback, so pass a pinned one when it is missing.
+      - run: |
+          if command -v corepack >/dev/null 2>&1; then make setup-ts build-ts
+          else make PNPM="npx --yes corepack@0.36.0 pnpm" setup-ts build-ts; fi
         working-directory: core
       - run: make setup check
         working-directory: hitl

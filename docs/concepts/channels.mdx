@@ -110,7 +110,7 @@ mentions). The channel's own replies are minimal: Slack gets a 200 and, for a re
 configured by one setting, `VIEWPORT_HITL_CONSOLE_URL`
 (`<scheme>://<source_id>:<delivery_secret>@<host>[/<base>]?k=<public key>`), or the same values as options (`url`,
 `public_key` / `publicKey`, `name`); explicit options win over the environment. In Python it needs the `sign` extra
-(`pip install "viewport-hitl[sign]"`, which adds `cryptography` for Ed25519); TypeScript uses WebCrypto.
+(`uv sync --inexact --project python --extra sign` from a checkout, which adds `cryptography` for Ed25519; `make setup` includes it); TypeScript uses WebCrypto.
 
 The example runs against a fake Console: a key pair standing in for Console's, and a recorder for what it receives.
 

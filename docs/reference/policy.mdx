@@ -41,7 +41,7 @@ default) is evaluated on its own and the more restrictive outcome wins, overlay 
 | `quorum` | integer | `ask` only. Approvals needed per requirement |
 | `timeout` | duration | `ask` only. Overrides the approver's |
 | `on_timeout` | `deny`, `allow` | `ask` only. Default `deny`. `allow` is flagged by `check` as fail-open |
-| `edits` | `true`, `false`, `redacted` | `ask` only. Approvers may approve edited arguments, which the policy re-evaluates. `redacted` also allows edits when the request was redacted |
+| `edits` | `true`, `false`, `redacted` | `ask` only. Approvers may approve edited arguments, which the policy re-evaluates. `redacted` also allows edits when the request was redacted; the edit must replace every redaction marker with a real value |
 
 A mapping whose values are all bare effects is shorthand: `rules: { "lookup_*": allow, issue_refund: ask }` is one
 rule per entry, with the pattern as its id.

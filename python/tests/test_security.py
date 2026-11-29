@@ -224,6 +224,7 @@ async def test_slack_answer_verified_and_replay_is_duplicate() -> None:
         user_id="UDANA",
         now=_now(gate),
         action_ts="1",
+        approver="finance",
     )
     r = await app.dispatch(req)
     assert r.status == 200

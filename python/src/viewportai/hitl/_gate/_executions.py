@@ -34,6 +34,7 @@ from .._types import (
     HeldReservation,
     requirement_rules,
 )
+from ..approval._request import EDIT_TOUCHES_REDACTED, contains_marker
 from ..channel import (
     Statuses,
 )
@@ -166,6 +167,11 @@ class Executions:
         if approval.consumed_at is not None:
             return self._evaluation.refuse(
                 action, recorded, "hitl.already_used", "This approval was already used", approval
+            )
+        # Defense in depth: granted args still holding a redaction marker never run (the marker is not the secret).
+        if approval.granted_args is not None and contains_marker(approval.granted_args):
+            return self._evaluation.refuse(
+                action, recorded, "hitl.edit_touches_redacted", EDIT_TOUCHES_REDACTED, approval
             )
         # A bound approval is consumed only under its execution key.
         bound = approval.bound_execution_key

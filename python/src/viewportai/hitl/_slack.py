@@ -16,6 +16,8 @@ from ._digest import short_digest
 from ._errors import HitlError
 from ._http import Transport, default_transport, env, render_args, required
 from ._types import Approval, Delivery, ReviewInput
+from .approval._lifecycle import reviewer_named
+from .approval._request import escape_invisible, hidden_line
 from .channel import InboundRequest, InboundResponse, InboundReview, Rejected, RespondResult, Verified
 from .crypto import verify_slack
 
@@ -30,7 +32,7 @@ ACTION_DENY: Final = "viewport_hitl_deny"
 
 def escape_mrkdwn(text: str) -> str:
     """Escape Slack mrkdwn control characters so model-written text cannot inject links, mentions or formatting."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return escape_invisible(text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
 
 
 def _escape_code(text: str) -> str:
@@ -59,7 +61,8 @@ def request_blocks(r: ApprovalRequest, max_args_chars: int = 2500) -> list[dict[
     args, _ = render_args(r.args, max_args_chars)
 
     def value(x: str) -> str:
-        return json.dumps({"a": r.approval_id, "d": r.digest, "x": x}, separators=(",", ":"))
+        # The button binds the approver: a click counts only for the approver this card was sent for.
+        return json.dumps({"a": r.approval_id, "d": r.digest, "x": x, "p": r.approver}, separators=(",", ":"))
 
     meta = (
         f"Rules: {', '.join(r.rules) or '-'} | Risk: {r.risk} | Expires: {r.expires_at}"
@@ -74,6 +77,16 @@ def request_blocks(r: ApprovalRequest, max_args_chars: int = 2500) -> list[dict[
                 "text": cap_mrkdwn(f"*Why:* {escape_mrkdwn(r.reason or 'Policy requires approval')}", _TEXT_MAX),
             },
         },
+        *(
+            [
+                {
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": cap_mrkdwn(f":warning: *{escape_mrkdwn(hidden)}*", _TEXT_MAX)},
+                }
+            ]
+            if (hidden := hidden_line(r.hidden))
+            else []
+        ),
         {"type": "context", "elements": [{"type": "mrkdwn", "text": cap_mrkdwn(escape_mrkdwn(meta), _TEXT_MAX)}]},
         {
             "type": "section",
@@ -178,6 +191,8 @@ class SlackReceiver:
             or not user
         ):
             return InboundResponse(200, "")
+        if not reviewer_named(f"{self._c.name}:{user}"):
+            return InboundResponse(400, "hitl.bad_request: by must name the reviewer")
         try:
             v: object = json.loads(action["value"])
         except ValueError:
@@ -189,6 +204,9 @@ class SlackReceiver:
             or vd.get("x") not in ("approve", "deny")
         ):
             return InboundResponse(400, "bad action value")
+        # Cards from before approver binding carry no approver: refused, so a click never counts for the wrong one.
+        if not isinstance(vd.get("p"), str) or not vd["p"]:
+            return InboundResponse(400, "hitl.bad_request: this card is outdated; answer the new request")
         answer: Literal["approve", "deny"] = "approve" if action["action_id"] == ACTION_APPROVE else "deny"
         if answer != vd["x"]:
             return InboundResponse(400, "action mismatch")
@@ -199,6 +217,7 @@ class SlackReceiver:
         ts: object = action.get("action_ts") or message_ts or vd["d"]
         return InboundReview(
             approval_id=vd["a"],
+            approver=vd["p"],
             review=ReviewInput(
                 id=f"{self._c.name}:{user}:{ts}",
                 answer=answer,

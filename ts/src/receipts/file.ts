@@ -41,10 +41,11 @@ export class FileReceipts implements ReceiptStore {
   private readonly lock: string;
   private readonly tenants = new Map<string, FileReceipts>();
   private readonly tenantDir: string;
-  constructor(
-    readonly path: string,
-    private readonly single = false,
-  ) {
+  readonly path: string;
+  private readonly single: boolean;
+  constructor(path: string, single = false) {
+    this.path = path;
+    this.single = single;
     this.lock = `${path}.lock`;
     this.tenantDir = `${path.replace(/\.jsonl?$/, "")}.tenants`;
     const f = fs();

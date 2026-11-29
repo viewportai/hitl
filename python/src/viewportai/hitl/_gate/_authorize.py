@@ -22,10 +22,9 @@ from ..invariants import (
 )
 from ..invariants._evaluate import HISTORY_UNAVAILABLE
 from ..policy import refusal
+from ..policy._lint import unknown_condition_field
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from .._types import (
         Action,
         Approval,
@@ -34,6 +33,8 @@ if TYPE_CHECKING:
     from ._context import GateContext
     from ._evaluation import Evaluation
     from ._executions import Executions
+from collections.abc import Mapping
+
 from ._support import (
     Env,
     Opts,
@@ -62,6 +63,8 @@ class AuthorizeFlow:
         self._evaluation = evaluation
         self._approvals = approvals
         self._executions = executions
+        self._field_checks: dict[tuple[object, ...], str | None] = {}
+        """Per (policy digest, tool, schema fields): an ask or deny condition naming a field the tool lacks."""
 
     async def redeem(
         self,
@@ -189,6 +192,19 @@ class AuthorizeFlow:
         self._evaluation.observe(env, auth, opts, sink=sink, tool_call_id=tool_call_id or current_span_id())
         return auth
 
+    def _unknown_field(self, env: Env, tool: str, schema: Mapping[str, Any]) -> str | None:
+        props = schema.get("properties")
+        names = (
+            tuple(sorted(str(k) for k in cast("Mapping[str, object]", props))) if isinstance(props, Mapping) else None
+        )
+        extra = schema.get("additionalProperties")
+        key = (env.policy.digest, tool, names, extra is True or isinstance(extra, Mapping))
+        if key not in self._field_checks:
+            if len(self._field_checks) > 1024:
+                self._field_checks.clear()
+            self._field_checks[key] = unknown_condition_field(env.policy, tool, schema)
+        return self._field_checks[key]
+
     async def _authorize_inner(self, env: Env, a0: Action, opts: Opts) -> Authorization:
         digest0 = env.policy.digest
         # 1. Args that fail the tool's input schema are denied before any rule runs.
@@ -200,6 +216,16 @@ class AuthorizeFlow:
                     env, self._evaluation.decision_entry(a0, None, d, "authorize", "hitl.invalid_args"), required=False
                 )
                 return self._evaluation.refuse(a0, d, "hitl.invalid_args", d.reason)
+            # An ask or deny condition on a field the tool does not have never applies: refuse rather than run ungated.
+            misspelled = self._unknown_field(env, a0.tool, opts.input_schema)
+            if misspelled is not None:
+                d = refusal(digest0, misspelled)
+                await self._c.receipt(
+                    env,
+                    self._evaluation.decision_entry(a0, None, d, "authorize", "hitl.policy_invalid"),
+                    required=False,
+                )
+                return self._evaluation.refuse(a0, d, "hitl.policy_invalid", d.reason)
         a0 = a0.model_copy(update={"risk": await self._evaluation.score(env, a0)})
         # ``execution_key="call_id"``: a key derived from the action's call id, namespaced by tenant, adapter and scope
         # (``callid:<tenant>:<adapter>:<scope>:<call_id>``, ``-`` for an absent part). Call ids come from the client, so

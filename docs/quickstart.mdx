@@ -20,14 +20,16 @@ cd hitl && make setup build-ts
 
 Python extras add optional pieces: `slack` (httpx), `postgres` (psycopg), `sign` (cryptography, for the Viewport
 Console channel's Ed25519 reviews), `otel`, and one per framework (`langgraph`, `claude-agent-sdk`, `openai-agents`,
-`pydantic-ai`): `pip install "viewport-hitl[slack,sign]"`. In TypeScript the same pieces are subpath imports
+`pydantic-ai`); from the checkout, `uv sync --inexact --project python --extra slack --extra sign` installs some, and `make setup`
+installs all of them. In TypeScript the same pieces are subpath imports
 (`@viewportai/hitl/slack`, `@viewportai/hitl/console`, ...) with the frameworks as optional peer dependencies.
 
 ## Run the examples
 
 Run from a clone. You need [uv](https://docs.astral.sh/uv/) (it provides Python
-3.11+), git, make (on macOS: `xcode-select --install`), and for TypeScript Node 22.18 or later, with corepack. HITL
-builds against a `core` checkout next to it:
+3.11+), git, make (on macOS: `xcode-select --install`), and for TypeScript Node 22.18 or later to build from source (the build tooling needs it; the runtime needs Node 22),
+with corepack. On Node 25 and later, corepack is not bundled: run `npm install -g corepack` first. HITL builds
+against a `core` checkout next to it:
 
 ```sh
 mkdir viewport && cd viewport

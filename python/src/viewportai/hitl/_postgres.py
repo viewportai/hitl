@@ -54,7 +54,9 @@ def _psycopg() -> Any:  # noqa: ANN401 - the optional module
         import psycopg
     except ImportError as e:  # pragma: no cover - depends on the environment
         raise HitlError(
-            "hitl.store_unavailable", "The postgres store needs psycopg 3: pip install 'viewport-hitl[postgres]'"
+            "hitl.store_unavailable",
+            "The postgres store needs psycopg 3: install the postgres extra "
+            "(from a hitl checkout: uv sync --extra postgres)",
         ) from e
     return psycopg
 

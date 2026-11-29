@@ -4,12 +4,13 @@ import { Gate } from "../src/gate.js";
 import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
 import type { HitlStore } from "../src/store/types.js";
+import { SQLITE_DRIVER } from "./sqlite-driver.js";
 
 /** Agreed rule: an event counts when |at - now| <= per, and events stamped after now count at any distance. */
 describe("limit windows count events stamped in the future (fail closed under clock skew)", () => {
   const stores: [string, () => HitlStore][] = [
     ["memory", () => new MemoryStore()],
-    ["sqlite", () => new SqliteStore(":memory:", { driver: "better-sqlite3" })],
+    ["sqlite", () => new SqliteStore(":memory:", { driver: SQLITE_DRIVER })],
   ];
   for (const [name, make] of stores) {
     it(`${name}: rule limit and invariant limit`, async () => {

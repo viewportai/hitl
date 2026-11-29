@@ -47,7 +47,7 @@ async function host(
   writeFileSync(file, header + body);
   const child: ChildProcess = spawn(
     process.execPath,
-    ["--experimental-transform-types", "--no-warnings", "--import", join(dir, "register.mjs"), file],
+    ["--experimental-strip-types", "--no-warnings", "--import", join(dir, "register.mjs"), file],
     { stdio: ["pipe", "pipe", "pipe"] },
   );
   let out = "";

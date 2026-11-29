@@ -18,6 +18,7 @@ from viewportai.core import ToolContext, tool
 from viewportai.core.testing import collect
 
 from viewportai import hitl
+from viewportai.hitl.policy import ToolSpec
 from viewportai.hitl.testing import fake_gate
 
 from .helpers import REFUNDS, Inbox, gate_with, until
@@ -924,3 +925,43 @@ async def test_an_error_while_waiting_for_the_decision_propagates_unchanged() ->
         await asyncio.wait_for(gate.authorize(ACTION), 5)
     pending = [a async for a in gate.pending()]
     assert [a.status for a in pending] == ["pending"]  # not denied as hitl.no_approver
+
+
+async def test_a_misspelled_field_in_an_ask_condition_denies_instead_of_turning_the_gate_off() -> None:
+    def policy(field: str) -> dict[str, Any]:
+        return {
+            "rules": {
+                "refunds": {"allow": "issue_refund"},
+                "large": {"ask": "issue_refund", "when": {"args": {field: {"gt": 50}}}, "approver": "finance"},
+            },
+            "approvers": {"finance": {"channel": "inbox"}},
+        }
+
+    gate, _ = gate_with(policy("amout"), channels=[Inbox()], mode="suspend")
+
+    @gate
+    async def issue_refund(order_id: str, amount: float) -> str:
+        return f"refunded {amount}"
+
+    with pytest.raises(hitl.ActionDenied) as e:
+        await issue_refund("A-1", 900)
+    auth = e.value.authorization
+    assert auth.code == "hitl.policy_invalid"
+    assert auth.decision.reason == "rule large: args.amout is not a field of issue_refund; did you mean amount?"
+
+    right, _ = gate_with(policy("amount"), channels=[Inbox()], mode="suspend")
+
+    @right
+    async def issue_refund_ok(order_id: str, amount: float) -> str:
+        return f"refunded {amount}"
+
+    pending = await right.authorize(
+        {"tool": "issue_refund", "args": {"order_id": "A-1", "amount": 900}, "call_id": "c1"},
+        input_schema=issue_refund_ok.tool.input_schema,
+    )
+    assert pending.status == "pending"
+    assert (await right.authorize({"tool": "issue_refund", "args": {"order_id": "A", "amount": 5}})).status == "allowed"
+
+    tools = [ToolSpec(name="issue_refund", input_schema=issue_refund.tool.input_schema)]
+    findings = hitl.lint_policy(hitl.Policy.from_object(policy("amout")), tools=tools)
+    assert ("error", "dead_path") in {(f.level, f.code) for f in findings}

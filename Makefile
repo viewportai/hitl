@@ -1,6 +1,8 @@
 # One task interface for both languages. `make check` runs everything in order.
 # Until @viewportai/core is published, the core repo must be checked out next to this one (../core).
-PNPM := corepack pnpm
+# Node 25 and later ship without corepack: fall back to a pinned corepack from npm, which runs the pnpm version in
+# package.json `packageManager`.
+PNPM := $(shell command -v corepack >/dev/null 2>&1 && echo corepack pnpm || echo npx --yes corepack@0.36.0 pnpm)
 UV := uv
 .PHONY: setup setup-ts setup-py fix lint lint-ts lint-py types types-ts types-py test test-ts test-py \
         conformance build build-ts build-py examples docs check

@@ -101,10 +101,11 @@ export class PostgresStore implements HitlStore {
   };
   private readonly ownsPool: boolean;
 
-  constructor(
-    private readonly source: string | PgPool,
-    private readonly options: PostgresOptions = {},
-  ) {
+  private readonly source: string | PgPool;
+  private readonly options: PostgresOptions;
+  constructor(source: string | PgPool, options: PostgresOptions = {}) {
+    this.source = source;
+    this.options = options;
     const prefix = options.prefix ?? "hitl_";
     if (!/^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(prefix))
       throw new HitlError("hitl.store_invalid", "postgres prefix must be letters, digits and _");

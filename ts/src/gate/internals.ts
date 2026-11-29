@@ -33,24 +33,29 @@ export interface Frozen {
 }
 
 export class StoreFailure extends Error {
-  constructor(override readonly cause: unknown) {
+  override readonly cause: unknown;
+  constructor(cause: unknown) {
     super("store unavailable");
+    this.cause = cause;
   }
 }
 
 /** The policy resolver failed for a tenant: that tenant's actions are denied (`hitl.policy_unavailable`). */
 export class PolicyUnavailable extends Error {
-  constructor(
-    readonly tenant: string | null,
-    override readonly cause: unknown,
-  ) {
+  readonly tenant: string | null;
+  override readonly cause: unknown;
+  constructor(tenant: string | null, cause: unknown) {
     super(`The policy for tenant ${tenant === null ? "(none)" : JSON.stringify(tenant)} is unavailable`);
+    this.tenant = tenant;
+    this.cause = cause;
   }
 }
 
 export class ReceiptFailure extends Error {
-  constructor(override readonly cause: unknown) {
+  override readonly cause: unknown;
+  constructor(cause: unknown) {
     super("receipt append failed");
+    this.cause = cause;
   }
 }
 

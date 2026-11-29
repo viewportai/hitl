@@ -383,6 +383,14 @@ describe("adapter conformance invariant", () => {
         const schema = z.object({ ...payShape, memo: z.string().transform((m) => `${m}!`) });
         // OpenAI Agents refuses transforming schemas when the tool is defined.
         if (name === "openai-agents") return expect(() => make(fx, schema)).toThrow(/Transforms/);
+        // Core refuses a validator that is not idempotent before any gate runs: no approval, nothing runs.
+        if (name === "gate.tool (zod)") {
+          const d = await make(fx, schema);
+          await expect(d.exec(structuredClone(A))).rejects.toMatchObject({ code: "core.tool_args_unstable" });
+          expect(fx.ch.requests).toEqual([]);
+          expect(fx.ran).toEqual([]);
+          return;
+        }
         const { approved, executed } = await approveAndRun(fx, await make(fx, schema), structuredClone(A));
         for (const e of executed) expect(jcsDigest(e as never)).toBe(approved);
       });
@@ -422,7 +430,10 @@ beforeAll(() => setTracingDisabled(true));
 /** One function call, then text: a scripted OpenAI Agents model. */
 class ScriptedModel implements OaModel {
   private n = 0;
-  constructor(private readonly args: unknown) {}
+  private readonly args: unknown;
+  constructor(args: unknown) {
+    this.args = args;
+  }
   async getResponse(_request: OaModelRequest): Promise<OaModelResponse> {
     this.n++;
     const output: OaModelResponse["output"] =

@@ -22,6 +22,7 @@ component takes what it calls in its constructor; shared state lives only in the
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -83,6 +84,7 @@ from ._authorize import AuthorizeFlow
 from ._context import GateContext
 from ._evaluation import Evaluation
 from ._executions import Executions
+from ._redaction import all_arg_paths, arg_paths_of
 from ._support import (
     DEFAULT_RESERVATION_TTL,
     DEFAULT_TIMEOUT,
@@ -490,7 +492,7 @@ class Gate:
         schema = dict(inner.input_schema) if inner.input_schema else None
         defaults_context = dict(context or {})
 
-        async def gatekeeper(call: ToolCall, next_: ToolNext) -> object:
+        async def hitl(call: ToolCall, next_: ToolNext) -> object:  # the name core records as substituted_by
             per: dict[str, Any] = dict(call.context.attributes.get("hitl") or {})
             res = per.pop("resource", None)
             # A resource callback that raises must not drop the field a deny or ask rule may match on: fail closed.
@@ -521,6 +523,20 @@ class Gate:
             span_id = current_span_id()
             if span_id is not None and "tool_call_id" not in opts:
                 opts["tool_call_id"] = span_id
+            # Core masks schema-declared secrets in what it records; policy ``secrets:`` (static or tenant-resolved)
+            # only the gate knows, so it marks them before anything is decided: pending and refused calls are masked
+            # too. A policy that cannot be resolved masks the whole arguments (authorize then refuses it): fail closed.
+            mask = ["$"]
+            with contextlib.suppress(Exception):
+                env = await self._c.env_for(tenant if tenant is not None else self._c.tenant)
+                mask = arg_paths_of(env.policy.secret_paths(inner.name))
+            if mask:
+                try:
+                    call.mask([*(p for p in mask if p != "$"), *all_arg_paths(call.args)] if "$" in mask else mask)
+                except BaseException:
+                    # A path core cannot use (core.path_invalid) never fails open: mask everything, refuse the call.
+                    call.mask(all_arg_paths(call.args))
+                    raise
             if resource_error is not None:
                 refused = await self._flow.refuse_host_failure(
                     action,
@@ -534,25 +550,32 @@ class Gate:
                 refused.raise_for_status()
             auth = await self._flow.authorize(action, input_schema=schema, **opts)
             auth.raise_for_status()
-            # Core passes args JCS-equal to the call's validated args straight through and validates other args
-            # (an approver's edit) once; those must survive validation unchanged, so what runs is what was approved.
+            # What runs is what was approved. Unedited, the call's own view runs (no substitution is recorded). An
+            # approver's edit is validated by core into a fresh frozen view (core.tool_args_unstable when validating
+            # again would change it), which must digest to the approved action; core then runs it and records it as
+            # what ran, with the requested args' digest and this middleware as the substituter.
             granted = auth.args
-            validate = getattr(inner, "_validate", None)
-            if validate is not None and freeze_args(granted).digest != freeze_args(call.args).digest:
+            run_args: object = call.args
+            if freeze_args(granted).digest != freeze_args(call.args).digest:
                 try:
-                    stable = freeze_args(validate(granted)).args == granted
-                except Exception:
-                    stable = False
-                if not stable:
-                    unstable = HitlError(
-                        "hitl.args_unstable",
-                        f"{inner.name}'s input validation changes the approved args, so they cannot run as approved",
-                    )
-                    await auth.failed(unstable)
-                    raise unstable
+                    view = await call.revalidate(granted)
+                except BaseException as e:
+                    await auth.failed(e)
+                    raise
+                if auth.approval is not None:
+                    presented = auth.action.model_copy(update={"args": freeze_args(view).args})
+                    if self._evaluation.digest_for(presented, auth.approval) != auth.approval.target_digest:
+                        mismatch = HitlError(
+                            "hitl.digest_mismatch",
+                            f"{inner.name}'s input validation turns the approved args into different ones, so they "
+                            "cannot run as approved",
+                        )
+                        await auth.failed(mismatch)
+                        raise mismatch
+                run_args = view
             stop = auth.keep_alive()
             try:
-                result = await next_(granted, call.context)
+                result = await next_(run_args, call.context)
             except BaseException as e:
                 stop()
                 await auth.failed(e)
@@ -561,7 +584,9 @@ class Gate:
             await auth.succeeded()
             return result
 
-        wrapped = wrap_tool(inner, tool_middleware(gatekeeper))
+        # loop_bound: the approval wait belongs to the event loop, so a plain-def gated tool is never run in place
+        # under a running loop (core raises core.tool_sync_in_loop naming it); a gated sync function drives its own.
+        wrapped = wrap_tool(inner, tool_middleware(loop_bound=True)(hitl))
         object.__setattr__(wrapped, GATED_MARK, GatedMark(self, inner))
         return wrapped
 

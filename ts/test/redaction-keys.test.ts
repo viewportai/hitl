@@ -9,6 +9,7 @@ import { deriveRedactKey, hmacSha256Hex, redactionMarker } from "../src/redact.j
 import { SqliteStore } from "../src/sqlite/index.js";
 import { MemoryStore } from "../src/store/memory.js";
 import { inbox } from "./helpers.js";
+import { SQLITE_DRIVER } from "./sqlite-driver.js";
 
 const dir = mkdtempSync(join(tmpdir(), "hitl-r1-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -40,7 +41,7 @@ describe("redaction markers are keyed (HMAC), not a crackable hash", () => {
 
   it("an explicit master key gives identical markers across gates, per tenant, with nothing stored", async () => {
     const path = join(dir, "r1.sqlite");
-    const store = () => new SqliteStore(path, { driver: "better-sqlite3" });
+    const store = () => new SqliteStore(path, { driver: SQLITE_DRIVER });
     const master = "production-master-key-0001-at-least-32b";
     const mk = () =>
       new Gate(policy, { store: store(), channels: [inbox()], defaultChannel: "inbox", redactKey: master });
@@ -64,19 +65,19 @@ describe("redaction markers are keyed (HMAC), not a crackable hash", () => {
     vi.stubEnv("VIEWPORT_REDACT_KEY", "");
     try {
       const path = join(dir, "r1b.sqlite");
-      expect(() => new Gate(policy, { store: new SqliteStore(path, { driver: "better-sqlite3" }) })).toThrow(
+      expect(() => new Gate(policy, { store: new SqliteStore(path, { driver: SQLITE_DRIVER }) })).toThrow(
         expect.objectContaining({
           code: "hitl.config_invalid",
           message: expect.stringMatching(/VIEWPORT_REDACT_KEY/),
         }),
       );
       expect(
-        () => new Gate(policy, { store: new SqliteStore(path, { driver: "better-sqlite3" }), redact: false }),
+        () => new Gate(policy, { store: new SqliteStore(path, { driver: SQLITE_DRIVER }), redact: false }),
       ).not.toThrow();
       const warn = vi.fn();
       const mk = () =>
         new Gate(policy, {
-          store: new SqliteStore(path, { driver: "better-sqlite3" }),
+          store: new SqliteStore(path, { driver: SQLITE_DRIVER }),
           channels: [inbox()],
           defaultChannel: "inbox",
           redactKey: "store",
@@ -88,7 +89,7 @@ describe("redaction markers are keyed (HMAC), not a crackable hash", () => {
       expect(await marker(mk(), "v", "acme", "s2")).toBe(ma);
       await a.rotateRedactKey("acme");
       expect(await marker(a, "v", "acme", "s3")).not.toBe(ma);
-      const ro = new SqliteStore(path, { readonly: true, driver: "better-sqlite3" });
+      const ro = new SqliteStore(path, { readonly: true, driver: SQLITE_DRIVER });
       await expect(ro.getSecret("redact:t:acme")).rejects.toMatchObject({ code: "hitl.read_only" });
       await ro.close();
       // A memory store keeps a random key per gate: single process, no error.

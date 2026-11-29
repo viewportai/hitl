@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, TextIO
 from ._digest import short_digest
 from ._errors import HitlError
 from ._types import ReviewInput
+from .approval._lifecycle import reviewer_named
+from .approval._request import EDIT_TOUCHES_REDACTED, contains_marker, escape_invisible, hidden_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,8 +40,11 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def _clean(s: str) -> str:
-    """Strip terminal control sequences from model-written text so args cannot repaint the prompt."""
-    return _CONTROL.sub("?", s)
+    """Neutralize model-written text so args cannot repaint the prompt or disguise themselves: control sequences become
+    ``?``, and bidi overrides and invisible characters (U+202A-202E, U+2066-2069, U+200B-200F, U+061C, U+FEFF, U+00AD,
+    U+034F, U+180E, U+2060-2064, and the tag characters U+E0000-E007F) are shown as ``\\uXXXX``, or ``\\u{XXXXX}``
+    above U+FFFF."""
+    return escape_invisible(_CONTROL.sub("?", s))
 
 
 def _default_identity() -> str:
@@ -66,6 +71,7 @@ def render_request(r: ApprovalRequest) -> str:
     lines = [
         f"Approval needed: {_clean(r.tool)}  ({r.approval_id})",
         f"Why: {_clean(r.reason)}",
+        *([f"!! {_clean(hidden)}"] if (hidden := hidden_line(r.hidden)) else []),
         f"Rules: {', '.join(r.rules) or '-'}   Risk: {r.risk}   Expires: {r.expires_at}",
         *([f"Requested for: {_clean(r.requester)}"] if r.requester else []),
         f"Digest: {short_digest(r.digest)}",
@@ -197,7 +203,9 @@ class TerminalChannel:
         self._input = input or sys.stdin
         self._output = output or sys.stdout
         self._tty = tty
-        self._identity = identity or _default_identity()
+        self._identity = identity if identity is not None else _default_identity()
+        if not reviewer_named(self._identity):
+            raise HitlError("hitl.bad_request", "by must name the reviewer (terminal identity)")
         self._editor = editor or _open_editor
         self._name = name
         # One state per input stream: several channels on one stdin share the reader and the request on screen, so
@@ -468,6 +476,9 @@ class TerminalChannel:
                     edited: object = json.loads(self._editor(json.dumps(request.args, indent=2, ensure_ascii=False)))
                 except (ValueError, RuntimeError, OSError) as e:
                     self._output.write(f"Could not use the edit: {e}\n")
+                    continue
+                if contains_marker(edited):
+                    self._output.write(f"{EDIT_TOUCHES_REDACTED}.\n")
                     continue
                 return ReviewInput(
                     answer="approve",

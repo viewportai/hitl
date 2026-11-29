@@ -3,7 +3,7 @@
  * the pure engine, events and observation, and refusals. Depends only on the context.
  */
 
-import { isoTimestamp } from "@viewportai/core";
+import { didYouMean, isoTimestamp } from "@viewportai/core";
 import { scopeKeys } from "../approval/grants.js";
 import { Authorization } from "../authorization.js";
 import { actionDigest, freezeArgs, matchDigest } from "../digest.js";
@@ -11,6 +11,7 @@ import { HitlError } from "../errors.js";
 import { emitApproval } from "../events.js";
 import { loadInvariantFacts, scopeId } from "../invariants/runtime.js";
 import { type Decision, type Facts, limitPartition, refusal, ruleScopeMatches } from "../policy/evaluate.js";
+import { argPaths } from "../policy/lint.js";
 import type { Rule } from "../policy/normalize.js";
 import type { Action, Approval, AuthorizationStatus } from "../types.js";
 import { isPlainObject, sleepOn } from "../util.js";
@@ -20,7 +21,10 @@ import type { AuthorizeOptions } from "./options.js";
 import { schemasOf } from "./redaction.js";
 
 export class Evaluation {
-  constructor(private readonly ctx: GateContext) {}
+  private readonly ctx: GateContext;
+  constructor(ctx: GateContext) {
+    this.ctx = ctx;
+  }
 
   // ---------------------------------------------------------------- actions
 
@@ -264,4 +268,44 @@ export class Evaluation {
         : `Not approved: ${status}. ${decision.reason}`;
     return `Not approved: ${status}`;
   }
+
+  /**
+   * A misspelled field in an ask or deny condition silently turns the gate off (`amout` instead of `amount`). When
+   * the tool's input schema is known (and does not explicitly allow other fields), an ask or deny rule for this tool
+   * whose condition names an args field the schema does not have is reported: the call is denied
+   * (`hitl.policy_invalid`), never allowed. Cached per (policy, tool, schema).
+   */
+  deadFieldProblem(env: Env, tool: string, schema: Record<string, unknown> | undefined): string | null {
+    // Skipped when the schema explicitly allows other fields (additionalProperties true or a schema).
+    const extra = schema?.additionalProperties;
+    if (!schema || extra === true || (typeof extra === "object" && extra !== null)) return null;
+    if (typeof schema.properties !== "object" || !schema.properties) return null;
+    let byKey = deadFields.get(schema);
+    if (!byKey) {
+      byKey = new Map();
+      deadFields.set(schema, byKey);
+    }
+    const key = `${env.policy.digest}\u0000${tool}`;
+    const hit = byKey.get(key);
+    if (hit !== undefined) return hit;
+    const fields = Object.keys(schema.properties as Record<string, unknown>);
+    let problem: string | null = null;
+    for (const r of env.policy.rules) {
+      if (r.effect === "allow" || r.toolMatcher.match(tool).status === "fail") continue;
+      for (const spec of [r.when?.spec, r.unless?.spec]) {
+        for (const p of argPaths(spec)) {
+          if (fields.includes(p)) continue;
+          const close = didYouMean(p, fields);
+          problem = `rule ${r.id}: args.${p} is not a field of ${tool}${close ? `; did you mean ${close}?` : ""}`;
+          break;
+        }
+        if (problem) break;
+      }
+      if (problem) break;
+    }
+    byKey.set(key, problem);
+    return problem;
+  }
 }
+
+const deadFields = new WeakMap<object, Map<string, string | null>>();

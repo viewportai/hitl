@@ -34,6 +34,14 @@ interface Statement {
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
 }
+/** How long setup retries while another process holds the new database file (WAL switch, schema). */
+const SETUP_RETRY_MS = 5_000;
+const isBusy = (e: unknown): boolean => {
+  const code = String((e as { code?: unknown } | null)?.code ?? "");
+  const message = String((e as { message?: unknown } | null)?.message ?? "");
+  return /SQLITE_(BUSY|LOCKED)/.test(code) || /database (is|table is) locked|database is busy/i.test(message);
+};
+
 export interface SqliteDatabase {
   exec(sql: string): unknown;
   prepare(sql: string): Statement;
@@ -164,10 +172,11 @@ export class SqliteStore implements HitlStore {
   private opening: Promise<SqliteDatabase> | undefined;
   private readonly stmts = new Map<string, Statement>();
 
-  constructor(
-    readonly path: string,
-    private readonly options: SqliteOptions = {},
-  ) {
+  readonly path: string;
+  private readonly options: SqliteOptions;
+  constructor(path: string, options: SqliteOptions = {}) {
+    this.path = path;
+    this.options = options;
     this.receipts = {
       append: (r, head) => this.appendReceipt(r, head),
       head: (chain) => this.receiptHead(chain),
@@ -195,13 +204,38 @@ export class SqliteStore implements HitlStore {
         this.db = db;
         return db;
       }
-      if (this.path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
-      // FULL: an approval marked used is on disk before consume returns, so a power loss never lets it run twice.
-      db.exec("PRAGMA synchronous = FULL");
-      db.exec(SCHEMA);
+      // Several processes opening a new file at once contend for the WAL switch and the schema: retry while the
+      // database is busy (about 5 s), and on failure close the connection so nothing half-set-up is kept.
+      const deadline = Date.now() + SETUP_RETRY_MS;
+      for (let delay = 10; ; delay = Math.min(delay * 2, 250)) {
+        try {
+          if (this.path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
+          // FULL: an approval marked used is on disk before consume returns, so a power loss never lets it run twice.
+          db.exec("PRAGMA synchronous = FULL");
+          db.exec(SCHEMA);
+          break;
+        } catch (e) {
+          if (isBusy(e) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, delay));
+            continue;
+          }
+          if (!this.options.database) {
+            try {
+              db.close();
+            } catch {
+              // closing a half-open connection is best effort
+            }
+          }
+          throw new HitlError("hitl.store_unavailable", `Could not set up ${this.path}`, { cause: e });
+        }
+      }
       this.db = db;
       return db;
     })();
+    // A failed open is not cached: the next call tries again.
+    this.opening.catch(() => {
+      this.opening = undefined;
+    });
     return this.opening;
   }
 

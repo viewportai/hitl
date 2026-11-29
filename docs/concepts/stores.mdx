@@ -15,8 +15,10 @@ server receives the Slack click, and a third process resumes the agent.
 
 Pass it when you build the gate: `store=hitl.sqlite(...)` in Python, `{ store: sqlite(...) }` in TypeScript. SQLite
 uses the standard library in Python (on a worker thread) and `node:sqlite` in Node, falling back to the optional peer
-`better-sqlite3`. Postgres uses psycopg 3 in Python and `pg` in Node; both create their tables (prefix `hitl_`) on
-first use.
+`better-sqlite3` (pass `driver: "better-sqlite3"` to choose it). Postgres uses psycopg 3 in Python and `pg` in Node;
+both create their tables (prefix `hitl_`) on first use.
+
+`better-sqlite3` 13 needs Node 22.14 or later (it crashes on Node 22.12 and 22.13); 12.x works on older Node 22.
 
 ## What the store guarantees
 

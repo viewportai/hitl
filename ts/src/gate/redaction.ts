@@ -55,11 +55,11 @@ export function schemasOf(options: Pick<AuthorizeOptions, "inputSchema" | "secre
 export class Redaction {
   readonly mode: RedactMode;
 
-  constructor(
-    private readonly options: Pick<GateOptions, "redact" | "redactKey">,
-    store: HitlStore,
-    private readonly log: Log,
-  ) {
+  private readonly options: Pick<GateOptions, "redact" | "redactKey">;
+  private readonly log: Log;
+  constructor(options: Pick<GateOptions, "redact" | "redactKey">, store: HitlStore, log: Log) {
+    this.options = options;
+    this.log = log;
     this.mode = this.decideMode(store);
   }
 

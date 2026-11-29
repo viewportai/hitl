@@ -6,6 +6,7 @@
 
 import { emit, isoTimestamp, newId, parseDuration } from "@viewportai/core";
 import { Authorization } from "../authorization.js";
+import { EDIT_TOUCHES_REDACTED, hasRedactionMarker } from "../channel/hidden.js";
 import { HitlError } from "../errors.js";
 import {
   appendHistoryEvent,
@@ -39,11 +40,14 @@ import { actionFields, approvalEntry, decisionEntry } from "./receipts.js";
 const reentrantKey = (e: Execution): boolean => e.reentrant === true && !isCallIdKey(e.key);
 
 export class Executions {
-  constructor(
-    private readonly ctx: GateContext,
-    private readonly evaluation: Evaluation,
-    private readonly approvals: Approvals,
-  ) {}
+  private readonly ctx: GateContext;
+  private readonly evaluation: Evaluation;
+  private readonly approvals: Approvals;
+  constructor(ctx: GateContext, evaluation: Evaluation, approvals: Approvals) {
+    this.ctx = ctx;
+    this.evaluation = evaluation;
+    this.approvals = approvals;
+  }
 
   /**
    * Clear a history taint: an operator confirms the scope's history may be trusted again. Recorded as an
@@ -152,6 +156,15 @@ export class Executions {
         approval,
       );
     }
+    // Defense in depth: granted args holding a redaction marker never run (the review path refuses them first).
+    if (hasRedactionMarker(approval.granted_args))
+      return this.evaluation.refuse(
+        action,
+        decisionOf(),
+        EDIT_TOUCHES_REDACTED.code,
+        EDIT_TOUCHES_REDACTED.message,
+        approval,
+      );
     if (approval.use_by !== null && now > Date.parse(approval.use_by)) {
       if (depth > 2)
         return this.evaluation.refuse(
@@ -992,6 +1005,15 @@ export class Executions {
         status,
       );
     }
+    // Defense in depth: granted args holding a redaction marker never run (the review path refuses them first).
+    if (hasRedactionMarker(approval.granted_args))
+      return this.evaluation.refuse(
+        action,
+        decisionOf(approval),
+        EDIT_TOUCHES_REDACTED.code,
+        EDIT_TOUCHES_REDACTED.message,
+        approval,
+      );
     if (options.consume === false) {
       const args = approval.granted_args ?? frozen.args;
       return new Authorization({

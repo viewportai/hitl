@@ -43,7 +43,13 @@ Case names in the results: `cases[].name` as is; nested cases are `"<group>: <na
   correlates (fail closed). An unresolved `limit.by` is a violation.
 - Reviewer identities count for an approver on channel C when (no `members` list) the identity's channel is C:
   `webhook:<channel>:<by>` is channel `<channel>`; any other `<namespace>:...` is `<namespace>` (`console:dana` is
-  `console`); an id with no namespace never counts by channel.
+  `console`); an id with no namespace never counts by channel. `webhook:<channel>:` with an empty last segment is
+  still channel `<channel>`, never `webhook`.
+- A review names a reviewer only when the part of `by` after its namespace (after `webhook:<channel>:` for a webhook
+  id, else after the first `:`, else all of it) is non-empty and not only whitespace, and `by` has no control
+  character (U+0000-U+001F, U+007F-U+009F). Otherwise the lifecycle rejects it, right after the digest check, with
+  `hitl.bad_request` and "by must name the reviewer"; inbound channels answer 400 with
+  `hitl.bad_request: by must name the reviewer`.
 - Status reads (Console H7): `GET <channel>/approvals/<approval_id>` is signed like a webhook over the payload
   `GET approvals/<approval_id>` (no body); the status answer is signed over its raw body.
 - Ed25519 (Standard Webhooks `v1a`): `v1a,` + base64 Ed25519 signature over `{id}.{timestamp}.{payload}`; public

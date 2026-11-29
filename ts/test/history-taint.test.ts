@@ -3,11 +3,12 @@ import { describe, expect, it } from "vitest";
 import { Gate } from "../src/gate.js";
 import type { Receipt } from "../src/receipts/chain.js";
 import { SqliteStore } from "../src/sqlite/index.js";
+import { SQLITE_DRIVER } from "./sqlite-driver.js";
 
 describe("lost invariant history fails closed", () => {
   it("a tainted scope denies with hitl.history_unavailable, in this and other processes, until an operator clears it", async () => {
     const clock = new FakeClock();
-    const store = new SqliteStore(":memory:", { driver: "better-sqlite3" });
+    const store = new SqliteStore(":memory:", { driver: SQLITE_DRIVER });
     const policy = {
       rules: { sends: { allow: "send" } },
       invariants: [

@@ -27,6 +27,11 @@ Nothing has been published yet. This section describes what 0.1.0 contains: the 
   execution wrappers never creates an approval.
 - Edits re-evaluated by policy, grants ("always allow" per session, thread or actor) that never open a deny rule, a
   call's own approval taking precedence over grants, and expiry on the injected clock.
+- Edited approvals run as approved: the edit is validated again (core refuses a validator that would change it a
+  second time with `core.tool_args_unstable`), must digest to the approved grant (`hitl.digest_mismatch`
+  otherwise), and is recorded as the args that ran with `viewport.args.requested_digest` and
+  `viewport.args.substituted_by: hitl`. `hitl.args_unstable` remains only for the TypeScript LangGraph and OpenAI
+  Agents adapters, which hand args to the framework's own tool.
 - Approvers: people through channels, code (`auto`, `chain`, `quorum`), membership lists or a host `reviewer` for
   `members: { permission }`, and self-approval refused through identity resolution.
 - Redaction: declared secrets (`x-viewport-secret`, `writeOnly`, `format: password`, or policy `secrets:`) are always
@@ -71,6 +76,27 @@ Nothing has been published yet. This section describes what 0.1.0 contains: the 
 - Execution keys are now scoped per tenant. An execution recorded under a plain key with a tenant before this change
   is not found by `settle`: it fails closed (`hitl.unknown_execution`) and the sweep releases it as unsettled. This is
   pre-release, so there is no migration.
+
+### Known limits
+
+Security-relevant limits are listed in [SECURITY.md](./SECURITY.md#known-limits).
+
+- The TypeScript terminal channel keeps stdin closed after end of input; the Python channel reads again. A documented
+  divergence.
+- The TypeScript terminal channel resets a Node stream internal (`_readableState.flowing`) so a stdin it never read
+  stays unread; a test pins this on Node 22 and 24.
+- Execution records from development builds made before per-tenant keys are not found by `settle`; see
+  [Upgrading from earlier development builds](#upgrading-from-earlier-development-builds).
+- `on_decided` hook retries live in the process: a crash between a decision and its hook loses the retry. Call
+  `sweep()` and resume from `pending()` or `get()`. See [Durable execution](docs/concepts/durable-execution.mdx).
+- Claude Agent SDK `mode="suspend"` defers only in non-interactive runs with one tool call per turn; otherwise the hook
+  waits. See [Claude Agent SDK](docs/guides/claude-agent-sdk.mdx).
+- LangGraph: with several calls in one bare `ToolNode` task, LangGraph replays every call on resume; tools in that node
+  that are not gated must be idempotent. See [LangGraph](docs/guides/langgraph.mdx).
+- Python OpenAI Agents: local MCP servers have no `require_approval` hook that sees arguments; pass their tools through
+  `hitl.openai_agents.tools(gate, ...)`. Hosted MCP `on_approval` is TypeScript only in 0.1.
+- The TypeScript SQLite store uses `node:sqlite` on Node 22.13 or later, else the optional `better-sqlite3` peer.
+- `better-sqlite3` 13 needs Node 22.14 or later (it crashes on Node 22.12 and 22.13); use 12.x on older Node 22.
 
 ### Planned for 0.2.0
 
