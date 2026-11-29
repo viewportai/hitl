@@ -129,7 +129,8 @@ cd hitl && make setup build-ts
 ```
 
 Runtime: Node 22 or later. Building from source: Node 22.18 or later (the build tooling needs it). On Node 25 and
-later, corepack is not bundled: run `npm install -g corepack` first.
+later corepack is not bundled; `make` falls back to a pinned corepack from npm automatically (or run
+`npm install -g corepack` first).
 
 The Python import is `from viewportai import hitl`; prerequisites and a lighter Python-only path are in the next
 section.
@@ -146,7 +147,8 @@ You need:
 - [uv](https://docs.astral.sh/uv/) (it installs Python 3.11+ for you if needed), git and make (on macOS:
   `xcode-select --install`).
 - For TypeScript: Node 22.18 or later to build from source (the build tooling needs it; the runtime needs Node 22),
-  with corepack. On Node 25 and later, corepack is not bundled: run `npm install -g corepack` first.
+  with corepack. On Node 25 and later corepack is not bundled; `make` falls back to a pinned corepack from npm
+  automatically (or run `npm install -g corepack` first).
 - No API keys.
 
 HITL builds against a `core` checkout next to it:

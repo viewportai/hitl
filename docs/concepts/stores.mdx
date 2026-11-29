@@ -13,7 +13,9 @@ server receives the Slack click, and a third process resumes the agent.
 | SQLite | `hitl.sqlite(".viewport/hitl.sqlite")` | `sqlite(".viewport/hitl.sqlite")` from `@viewportai/hitl/sqlite` | One machine, durable. WAL mode with `synchronous=FULL`, so a commit reaches disk before it returns |
 | Postgres | `hitl.postgres(dsn)` (extra `viewport-hitl[postgres]`) | `postgres(dsn)` from `@viewportai/hitl/postgres` (peer `pg`) | Many processes and machines. `LISTEN/NOTIFY` wakes waiters |
 
-Pass it when you build the gate: `store=hitl.sqlite(...)` in Python, `{ store: sqlite(...) }` in TypeScript. SQLite
+Pass it when you build the gate: `store=hitl.sqlite(...)` in Python, `{ store: sqlite(...) }` in TypeScript. A shared
+store (SQLite or Postgres) also needs a redaction key, `VIEWPORT_REDACT_KEY` or `redact_key` / `redactKey`, or the gate
+refuses to start (`hitl.config_invalid`); see the redaction key in [Approvals](./approvals#edits). SQLite
 uses the standard library in Python (on a worker thread) and `node:sqlite` in Node, falling back to the optional peer
 `better-sqlite3` (pass `driver: "better-sqlite3"` to choose it). Postgres uses psycopg 3 in Python and `pg` in Node;
 both create their tables (prefix `hitl_`) on first use.

@@ -245,6 +245,35 @@ def test_uses_fixture(approvals):
     result.stdout.fnmatch_lines(["*policy test failed*", "*effect: expected allow, got deny*"])
 
 
+def _plugin_project(pytester: pytest.Pytester) -> Path:
+    pytester.makeconftest('pytest_plugins = ["viewportai.hitl.pytest_plugin"]')
+    pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function\n")
+    pytester.makepyfile(test_real="def test_real():\n    assert True\n")
+    return pytester.mkdir("infra") / "policies"
+
+
+def test_pytest_plugin_leaves_other_policies_folders_alone(pytester: pytest.Pytester) -> None:
+    pol = _plugin_project(pytester)
+    pol.mkdir()
+    (pol / "network.yaml").write_text("spec: {tests: []}\n")
+    (pol / "gatekeeper.yaml").write_text("apiVersion: v1\nkind: Constraint\ntests:\n  - name: t\n")
+    (pol / "opa.test.yaml").write_text("cases: [1, 2]\n")
+    (pol / "broken.yaml").write_text("tests: [unclosed\n")
+    result = pytester.runpytest("-p", "no:viewport_hitl", "-p", "no:cacheprovider")
+    result.assert_outcomes(passed=1)
+
+
+def test_pytest_plugin_still_errors_on_a_broken_hitl_policy(pytester: pytest.Pytester) -> None:
+    pol = _plugin_project(pytester)
+    pol.mkdir()
+    (pol / "refunds.yaml").write_text(
+        "rules:\n  refunds: { allow: issue_refund, wehn: {} }\ntests:\n  - { action: { tool: x }, expect: allow }\n"
+    )
+    result = pytester.runpytest("-p", "no:viewport_hitl", "-p", "no:cacheprovider")
+    assert result.ret != 0
+    result.stdout.fnmatch_lines(["*PolicyError*"])
+
+
 def test_suggestions_render_once() -> None:
     for policy, hint in (
         ({"rules": {"r": {"allow": "x", "wehn": {}}}}, '. Did you mean "when"?'),
@@ -294,3 +323,28 @@ async def test_strings_are_never_read_as_json() -> None:
     await other.succeeded()
     # The earlier call carried a JSON string, which never satisfies the object selector.
     assert not (await gate.authorize({"tool": "pay", "context": {"thread_id": "u"}})).granted
+
+
+def _model_routed(to: str) -> list[hitl.LintFinding]:
+    policy = hitl.Policy.from_object(
+        {
+            "approvers": {"ops": {"channel": "slack", "members": ["slack:U1"], "to": to}},
+            "rules": {"r": {"ask": "x", "approver": "ops"}},
+        }
+    )
+    return [f for f in hitl.lint_policy(policy) if f.code == "model_routed_approver"]
+
+
+def test_lint_warns_when_approval_routing_reads_the_args() -> None:
+    for to in ("$.args.notify_channel", "$['args'].c", '$[ "args" ].c', "$.*.c", "$[ * ].c", "$.args"):
+        [f] = _model_routed(to)
+        assert (f.level, f.path, f.message) == (
+            "warning",
+            "approvers.ops.to",
+            "approval routing reads model-written args; route from context instead",
+        ), to
+
+
+def test_lint_stays_quiet_for_a_fixed_destination_or_a_context_path() -> None:
+    for to in ("#ops", "$.context.team_channel", "$.argsx", "$.args\n"):
+        assert _model_routed(to) == [], to

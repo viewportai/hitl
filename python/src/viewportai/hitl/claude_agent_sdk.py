@@ -46,7 +46,7 @@ from claude_agent_sdk import (
     SdkMcpTool,
     ToolPermissionContext,
 )
-from claude_agent_sdk.types import HookEvent, PermissionUpdate
+from claude_agent_sdk.types import HookEvent
 from viewportai.core import compile_matcher, glob_to_regex, jcs_digest
 
 from ._authorization import Authorization
@@ -482,14 +482,17 @@ class GatedCanUseTool:
         options = ClaudeAgentOptions(can_use_tool=permit, hooks=permit.hooks)
 
     Calls that permission rules or the permission mode already approved never reach it, which is why ``hooks()`` is
-    the default. A remembered "always allow this tool for the session" maps to ``updated_permissions`` with
-    destination ``session``."""
+    the default. It never returns ``updated_permissions`` and ignores Claude's suggestions: a Claude allow rule would
+    stop Claude asking, so deny rules, limits, invariants and receipts would no longer apply. Session grants live in
+    the gate only: the SDK passes ``can_use_tool`` no session id, so pass ``session=`` (the session your host started)
+    to key them. Without it a session grant is not stored (the gate logs why) and every call is asked again."""
 
-    __slots__ = ("_action", "_gate", "_state")
+    __slots__ = ("_action", "_gate", "_session", "_state")
 
-    def __init__(self, gate: Gate, *, action: ActionFn | None = None) -> None:
+    def __init__(self, gate: Gate, *, action: ActionFn | None = None, session: str | None = None) -> None:
         self._gate = gate
         self._action = action
+        self._session = session
         self._state = _state_of(gate)
 
     @property
@@ -504,13 +507,13 @@ class GatedCanUseTool:
         try:
             if not tuid:
                 return PermissionResultDeny(message="Not approved: the call has no tool use id")
-            call = ClaudeToolCall(tool_name=tool_name, input=input_data, tool_use_id=tuid, session_id=None)
+            call = ClaudeToolCall(tool_name=tool_name, input=input_data, tool_use_id=tuid, session_id=self._session)
             self_consuming = tool_name in self._state.wrapped
             auth = await self._gate.authorize(
                 _build_action(call, _fields(self._action, call)),
                 wait=True,
                 adapter=ADAPTER,
-                scope="-",
+                scope=self._session or "-",
                 consume=not self_consuming,
                 secrets_schema=self._state.schemas.get(tool_name),
             )
@@ -521,42 +524,21 @@ class GatedCanUseTool:
                 await auth.failed(TypeError("tool input must be an object"))
                 return PermissionResultDeny(message="Not approved: tool input must be an object")
             if self_consuming:
-                _issue_ticket(self._state, tool_name, args, _Ticket(tuid, None))
+                _issue_ticket(self._state, tool_name, args, _Ticket(tuid, self._session))
             elif auth.consumed:
                 self._state.unsettled[tuid] = auth
                 self._state.renewing[tuid] = auth.keep_alive()
-            permissions = _session_permissions(tool_name, auth.approval, context.suggestions)
-            return PermissionResultAllow(updated_input=dict(args), updated_permissions=permissions or None)
+            # Never Claude permission updates: an allow rule would stop Claude asking and outlive the gate's deny rules
+            # for the session. Grants live only in the gate.
+            return PermissionResultAllow(updated_input=dict(args))
         except Exception as e:
             return PermissionResultDeny(message=_fail_text(e))
 
 
-def can_use_tool(gate: Gate, *, action: ActionFn | None = None) -> GatedCanUseTool:
-    """Claude's own permission prompt flow, answered by the gate. Pass ``.hooks`` too (the SDK's keep-alive hook)."""
-    return GatedCanUseTool(gate, action=action)
-
-
-def _session_permissions(
-    tool_name: str, approval: Approval | None, suggestions: Sequence[PermissionUpdate]
-) -> list[PermissionUpdate]:
-    """A session-scoped tool grant ("always allow this tool for the session") as Claude permission updates."""
-    remembered = approval is not None and any(
-        r.answer == "approve"
-        and r.remember is not None
-        and r.remember.scope == "session"
-        and r.remember.match == "tool"
-        for r in approval.reviews
-    )
-    if not remembered:
-        return []
-    return [
-        dataclasses.replace(s, destination="session")
-        for s in suggestions
-        if s.type == "addRules"
-        and s.behavior == "allow"
-        and s.rules
-        and all(rule.tool_name == tool_name for rule in s.rules)
-    ]
+def can_use_tool(gate: Gate, *, action: ActionFn | None = None, session: str | None = None) -> GatedCanUseTool:
+    """Claude's own permission prompt flow, answered by the gate. Pass ``.hooks`` too (the SDK's keep-alive hook), and
+    ``session`` (the SDK session your host started) so session grants are stored in the gate."""
+    return GatedCanUseTool(gate, action=action, session=session)
 
 
 # ---------------------------------------------------------------- SDK MCP tools

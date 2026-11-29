@@ -47,6 +47,9 @@ export function argPaths(spec: unknown): string[] {
 }
 
 /** Lint a loaded policy. Schema errors never get here: they are `PolicyError` at load. */
+/** A `to:` JSONPath that can read the args: `$.args`, `$['args']`, `$["args"]`, or a wildcard in its place. */
+const MODEL_ROUTED = /^\$(?:\.args(?=$|[.[])|\[\s*['"]args['"]\s*\]|\.\*|\[\s*\*\s*\])/;
+
 export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFinding[] {
   const out: LintFinding[] = [];
   const at = (r: Rule, suffix = "") => ({ path: `rules.${r.id}${suffix}`, ...(r.source ?? {}) });
@@ -78,6 +81,15 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
         code: "open_approver",
         path: `approvers.${a.name}`,
         message: `approver ${a.name} has no members: anyone who can answer on "${a.channel}" counts as ${a.name}`,
+        ...(a.source ?? {}),
+      });
+    // A destination read from the args lets the model pick who is asked.
+    if (typeof a.to === "string" && MODEL_ROUTED.test(a.to))
+      out.push({
+        level: "warning",
+        code: "model_routed_approver",
+        path: `approvers.${a.name}.to`,
+        message: "approval routing reads model-written args; route from context instead",
         ...(a.source ?? {}),
       });
     const kind = options.channelKinds?.[a.channel] ?? (a.channel === "webhook" ? "webhook" : undefined);

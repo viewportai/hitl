@@ -1033,8 +1033,9 @@ Threats, ordered by how likely they are to hurt someone, and how the design answ
 7. **Forged resume payloads.** A LangGraph resume value is a wake-up; the decision is read from the store unless the
    host opts into `trust_resume`, which is recorded. OpenAI `RunState` strings and AI SDK messages are re-decided
    from the store without creating approvals; client-sent approval responses are stripped.
-8. **Prompt injection aimed at the approver.** Channels show full arguments (truncation is labeled with the
-   digest), escape Slack mrkdwn, never render model-written text as links or instructions, and show the reason from
+8. **Prompt injection aimed at the approver.** Channels show every top-level argument (a long value is cut per
+   field, labeled with what was left out and that the digest covers it; a Slack card that cannot show every key
+   offers only Deny), escape Slack mrkdwn, never render model-written text as links or instructions, and show the reason from
    the policy, not from the model.
 9. **Races.** Compare-and-set transitions, deny as a veto, single consume, put-if-absent executions, owner-bound
    settle.

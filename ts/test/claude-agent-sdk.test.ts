@@ -352,12 +352,11 @@ describe("claude-agent-sdk canUseTool", () => {
     expect(await p).toMatchObject({ behavior: "deny", message: "no" });
   });
 
-  it("maps a session tool grant to session-scoped updatedPermissions", async () => {
+  it("a remembered session grant never becomes a Claude allow rule; later deny rules still apply", async () => {
     const { gate, ch } = setup();
-    const cut = canUseTool(gate);
+    const cut = canUseTool(gate, { session: "sess-1" });
     const suggestions: PermissionUpdate[] = [
-      { type: "addRules", rules: [{ toolName: "Bash" }], behavior: "allow", destination: "localSettings" },
-      { type: "addDirectories", directories: ["/"], destination: "session" },
+      { type: "addRules", rules: [{ toolName: "Bash" }], behavior: "allow", destination: "session" },
     ];
     const p = cut("Bash", { command: "ls" }, opts("t1", { suggestions }));
     await until(() => ch.requests.length === 1);
@@ -365,12 +364,31 @@ describe("claude-agent-sdk canUseTool", () => {
       (ch.requests[0] as ApprovalRequest).approval_id,
       approve({ by: "inbox:dana", remember: { scope: "session", match: "tool" } }),
     );
-    expect(await p).toMatchObject({
-      behavior: "allow",
-      updatedPermissions: [
-        { type: "addRules", rules: [{ toolName: "Bash" }], behavior: "allow", destination: "session" },
-      ],
+    const first = await p;
+    expect(first).toEqual({ behavior: "allow", updatedInput: { command: "ls" }, toolUseID: "t1" });
+    expect(first).not.toHaveProperty("updatedPermissions");
+    // The grant lives in the gate: the next Bash call in this session runs without asking...
+    expect(await cut("Bash", { command: "pwd" }, opts("t2", { suggestions }))).toMatchObject({ behavior: "allow" });
+    expect(ch.requests).toHaveLength(1);
+    // ...and Claude still asks, so the deny rule still applies.
+    expect(await cut("Bash", { command: "rm -rf /tmp/x" }, opts("t3", { suggestions }))).toMatchObject({
+      behavior: "deny",
+      message: "Never rm -rf",
     });
+  });
+
+  it("without a session the grant is not stored and the next call is asked again", async () => {
+    const { gate, ch } = setup();
+    const cut = canUseTool(gate);
+    const p = cut("Bash", { command: "ls" }, opts("t1"));
+    await until(() => ch.requests.length === 1);
+    await gate.respond(
+      (ch.requests[0] as ApprovalRequest).approval_id,
+      approve({ by: "inbox:dana", remember: { scope: "session", match: "tool" } }),
+    );
+    expect(await p).not.toHaveProperty("updatedPermissions");
+    void cut("Bash", { command: "pwd" }, opts("t2"));
+    await until(() => ch.requests.length === 2);
   });
 });
 

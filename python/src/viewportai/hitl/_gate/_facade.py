@@ -84,7 +84,7 @@ from ._authorize import AuthorizeFlow
 from ._context import GateContext
 from ._evaluation import Evaluation
 from ._executions import Executions
-from ._redaction import all_arg_paths, arg_paths_of
+from ._redaction import arg_paths_of
 from ._support import (
     DEFAULT_RESERVATION_TTL,
     DEFAULT_TIMEOUT,
@@ -532,10 +532,10 @@ class Gate:
                 mask = arg_paths_of(env.policy.secret_paths(inner.name))
             if mask:
                 try:
-                    call.mask([*(p for p in mask if p != "$"), *all_arg_paths(call.args)] if "$" in mask else mask)
+                    call.mask(mask)
                 except BaseException:
                     # A path core cannot use (core.path_invalid) never fails open: mask everything, refuse the call.
-                    call.mask(all_arg_paths(call.args))
+                    call.mask(["$"])
                     raise
             if resource_error is not None:
                 refused = await self._flow.refuse_host_failure(

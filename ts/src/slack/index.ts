@@ -66,11 +66,14 @@ export function capMrkdwn(escaped: string, max: number): string {
 }
 
 const ACTION_APPROVE = "viewport_hitl_approve";
+/** Shown instead of Approve when the card cannot show every key of the args. */
+export const TOO_LONG = "Too long to review here; answer from another channel";
 const ACTION_DENY = "viewport_hitl_deny";
 
 /** The Block Kit card for a request. Exported for previews and tests. */
 export function requestBlocks(r: ApprovalRequest, maxArgsChars = 2500): unknown[] {
-  const args = renderArgs(r.args, maxArgsChars);
+  // Every key is always shown, long values cut per field; the escaped text must fit one section.
+  const args = renderArgs(r.args, maxArgsChars, (t) => escapeCode(t).length <= TEXT_MAX - 6);
   // The button binds the approver: a click counts only for the approver this card was sent for.
   const value = (x: "approve" | "deny") => JSON.stringify({ a: r.approval_id, d: r.digest, x, p: r.approver });
   return [
@@ -111,17 +114,23 @@ export function requestBlocks(r: ApprovalRequest, maxArgsChars = 2500): unknown[
       type: "section",
       text: { type: "mrkdwn", text: `\`\`\`${capMrkdwn(escapeCode(args.text), TEXT_MAX - 6)}\`\`\`` },
     },
+    // A card that cannot show every key offers no Approve: the request stays pending for other channels.
+    ...(args.fits ? [] : [{ type: "context", elements: [{ type: "mrkdwn", text: TOO_LONG }] }]),
     {
       type: "actions",
       block_id: `viewport_hitl:${r.approval_id}`,
       elements: [
-        {
-          type: "button",
-          action_id: ACTION_APPROVE,
-          style: "primary",
-          text: { type: "plain_text", text: "Approve" },
-          value: value("approve"),
-        },
+        ...(args.fits
+          ? [
+              {
+                type: "button",
+                action_id: ACTION_APPROVE,
+                style: "primary",
+                text: { type: "plain_text", text: "Approve" },
+                value: value("approve"),
+              },
+            ]
+          : []),
         {
           type: "button",
           action_id: ACTION_DENY,

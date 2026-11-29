@@ -96,17 +96,6 @@ export { gatedBy } from "./gate/options.js";
 export type { WebhookOptions } from "./gate/webhooks.js";
 
 /**
- * Every top-level argument as a bracket JSONPath (`$['card']`, `$[0]`), to mask the whole arguments.
- * TODO(core): `call.mask(["$"])` masks nothing (core's applyMasks skips the root path, where the last step is
- * undefined). Switch back to `["$"]` once core masks the root.
- */
-export function allArgPaths(args: unknown): string[] {
-  if (Array.isArray(args)) return args.map((_, i) => `$[${i}]`);
-  if (args === null || typeof args !== "object") return [];
-  return Object.keys(args).map((k) => `$['${k.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}']`);
-}
-
-/**
  * Policy secret paths are JSONPaths over the action; core masks JSONPaths over the arguments. `$.args...` (or a
  * wildcard in its place) maps to `$...`, and a recursive `$..x` applies to the arguments as is; paths into other parts
  * of the action are not arguments.
@@ -388,10 +377,10 @@ export class Gate {
       }
       if (paths.length > 0) {
         try {
-          call.mask(paths.includes("$") ? [...paths.filter((p) => p !== "$"), ...allArgPaths(call.args)] : paths);
+          call.mask(paths);
         } catch (e) {
           // A path core cannot use (core.path_invalid) never fails open: mask everything and refuse the call.
-          call.mask(allArgPaths(call.args));
+          call.mask(["$"]);
           throw e;
         }
       }

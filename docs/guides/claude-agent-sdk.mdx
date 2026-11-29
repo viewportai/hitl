@@ -74,6 +74,9 @@ ran, and when their digest differs from the approved one the gate reports `hitl.
   turn; with several calls in flight the hook waits instead, so it never fails open.
 - Built-in tools have no handler to wrap: for them the hook consumes the approval and `PostToolUse` settles limits
   and the `executed` receipt.
-- `can_use_tool(gate)` / `canUseTool(gate)` is the alternative for apps that use Claude's own permission prompt
-  flow. It waits in process. Calls approved by allow rules or the permission mode never reach it, which is why the
-  hook is the default.
+- `can_use_tool(gate, session=...)` / `canUseTool(gate, { session })` is the alternative for apps that use Claude's
+  own permission prompt flow. It waits in process. Calls approved by allow rules or the permission mode never reach
+  it, which is why the hook is the default. It never hands Claude a permission rule: session grants ("always allow
+  for this session") live only in the gate. The SDK gives it no session id, so pass the session your host started;
+  without `session`, a "remember for this session" answer is not stored and the next call is asked again. `hooks()`
+  sees the session id and needs nothing extra.

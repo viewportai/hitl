@@ -41,10 +41,8 @@ jobs:
         with: { package_json_file: hitl/package.json }
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: "${{ matrix.node }}", cache: pnpm, cache-dependency-path: hitl/pnpm-lock.yaml }
-      # Node 25+ has no bundled corepack and core's Makefile has no fallback, so pass a pinned one when it is missing.
-      - run: |
-          if command -v corepack >/dev/null 2>&1; then make setup-ts build-ts
-          else make PNPM="npx --yes corepack@0.36.0 pnpm" setup-ts build-ts; fi
+      # Node 25+ has no bundled corepack; core's Makefile (like this repo's) falls back to a pinned corepack from npm.
+      - run: make setup-ts build-ts
         working-directory: core
       - run: make setup-ts lint-ts types-ts test-ts build-ts
         working-directory: hitl
@@ -89,10 +87,8 @@ jobs:
         with: { node-version: 22, cache: pnpm, cache-dependency-path: hitl/pnpm-lock.yaml }
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with: { cache-dependency-glob: hitl/python/uv.lock }
-      # Node 25+ has no bundled corepack and core's Makefile has no fallback, so pass a pinned one when it is missing.
-      - run: |
-          if command -v corepack >/dev/null 2>&1; then make setup-ts build-ts
-          else make PNPM="npx --yes corepack@0.36.0 pnpm" setup-ts build-ts; fi
+      # Node 25+ has no bundled corepack; core's Makefile (like this repo's) falls back to a pinned corepack from npm.
+      - run: make setup-ts build-ts
         working-directory: core
       - run: make setup build-ts conformance examples docs
         working-directory: hitl

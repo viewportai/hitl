@@ -157,6 +157,7 @@ A `PolicyError` lists issues. Most are schema codes (`type`, `enum`, a missing o
 | `default_allow` | warning | `default: allow` |
 | `member_channel` | error | A `members` entry whose identity prefix is not the approver's channel (`auto:` entries excepted) |
 | `open_approver` | warning | An approver with no `members`: anyone who can answer on its channel counts as it |
+| `model_routed_approver` | warning | An approver whose `to:` is a JSONPath that can read the args (`$.args...` or a wildcard in its place): the model picks who is asked; route from context instead |
 | `fail_open_timeout` | warning | `on_timeout: allow` on a rule or approver |
 | `allow_shadowed` | warning | An `allow` rule a `deny` rule fully covers |
 | `tool_uncovered` | warning | With `--tools`: a tool no rule mentions |

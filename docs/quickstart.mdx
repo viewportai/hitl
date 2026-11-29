@@ -28,8 +28,7 @@ installs all of them. In TypeScript the same pieces are subpath imports
 
 Run from a clone. You need [uv](https://docs.astral.sh/uv/) (it provides Python
 3.11+), git, make (on macOS: `xcode-select --install`), and for TypeScript Node 22.18 or later to build from source (the build tooling needs it; the runtime needs Node 22),
-with corepack. On Node 25 and later, corepack is not bundled: run `npm install -g corepack` first. HITL builds
-against a `core` checkout next to it:
+with corepack. On Node 25 and later corepack is not bundled; `make` falls back to a pinned corepack from npm automatically (or run `npm install -g corepack` first). HITL builds against a `core` checkout next to it:
 
 ```sh
 mkdir viewport && cd viewport

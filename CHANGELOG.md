@@ -87,6 +87,8 @@ Security-relevant limits are listed in [SECURITY.md](./SECURITY.md#known-limits)
   stays unread; a test pins this on Node 22 and 24.
 - Execution records from development builds made before per-tenant keys are not found by `settle`; see
   [Upgrading from earlier development builds](#upgrading-from-earlier-development-builds).
+- Claude Agent SDK `can_use_tool` gets no session id from the SDK: pass `session` to store session grants; `hooks()`
+  needs nothing extra.
 - `on_decided` hook retries live in the process: a crash between a decision and its hook loses the retry. Call
   `sweep()` and resume from `pending()` or `get()`. See [Durable execution](docs/concepts/durable-execution.mdx).
 - Claude Agent SDK `mode="suspend"` defers only in non-interactive runs with one tool call per turn; otherwise the hook

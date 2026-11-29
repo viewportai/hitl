@@ -16,7 +16,7 @@ from viewportai.core import ToolContext, ViewportError, trace
 from viewportai.core import tool as core_tool
 
 from viewportai import hitl
-from viewportai.hitl._gate._redaction import all_arg_paths, arg_paths_of
+from viewportai.hitl._gate._redaction import arg_paths_of
 from viewportai.hitl.policy import Policy
 
 from .helpers import Inbox
@@ -219,12 +219,4 @@ def test_policy_paths_map_onto_the_args() -> None:
     ]
     assert arg_paths_of(paths) == ["$.card", "$.pin", "$[0]", "$.token", "$", "$..secret"]
     assert arg_paths_of([]) == []
-
-
-def test_all_arg_paths_escape_keys_and_index_lists() -> None:
-    assert all_arg_paths({"card": 1, "it's\\odd": 2}) == ["$['card']", "$['it\\'s\\\\odd']"]
-    assert all_arg_paths([1, 2]) == ["$[0]", "$[1]"]
-    assert all_arg_paths({}) == []
-    assert all_arg_paths([]) == []
-    assert all_arg_paths(None) == []
-    assert all_arg_paths("text") == []
+    assert arg_paths_of(["$.args\n", "$.*\n"]) == []  # a newline is no segment boundary, as in JavaScript

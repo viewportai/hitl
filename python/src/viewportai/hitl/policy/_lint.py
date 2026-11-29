@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from viewportai.core import did_you_mean, match
 
@@ -66,6 +66,14 @@ def _at(r: Rule, suffix: str = "") -> dict[str, Any]:
     }
 
 
+_JS_SPACE: Final = "[\\t\\n\\v\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*"
+_MODEL_ROUTED: Final = re.compile(
+    rf"^\$(?:\.args(?=\Z|[.\[])|\[{_JS_SPACE}['\"]args['\"]{_JS_SPACE}\]|\.\*|\[{_JS_SPACE}\*{_JS_SPACE}\])"
+)
+"""A ``to:`` JSONPath that can read the args: ``$.args``, ``$['args']``, ``$["args"]``, or a wildcard in its place
+(JavaScript's ``\\s`` spelled out, so both languages agree)."""
+
+
 def lint_policy(
     policy: Policy,
     *,
@@ -118,6 +126,19 @@ def lint_policy(
                     message=(
                         f'approver {a.name} has no members: anyone who can answer on "{a.channel}" counts as {a.name}'
                     ),
+                    file=src_file,
+                    line=src_line,
+                    column=src_column,
+                )
+            )
+        # A destination read from the args lets the model pick who is asked.
+        if isinstance(a.to, str) and _MODEL_ROUTED.match(a.to):
+            out.append(
+                LintFinding(
+                    level="warning",
+                    code="model_routed_approver",
+                    path=f"approvers.{a.name}.to",
+                    message="approval routing reads model-written args; route from context instead",
                     file=src_file,
                     line=src_line,
                     column=src_column,

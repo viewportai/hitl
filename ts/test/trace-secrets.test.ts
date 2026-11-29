@@ -3,7 +3,7 @@ import { defineTool } from "@viewportai/core";
 import { FakeClock, SequentialIds } from "@viewportai/core/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approve } from "../src/approvers/index.js";
-import { allArgPaths, argPathsOf, Gate } from "../src/gate.js";
+import { argPathsOf, Gate } from "../src/gate.js";
 import { Policy } from "../src/policy/policy.js";
 import { MemoryStore } from "../src/store/memory.js";
 import { inbox } from "./helpers.js";
@@ -125,12 +125,6 @@ describe("declared secrets never reach trace events", () => {
       expect(recorded).not.toContain(SECRET);
       expect(recorded).not.toMatch(/"amount":77/);
     });
-  });
-
-  it("allArgPaths: bracket paths with quote and backslash escaped", () => {
-    expect(allArgPaths({ card: 1, "it's": 2, "a\\b": 3 })).toEqual(["$['card']", "$['it\\'s']", "$['a\\\\b']"]);
-    expect(allArgPaths([1, 2])).toEqual(["$[0]", "$[1]"]);
-    expect(allArgPaths({})).toEqual([]);
   });
 
   it("maps policy paths over the action to paths over the arguments", () => {

@@ -55,6 +55,9 @@ Documented behavior of v0.1 that matters for security. Each is a design limit, n
 - **Passwords with spaces are shown unless declared.** Heuristic masking hides token-shaped values under secret keys;
   a `password` value with spaces that is not declared secret reaches approvers in clear. Declare secrets to guarantee
   masking.
+- **Approval routing that reads model-written args.** `to:` routing that reads model-written args (`$.args.*`) lets
+  the model choose where the approval card goes; route from `context` instead. `viewport-hitl check` warns
+  (`model_routed_approver`).
 - **Heuristic redaction is best effort.** Only declared secrets (`x-viewport-secret`, `writeOnly`,
   `format: password`, or policy `secrets:`) are guaranteed to be masked. See
   [Approvals](docs/concepts/approvals.mdx).

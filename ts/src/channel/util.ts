@@ -31,10 +31,55 @@ export function defaultFetch(): FetchLike {
   return f;
 }
 
-/** Pretty JSON for humans, truncated by code points with a label (the digest identifies the full args). */
-export function renderArgs(args: unknown, max: number): { text: string; truncated: boolean } {
+const cps = (s: string): number => [...s].length;
+
+/** The shortest a cut value gets: below it a card cannot show every key and must not offer Approve. */
+export const MIN_FIELD_CHARS = 40;
+
+/** A value cut to `b` code points, with what was left out. */
+function cutValue(text: string, b: number): string {
+  const chars = [...text];
+  if (chars.length <= b) return text;
+  return `${chars.slice(0, b).join("")}…(${chars.length - b} more chars; full value covered by the digest)`;
+}
+
+/**
+ * Pretty JSON for humans that always shows every top-level key: when the whole does not fit, each value is cut to the
+ * same cap `b` (the largest that fits, never under MIN_FIELD_CHARS) with a note of what was left out; the digest
+ * covers the full args. `fits` is false when even the smallest cap is too long: the reviewer cannot see every key.
+ * `ok` adds a size test of the caller's own (Slack measures the escaped text).
+ */
+export function renderArgs(
+  args: unknown,
+  max: number,
+  ok: (text: string) => boolean = () => true,
+): { text: string; truncated: boolean; fits: boolean } {
+  const fitsIn = (t: string) => cps(t) <= max && ok(t);
   const full = JSON.stringify(args, null, 2) ?? "null";
-  const cps = [...full];
-  if (cps.length <= max) return { text: full, truncated: false };
-  return { text: `${cps.slice(0, max).join("")}\n... (truncated; the digest covers the full args)`, truncated: true };
+  if (fitsIn(full)) return { text: full, truncated: false, fits: true };
+  if (args === null || typeof args !== "object" || Array.isArray(args)) {
+    // No keys to keep: one value, cut like a field.
+    let lo = 0;
+    let hi = cps(full);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (fitsIn(cutValue(full, mid))) lo = mid;
+      else hi = mid - 1;
+    }
+    return { text: cutValue(full, lo), truncated: true, fits: true };
+  }
+  const entries = Object.entries(args as Record<string, unknown>).map(
+    ([k, v]) => [JSON.stringify(k), (JSON.stringify(v, null, 2) ?? "null").replace(/\n/g, "\n  ")] as const,
+  );
+  const render = (b: number) => `{\n${entries.map(([k, v]) => `  ${k}: ${cutValue(v, b)}`).join(",\n")}\n}`;
+  const longest = Math.max(0, ...entries.map(([, v]) => cps(v)));
+  if (!fitsIn(render(MIN_FIELD_CHARS))) return { text: render(MIN_FIELD_CHARS), truncated: true, fits: false };
+  let lo = MIN_FIELD_CHARS;
+  let hi = longest;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fitsIn(render(mid))) lo = mid;
+    else hi = mid - 1;
+  }
+  return { text: render(lo), truncated: true, fits: true };
 }

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
@@ -459,7 +460,7 @@ async def test_can_use_tool_allows_denies_and_ships_the_keep_alive_hook(world: W
     assert isinstance(await permit("Read", {}, permission_context(None)), PermissionResultDeny)
 
 
-async def test_can_use_tool_maps_a_session_grant_and_hands_wrapped_tools_a_ticket(world: World) -> None:
+async def test_can_use_tool_never_installs_claude_allow_rules_and_hands_wrapped_tools_a_ticket(world: World) -> None:
     permit = cas.can_use_tool(world.gate)
     refund = world.refund()
     suggestion = PermissionUpdate(
@@ -475,10 +476,66 @@ async def test_can_use_tool_maps_a_session_grant_and_hands_wrapped_tools_a_ticke
     )
     out = await task
     assert isinstance(out, PermissionResultAllow)
-    assert out.updated_permissions is not None
-    assert [p.destination for p in out.updated_permissions] == ["session"]
+    assert out.updated_permissions is None
     await world.handler(refund, {"order_id": "A-1", "amount": 900})
     assert world.ran == [{"order_id": "A-1", "amount": 900}]
+
+
+def _shell_gate() -> tuple[hitl.Gate, Inbox]:
+    inbox = Inbox()
+    policy = {
+        "approvers": {"ops": {"channel": "inbox"}},
+        "rules": {
+            "shell": {"ask": "Bash", "approver": "ops"},
+            "no-rm": {"deny": "Bash", "when": {"args": {"command": {"contains": "rm -rf"}}}, "reason": "Never rm -rf"},
+        },
+    }
+    gate, _ = gate_with(policy, channels=[inbox])
+    return gate, inbox
+
+
+ALLOW_BASH = PermissionUpdate(
+    type="addRules", rules=[PermissionRuleValue(tool_name="Bash")], behavior="allow", destination="session"
+)
+
+
+async def test_a_session_grant_lives_in_the_gate_and_never_lets_a_denied_command_through() -> None:
+    gate, inbox = _shell_gate()
+    permit = cas.can_use_tool(gate, session="sess-1")
+    task = asyncio.create_task(permit("Bash", {"command": "ls"}, permission_context(suggestions=[ALLOW_BASH])))
+    await until(lambda: inbox.requests, "the approval request to be delivered")
+    await gate.respond(
+        inbox.requests[0].approval_id, hitl.approve(by="inbox:dana", remember={"scope": "session", "match": "tool"})
+    )
+    out = await task
+    assert isinstance(out, PermissionResultAllow)
+    assert out.updated_permissions is None  # Claude keeps asking, so the gate's deny rules keep applying
+    # The grant lives in the gate: the next Bash call in this session runs without asking...
+    again = await permit("Bash", {"command": "pwd"}, permission_context("toolu_2", suggestions=[ALLOW_BASH]))
+    assert isinstance(again, PermissionResultAllow)
+    assert len(inbox.requests) == 1
+    # ...and the deny rule still applies.
+    later = await permit("Bash", {"command": "rm -rf /tmp/x"}, permission_context("toolu_3", suggestions=[ALLOW_BASH]))
+    assert isinstance(later, PermissionResultDeny)
+    assert later.message == "Never rm -rf"
+
+
+async def test_without_a_session_the_grant_is_not_stored_and_the_next_call_is_asked_again() -> None:
+    gate, inbox = _shell_gate()
+    permit = cas.can_use_tool(gate)
+    task = asyncio.create_task(permit("Bash", {"command": "ls"}, permission_context()))
+    await until(lambda: inbox.requests, "the approval request to be delivered")
+    await gate.respond(
+        inbox.requests[0].approval_id, hitl.approve(by="inbox:dana", remember={"scope": "session", "match": "tool"})
+    )
+    out = await task
+    assert isinstance(out, PermissionResultAllow)
+    assert out.updated_permissions is None
+    second = asyncio.create_task(permit("Bash", {"command": "pwd"}, permission_context("toolu_2")))
+    await until(lambda: len(inbox.requests) == 2, "a new approval request")
+    second.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await second
 
 
 async def test_can_use_tool_fails_closed(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

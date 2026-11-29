@@ -43,6 +43,16 @@ _TEXT_MAX = 3000
 """Slack's limit for a section's or context element's text."""
 
 
+def _utf16_len(text: str) -> int:
+    """Length in UTF-16 units, as Slack and JavaScript count it: an astral character counts as 2, so a card never goes
+    over Slack's limit."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+TOO_LONG = "Too long to review here; answer from another channel"
+"""Shown instead of Approve when the card cannot show every key of the args."""
+
+
 def cap_mrkdwn(escaped: str, limit: int) -> str:
     """Cut already escaped mrkdwn to ``limit`` characters without splitting an entity (``&lt;``), marking the cut with
     an ellipsis. Escaping first and cutting after keeps the result within Slack's limit whatever the input expands
@@ -58,7 +68,9 @@ def cap_mrkdwn(escaped: str, limit: int) -> str:
 
 def request_blocks(r: ApprovalRequest, max_args_chars: int = 2500) -> list[dict[str, Any]]:
     """The Block Kit card for a request. Exported for previews and tests."""
-    args, _ = render_args(r.args, max_args_chars)
+    # Every key is always shown, long values cut per field; the escaped text must fit one section.
+    rendered = render_args(r.args, max_args_chars, lambda t: _utf16_len(_escape_code(t)) <= _TEXT_MAX - 6)
+    args = rendered.text
 
     def value(x: str) -> str:
         # The button binds the approver: a click counts only for the approver this card was sent for.
@@ -92,17 +104,25 @@ def request_blocks(r: ApprovalRequest, max_args_chars: int = 2500) -> list[dict[
             "type": "section",
             "text": {"type": "mrkdwn", "text": f"```{cap_mrkdwn(_escape_code(args), _TEXT_MAX - 6)}```"},
         },
+        # A card that cannot show every key offers no Approve: the request stays pending for other channels.
+        *([] if rendered.fits else [{"type": "context", "elements": [{"type": "mrkdwn", "text": TOO_LONG}]}]),
         {
             "type": "actions",
             "block_id": f"viewport_hitl:{r.approval_id}",
             "elements": [
-                {
-                    "type": "button",
-                    "action_id": ACTION_APPROVE,
-                    "style": "primary",
-                    "text": {"type": "plain_text", "text": "Approve"},
-                    "value": value("approve"),
-                },
+                *(
+                    [
+                        {
+                            "type": "button",
+                            "action_id": ACTION_APPROVE,
+                            "style": "primary",
+                            "text": {"type": "plain_text", "text": "Approve"},
+                            "value": value("approve"),
+                        }
+                    ]
+                    if rendered.fits
+                    else []
+                ),
                 {
                     "type": "button",
                     "action_id": ACTION_DENY,

@@ -399,12 +399,20 @@ export function hooks(gate: Gate, options: HooksOptions = {}): Partial<Record<Ho
 export interface CanUseToolOptions {
   /** Per-call action fields: actor, tenant, resource, extra context. */
   action?: (call: ClaudeToolCall) => ActionFields | undefined;
+  /**
+   * The SDK session these calls belong to. `canUseTool` gets no session id from the SDK, so pass the one your host
+   * started; it keys session grants ("always allow for this session") in the gate. Without it a session grant is not
+   * stored (the gate logs why) and every call is asked again.
+   */
+  session?: string;
 }
 
 /**
  * A `canUseTool` callback: Claude's own permission prompt flow, answered by the gate in process (wait mode). Calls
  * that permission rules or the permission mode already approved never reach it, which is why `hooks()` is the
- * default. A remembered "always allow" for the session maps to `updatedPermissions` with destination `session`.
+ * default. It never returns `updatedPermissions` and ignores Claude's suggestions: a Claude allow rule would stop
+ * Claude asking, so deny rules, limits, invariants and receipts would no longer apply. Session grants live in the
+ * gate only (see `session`).
  */
 export function canUseTool(gate: Gate, options: CanUseToolOptions = {}): CanUseTool {
   const state = stateOf(gate);
@@ -423,12 +431,12 @@ export function canUseTool(gate: Gate, options: CanUseToolOptions = {}): CanUseT
           return { behavior: "deny", message: `Not approved: the args do not match ${toolName}'s input schema` };
         }
       }
-      const call: ClaudeToolCall = { toolName, input: toolInput, toolUseId, sessionId: undefined };
+      const call: ClaudeToolCall = { toolName, input: toolInput, toolUseId, sessionId: options.session };
       const selfConsuming = state.wrapped.has(toolName);
       const auth = await gate.authorize(buildAction(call, options.action?.(call) ?? {}), {
         wait: true,
         adapter: ADAPTER,
-        scope: "-",
+        scope: options.session ?? "-",
         consume: !selfConsuming,
         signal: opts.signal,
         ...schemaOption(state.schemas.get(toolName)),
@@ -439,37 +447,17 @@ export function canUseTool(gate: Gate, options: CanUseToolOptions = {}): CanUseT
         await auth.failed(new Error("args are not an object"));
         return { behavior: "deny", message: "Not approved: tool input must be an object", toolUseID: toolUseId };
       }
-      if (selfConsuming) issueTicket(state, toolName, args, { toolUseId, sessionId: undefined });
+      if (selfConsuming) issueTicket(state, toolName, args, { toolUseId, sessionId: options.session });
       else if (auth.consumed) {
         state.unsettled.set(toolUseId, auth);
         state.renewing.set(toolUseId, auth.keepAlive());
       }
-      const permissions = sessionPermissions(toolName, auth.approval, opts.suggestions);
-      return {
-        behavior: "allow",
-        updatedInput: args,
-        toolUseID: toolUseId,
-        ...(permissions.length > 0 ? { updatedPermissions: permissions } : {}),
-      };
+      // Never `updatedPermissions`: Claude must keep asking, so every call meets the gate.
+      return { behavior: "allow", updatedInput: args, toolUseID: toolUseId };
     } catch (e) {
       return { behavior: "deny", message: failText(e), ...(toolUseId ? { toolUseID: toolUseId } : {}) };
     }
   };
-}
-
-/** A session-scoped tool grant ("always allow this tool for the session") as Claude permission updates. */
-function sessionPermissions(
-  toolName: string,
-  approval: Approval | null,
-  suggestions: readonly PermissionUpdate[] | undefined,
-): PermissionUpdate[] {
-  const remembered = approval?.reviews.some(
-    (r) => r.answer === "approve" && r.remember?.scope === "session" && (r.remember.match ?? "exact") === "tool",
-  );
-  if (!remembered || !suggestions) return [];
-  return suggestions
-    .filter((s) => s.type === "addRules" && s.behavior === "allow" && s.rules.every((r) => r.toolName === toolName))
-    .map((s) => ({ ...s, destination: "session" as const }));
 }
 
 // ---------------------------------------------------------------- SDK MCP tools

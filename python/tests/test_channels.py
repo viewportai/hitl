@@ -422,7 +422,7 @@ async def test_default_transport_uses_httpx(monkeypatch: pytest.MonkeyPatch) -> 
     r = await default_transport("POST", "https://example.test", {}, "{}")
     assert r.ok and r.json() == {"ok": True}
     assert HttpResponse(500, "nope").json() == {}
-    assert render_args({"a": 1}, 1000) == ('{\n  "a": 1\n}', False)
+    assert render_args({"a": 1}, 1000) == ('{\n  "a": 1\n}', False, True)
 
 
 async def test_human_to_sets_the_destination_when_the_policy_has_none() -> None:
@@ -624,6 +624,62 @@ def test_cards_escape_the_soft_hyphen_cgj_mongolian_vowel_separator_word_joiner_
     assert escape_invisible(f"x{chr(0xE0001)}{chr(0xE007F)}") == "x\\u{E0001}\\u{E007F}"
     assert escape_mrkdwn(f"{chr(0x202E)}<b>") == "\\u202E&lt;b&gt;"
     assert escape_invisible(f"plain {chr(0xE9)} {chr(0x1F600)}") == f"plain {chr(0xE9)} {chr(0x1F600)}"
+
+
+def _actions(blocks: list[dict[str, Any]]) -> list[str]:
+    return [e["action_id"] for b in blocks if b["type"] == "actions" for e in b["elements"]]
+
+
+def test_repro_a_long_body_never_pushes_to_or_subject_off_the_slack_card() -> None:
+    args = {"body": "x" * 6000, "subject": "Q3 numbers", "to": "everyone@corp.test", "bcc": "leak@evil.test"}
+    blocks = request_blocks(_request(tool="send_email", args=args))
+    card = json.dumps(blocks)
+    for k in ("body", "subject", "to", "bcc", "Q3 numbers", "everyone@corp.test", "leak@evil.test"):
+        assert k in card
+    assert "more chars; full value covered by the digest" in card
+    assert _actions(blocks) == ["viewport_hitl_approve", "viewport_hitl_deny"]
+
+
+def test_a_slack_card_that_cannot_show_every_key_offers_only_deny_and_says_why() -> None:
+    from viewportai.hitl._slack import TOO_LONG
+
+    args = {f"field_{i}": "y" * 200 for i in range(120)}
+    blocks = request_blocks(_request(tool="send_email", args=args))
+    assert _actions(blocks) == ["viewport_hitl_deny"]
+    assert TOO_LONG == "Too long to review here; answer from another channel"
+    assert {"type": "context", "elements": [{"type": "mrkdwn", "text": TOO_LONG}]} in blocks
+    assert blocks.index({"type": "context", "elements": [{"type": "mrkdwn", "text": TOO_LONG}]}) == len(blocks) - 2
+
+
+def test_the_slack_size_check_counts_astral_characters_as_two_utf16_units() -> None:
+    emoji = chr(0x1F600)
+    args = {"note": emoji * 2000}  # about 2012 code points (under the 2500 and 2994 caps), about 4012 UTF-16 units
+    blocks = request_blocks(_request(args=args))
+    code = next(b["text"]["text"] for b in blocks if b["type"] == "section" and b["text"]["text"].startswith("```"))
+    assert "more chars; full value covered by the digest" in code
+    assert len(code.encode("utf-16-le")) // 2 <= 3000
+    assert len(code.encode("utf-16-le")) // 2 > 2900  # cut to the largest cap that fits, not far below
+    assert _actions(blocks) == ["viewport_hitl_approve", "viewport_hitl_deny"]
+    assert not render_args(args, 2500).truncated  # code points still decide max_args_chars
+
+
+def test_short_args_render_whole_and_values_are_cut_to_one_cap_with_a_note() -> None:
+    from viewportai.hitl._http import MIN_FIELD_CHARS
+
+    r = render_args({"a": "s", "b": "z" * 500}, 200)
+    assert r.fits
+    assert '"a": "s"' in r.text
+    assert re.search(r'"b": "z+\u2026\(\d+ more chars; full value covered by the digest\)', r.text)
+    assert len(r.text) <= 200
+    assert not render_args({"a": "z" * 500, "b": "z" * 500}, 60).fits
+    assert MIN_FIELD_CHARS == 40
+    arr = render_args(["q" * 300], 100)
+    assert arr.fits
+    assert arr.truncated
+    assert len(arr.text) <= 100
+    nested = render_args({"n": {"deep": "w" * 300}, "k": 1}, 120)
+    assert nested.text.startswith('{\n  "n": {\n    "deep": "')
+    assert '"k": 1\n}' in nested.text
 
 
 async def test_every_card_says_which_values_are_hidden() -> None:

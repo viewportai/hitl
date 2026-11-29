@@ -53,7 +53,9 @@ injected clock. Pass a `FakeClock` and advance it: a four hour approval expires 
 ## Policy tests
 
 Policies carry their own tests: a `tests:` block in the policy, or `policies/*.test.yaml` files. `viewport-hitl test`
-runs them, and so does the pytest plugin (it collects the YAML files).
+runs them, and so does the pytest plugin. It collects only YAML files under a `policies` folder that are shaped like
+a HITL policy with tests, so other tools' `policies/` YAML (Gatekeeper, OPA, Kubernetes) is left alone. To turn the
+plugin off, run `pytest -p no:viewport_hitl`.
 
 ```sh
 viewport-hitl test policies/

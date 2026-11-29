@@ -9,7 +9,6 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from viewportai.core import (
@@ -23,7 +22,7 @@ from ..redact import derive_redact_key, redact_secrets, redaction_marker
 from ..redact_declared import mask_declared
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
 
     from .._types import (
         Action,
@@ -222,7 +221,7 @@ class Redaction:
 
 
 _ARGS_PREFIX: Final = re.compile(
-    r"^\$(?:\.args(?=$|[.\[])|\['args'\]|\[\"args\"\]|\.\*(?=$|[.\[])|\[\*\])(.*)$", re.DOTALL
+    r"^\$(?:\.args(?=\Z|[.\[])|\['args'\]|\[\"args\"\]|\.\*(?=\Z|[.\[])|\[\*\])(.*)\Z", re.DOTALL
 )
 
 
@@ -238,17 +237,3 @@ def arg_paths_of(action_paths: Sequence[str]) -> list[str]:
         if q is not None and q not in out:
             out.append(q)
     return out
-
-
-def all_arg_paths(args: object) -> list[str]:
-    """Every top-level argument as a bracket JSONPath (``$['card']``, ``$[0]``), to mask the whole arguments: masking
-    a key masks its whole subtree.
-
-    TODO(core): ``call.mask(["$"])`` masks nothing (core skips the root path). Switch back to ``["$"]`` once core
-    masks the root."""
-    if isinstance(args, Mapping):
-        keys = [str(k) for k in cast("Mapping[object, object]", args)]
-        return ["$['" + k.replace("\\", "\\\\").replace("'", "\\'") + "']" for k in keys]
-    if isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray)):
-        return [f"$[{i}]" for i in range(len(cast("Sequence[object]", args)))]
-    return []
