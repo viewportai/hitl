@@ -8,12 +8,11 @@ Code blocks on this page are excerpts of tested programs; each block's title nam
 
 TypeScript only (the AI SDK is a TypeScript library).
 
-Packages are not on npm/PyPI yet; install from source. With `core` and `hitl` cloned side by side as in the
-[README](https://github.com/viewportai/hitl#getting-started-in-5-minutes) (`make setup` there installs every extra):
+Install from the registry (to run the repo's own examples, clone it as in the
+[README](https://github.com/viewportai/hitl#from-source)):
 
 ```sh
-# in your own project folder next to them, after `make setup build-ts` in hitl
-npm install ../hitl/ts ai zod    # ai >= 7
+npm install @viewportai/hitl ai zod    # ai >= 7
 ```
 
 Verified against ai 7.0.182. The example uses `MockLanguageModelV4`, so it runs with no key.

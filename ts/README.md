@@ -3,18 +3,19 @@
 Human approval and policy gates in front of an agent's side effects: YAML policy, approvers on Slack, webhooks, the
 terminal or Viewport Console, answers bound to the exact arguments, and hash-chained receipts.
 
-Packages are not on npm/PyPI yet; install from source (see below).
 
 I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
 shaped by what I learned leading an agent platform in production.
 
-## Install from source
+## Install
 
-Clone [viewportai/hitl](https://github.com/viewportai/hitl) next to [viewportai/core](https://github.com/viewportai/core),
-build core first (`make setup-ts build-ts` in the core checkout), then run `make setup build-ts` in the hitl checkout.
-Runtime: Node 22 or later. Building from source: Node 22.18 or later (the build tooling needs it). The SQLite store
-uses Node's built-in `node:sqlite`; install `better-sqlite3` (13 or newer on Node 26) and pass
-`driver: "better-sqlite3"` to use it instead.
+```sh
+npm install @viewportai/hitl        # or: pnpm add @viewportai/hitl
+```
+
+Runtime: Node 22 or later. The SQLite store uses Node's built-in `node:sqlite`; install `better-sqlite3` (13 or newer
+on Node 26) and pass `driver: "better-sqlite3"` to use it instead. To build from source, see
+https://github.com/viewportai/hitl#from-source.
 
 ## Quickstart
 

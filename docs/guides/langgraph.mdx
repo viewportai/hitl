@@ -6,14 +6,12 @@ description: Gate a LangChain v1 agent with one middleware; pending approvals ar
 Code blocks on this page are excerpts of tested programs; each block's title names its file in
 [examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
 
-Packages are not on npm/PyPI yet; install from source. With `core` and `hitl` cloned side by side as in the
-[README](https://github.com/viewportai/hitl#getting-started-in-5-minutes) (`make setup` there installs every extra):
+Install from the registry (to run the repo's own examples, clone it as in the
+[README](https://github.com/viewportai/hitl#from-source)):
 
 ```sh
-# from the folder that holds the core and hitl clones
-uv sync --inexact --project hitl/python --extra langgraph    # langchain >= 1.5, langgraph >= 1.2
-# in your own project folder next to them, after `make setup build-ts` in hitl
-npm install ../hitl/ts langchain @langchain/core @langchain/langgraph    # langchain >= 1.6, @langchain/langgraph >= 1.7
+pip install "viewport-hitl[langgraph]"    # langchain >= 1.5, langgraph >= 1.2
+npm install @viewportai/hitl langchain @langchain/core @langchain/langgraph    # langchain >= 1.6, @langchain/langgraph >= 1.7
 ```
 
 Verified against langchain 1.5.2 and langgraph 1.2.24 (Python), langchain 1.6.8 and @langchain/langgraph 1.7.5

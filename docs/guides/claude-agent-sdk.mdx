@@ -6,14 +6,12 @@ description: Gate Claude Agent SDK tool calls with a PreToolUse hook, and verify
 Code blocks on this page are excerpts of tested programs; each block's title names its file in
 [examples/](https://github.com/viewportai/hitl/tree/main/examples), where the complete program runs.
 
-Packages are not on npm/PyPI yet; install from source. With `core` and `hitl` cloned side by side as in the
-[README](https://github.com/viewportai/hitl#getting-started-in-5-minutes) (`make setup` there installs every extra):
+Install from the registry (to run the repo's own examples, clone it as in the
+[README](https://github.com/viewportai/hitl#from-source)):
 
 ```sh
-# from the folder that holds the core and hitl clones
-uv sync --inexact --project hitl/python --extra claude-agent-sdk    # claude-agent-sdk >= 0.2.189
-# in your own project folder next to them, after `make setup build-ts` in hitl
-npm install ../hitl/ts @anthropic-ai/claude-agent-sdk    # @anthropic-ai/claude-agent-sdk >= 0.3.300
+pip install "viewport-hitl[claude-agent-sdk]"    # claude-agent-sdk >= 0.2.189
+npm install @viewportai/hitl @anthropic-ai/claude-agent-sdk    # @anthropic-ai/claude-agent-sdk >= 0.3.300
 ```
 
 Verified against claude-agent-sdk 0.2.189 (Python) and @anthropic-ai/claude-agent-sdk 0.3.332 (TypeScript). The

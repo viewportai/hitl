@@ -82,14 +82,13 @@ try {
 ```
 
 These are the repo's own quickstart files (`examples/*/quickstart/main.*`), so the commands in
-[Getting started](#getting-started-in-5-minutes) run exactly this code. To run your own copy, set up a clone as in
-Getting started, then, from the `viewport` folder that holds the clones, make a new folder with the policy above saved as
-`policies/refunds.yaml`:
+[Getting started](#getting-started-in-5-minutes) run exactly this code. To run your own copy, install the packages as
+in [Install](#install), then make a new folder with the policy above saved as `policies/refunds.yaml`:
 
 ```sh
-mkdir -p my-gate/policies && cd my-gate              # save policies/refunds.yaml and quickstart.py / .ts here
-uv run --no-dev --project ../hitl/python python quickstart.py
-npm init -y && npm pkg set type=module && npm install ../hitl/ts   # TypeScript: link the built package
+mkdir my-gate && cd my-gate                          # save policies/refunds.yaml and quickstart.py / .ts here
+pip install viewport-hitl && python quickstart.py
+npm init -y && npm pkg set type=module && npm install @viewportai/hitl   # TypeScript
 node --experimental-strip-types --no-warnings quickstart.ts
 ```
 
@@ -118,7 +117,18 @@ reason and the arguments with secrets redacted:
 
 ## Install
 
-Packages are not on npm/PyPI yet; install from source:
+```sh
+npm install @viewportai/hitl        # or: pnpm add @viewportai/hitl
+pip install viewport-hitl           # or: uv add viewport-hitl
+```
+
+Runtime: Node 22 or later for TypeScript, Python 3.11 or later for Python.
+
+### From source
+
+To run the repo's examples or work on HITL itself, build from a clone next to a `core` checkout. Building from source
+needs Node 22.18 or later (the build tooling needs it). On Node 25 and later corepack is not bundled; `make` falls
+back to a pinned corepack from npm automatically (or run `npm install -g corepack` first).
 
 ```sh
 mkdir viewport && cd viewport
@@ -128,10 +138,6 @@ git clone https://github.com/viewportai/hitl.git
 (cd core && make setup-ts build-ts)
 cd hitl && make setup build-ts
 ```
-
-Runtime: Node 22 or later. Building from source: Node 22.18 or later (the build tooling needs it). On Node 25 and
-later corepack is not bundled; `make` falls back to a pinned corepack from npm automatically (or run
-`npm install -g corepack` first).
 
 The Python import is `from viewportai import hitl`; prerequisites and a lighter Python-only path are in the next
 section.
@@ -143,7 +149,7 @@ optional peer dependencies.
 
 ## Getting started in 5 minutes
 
-You need:
+To run the examples from a clone (see [From source](#from-source)), you need:
 
 - [uv](https://docs.astral.sh/uv/) (it installs Python 3.11+ for you if needed), git and make (on macOS:
   `xcode-select --install`).

@@ -8,12 +8,11 @@ Code blocks on this page are excerpts of tested programs; each block's title nam
 
 Python only.
 
-Packages are not on npm/PyPI yet; install from source. With `core` and `hitl` cloned side by side as in the
-[README](https://github.com/viewportai/hitl#getting-started-in-5-minutes) (`make setup` there installs every extra):
+Install from the registry (to run the repo's own examples, clone it as in the
+[README](https://github.com/viewportai/hitl#from-source)):
 
 ```sh
-# from the folder that holds the core and hitl clones
-uv sync --inexact --project hitl/python --extra pydantic-ai    # pydantic-ai-slim >= 2.74
+pip install "viewport-hitl[pydantic-ai]"    # pydantic-ai-slim >= 2.74
 ```
 
 The example uses a `FunctionModel`, so it runs with no key.
