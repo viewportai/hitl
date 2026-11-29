@@ -252,7 +252,7 @@ shaped by what I learned leading an agent platform in production.
 
 ## Status
 
-v0.1, unreleased.
+v0.1.0, released 2026-11-29 on npm and PyPI; see CHANGELOG for known limits.
 
 | Area | Status |
 |---|---|

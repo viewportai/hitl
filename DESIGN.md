@@ -9,7 +9,7 @@ agent framework's own interrupt and resume mechanism instead of fighting it.
 Two packages implement this one design with the same concepts, names, wire shapes and error codes: `@viewportai/hitl`
 (TypeScript) and `viewport-hitl` (Python, `from viewportai import hitl`). Both depend only on Viewport Core. Shared
 conformance vectors in `spec/conformance/` pin identical behavior. This document describes the design as built for
-v0.1 (unreleased); the user guide is in `docs/`.
+v0.1.0 (released 2026-11-29); the user guide is in `docs/`.
 
 ---
 

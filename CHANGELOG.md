@@ -3,9 +3,9 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and both packages follow semantic versioning in lockstep.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-11-29
 
-Nothing has been published yet. This section describes what 0.1.0 contains: the TypeScript package
+This section describes what 0.1.0 contains: the TypeScript package
 `@viewportai/hitl` 0.1.0 (npm) and the Python package `viewport-hitl` 0.1.0 (PyPI, import
 `from viewportai import hitl`), built on
 `@viewportai/core` / `viewport-core`, with the same concepts, names, wire shapes and error codes in both.
