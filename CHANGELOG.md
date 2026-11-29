@@ -3,6 +3,10 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and both packages follow semantic versioning in lockstep.
 
+## [0.1.1] - 2026-11-30
+
+Docs and packaging: registry-first install instructions, runnable quickstarts in the npm and PyPI READMEs, and corrected status text. No code changes.
+
 ## [0.1.0] - 2026-11-29
 
 This section describes what 0.1.0 contains: the TypeScript package

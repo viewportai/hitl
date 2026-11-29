@@ -1,6 +1,6 @@
 {
   "name": "@viewportai/hitl",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Human approval and policy gates before agent side effects: declarative policies, durable approvals, signed channels, hash-chained receipts.",
   "license": "Apache-2.0",
   "type": "module",

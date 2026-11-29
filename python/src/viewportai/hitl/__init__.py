@@ -93,7 +93,7 @@ if TYPE_CHECKING:
     from ._webhook import WebhookChannel as WebhookChannel
     from ._webhook import webhook as webhook
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 _FACTORIES: dict[str, str] = {
     "sqlite": "_sqlite",
