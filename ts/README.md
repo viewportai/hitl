@@ -4,9 +4,6 @@ Human approval and policy gates in front of an agent's side effects: YAML policy
 terminal or Viewport Console, answers bound to the exact arguments, and hash-chained receipts.
 
 
-I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
-shaped by what I learned leading an agent platform in production.
-
 ## Install
 
 ```sh
@@ -19,7 +16,29 @@ https://github.com/viewportai/hitl#from-source.
 
 ## Quickstart
 
-With `policies/refunds.yaml` asking a human for refunds over $50:
+Runs with no API key. In an empty folder:
+
+```sh
+npm init -y && npm pkg set type=module && npm install @viewportai/hitl
+mkdir policies
+```
+
+Save the policy as `policies/refunds.yaml`. It allows refunds, denies negative ones and asks a human for refunds over $50:
+
+```yaml
+rules:
+  refunds: { allow: issue_refund }
+  negative-refunds:
+    deny: issue_refund
+    when: { args: { amount: { lt: 0 } } }
+    reason: A refund amount cannot be negative
+  large-refunds:
+    ask: issue_refund
+    when: { args: { amount: { gt: 50 } } }
+    reason: Refunds over $50 need a human
+```
+
+Save the program as `quickstart.mts`:
 
 <!-- include: examples/ts/quickstart/main.ts#quickstart -->
 ```ts
@@ -46,6 +65,22 @@ try {
   console.log(e.status, e.message); // your "no", or no terminal to ask: denied
 }
 ```
+
+Run it with `npx tsx quickstart.mts` (or `node quickstart.mts` on Node 22.18 or later, which strips types itself). With
+no terminal attached it prints:
+
+```text
+Refunded $20 on A-1001
+denied No approver or channel is available for "default"
+```
+
+On a terminal, the $900 refund asks you first: answer `a` to approve or `d` to deny.
+
+## CLI
+
+The package installs a `viewport-hitl` command that checks policies, explains decisions, runs policy tests and verifies
+receipts. Try it without installing: `npx -p @viewportai/hitl viewport-hitl --help`, for example
+`npx -p @viewportai/hitl viewport-hitl check policies`.
 
 ## Learn more
 

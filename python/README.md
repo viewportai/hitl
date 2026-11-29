@@ -26,6 +26,8 @@ To build from source, see https://github.com/viewportai/hitl#from-source.
 
 ## Quickstart
 
+Runs with no API key. Save the program below as `quickstart.py` and the policy that follows as `policies/refunds.yaml`, next to it:
+
 <!-- include: examples/python/quickstart/main.py#quickstart -->
 ```python
 from pathlib import Path
@@ -61,6 +63,11 @@ rules:
     when: { args: { amount: { gt: 50 } } }
     reason: Refunds over $50 need a human
 ```
+
+Run it with `python quickstart.py`. With no terminal attached it prints `Refunded $20 on A-1001`, then
+`denied No approver or channel is available for "default"`; on a terminal the $900 refund asks you first.
+
+The package installs a `viewport-hitl` command (check policies, explain decisions, verify receipts): `viewport-hitl --help`.
 
 The most restrictive matching rule wins (deny > ask > allow), so a broad allow can never mask a narrow deny. Anything
 no rule mentions is denied. Sync functions stay sync, async functions stay async; `issue_refund.tool` is a core `Tool`
@@ -147,11 +154,6 @@ The pytest plugin gives the same thing as the `approvals` fixture. `tests:` bloc
 `viewport-hitl check | explain | test | receipts verify | pending | approve | deny | init`
 
 Docs: https://docs.getviewport.com/hitl
-
-## Background
-
-I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
-shaped by what I learned leading an agent platform in production.
 
 ## License
 

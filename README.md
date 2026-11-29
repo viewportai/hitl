@@ -124,6 +124,10 @@ pip install viewport-hitl           # or: uv add viewport-hitl
 
 Runtime: Node 22 or later for TypeScript, Python 3.11 or later for Python.
 
+Run a TypeScript file with `npx tsx file.mts` (or `node file.mts` on Node 22.18 or later, which strips types itself).
+Both packages install a `viewport-hitl` command: try `npx -p @viewportai/hitl viewport-hitl --help`. The runnable
+TypeScript quickstart, with its policy file, is in the [npm README](https://github.com/viewportai/hitl/blob/main/ts/README.md#quickstart).
+
 ### From source
 
 To run the repo's examples or work on HITL itself, build from a clone next to a `core` checkout. Building from source
@@ -138,6 +142,9 @@ git clone https://github.com/viewportai/hitl.git
 (cd core && make setup-ts build-ts)
 cd hitl && make setup build-ts
 ```
+
+The packages under `examples/` depend on `@viewportai/hitl` with `workspace:*`, which links this checkout. To copy an
+example out of the repo, change that to `^0.1.0`.
 
 The Python import is `from viewportai import hitl`; prerequisites and a lighter Python-only path are in the next
 section.
@@ -244,11 +251,6 @@ It is built on Viewport Core and works without the rest; Evals and Console are i
   [concepts](./docs/concepts/actions-and-policies.mdx), [guides](./docs/guides/langgraph.mdx),
   [reference](./docs/reference/gate-api.mdx). Every code sample there is pulled from a tested example.
 - The design: concepts, policy spec, approval lifecycle, security model and scope in [DESIGN.md](./DESIGN.md).
-
-## Background
-
-I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
-shaped by what I learned leading an agent platform in production.
 
 ## Status
 
