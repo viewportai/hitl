@@ -438,7 +438,12 @@ function normalizeRule(
   tenant?: string,
 ): Rule | undefined {
   const path = ["rules", id];
-  if (!NAME.test(id)) issues.add(path, "name_invalid", "rule ids use letters, digits and _ . : - * ?");
+  if (!NAME.test(id))
+    issues.add(
+      path,
+      "name_invalid",
+      "rule ids start with a letter, digit or _ and use letters, digits and _ . : - * ? [ ] !",
+    );
   // Shorthand inside `rules`: `lookup_*: allow`.
   if (isEffect(raw)) raw = { [raw]: id };
   if (!isPlainObject(raw)) {
@@ -550,7 +555,12 @@ function normalizeRule(
 
 function normalizeApprover(issues: Issues, name: string, raw: unknown): ApproverSpec | undefined {
   const path = ["approvers", name];
-  if (!NAME.test(name)) issues.add(path, "name_invalid", "approver names use letters, digits and _ . : -");
+  if (!NAME.test(name))
+    issues.add(
+      path,
+      "name_invalid",
+      "approver names start with a letter, digit or _ and use letters, digits and _ . : - * ? [ ] !",
+    );
   if (!isPlainObject(raw)) {
     issues.add(path, "type", "expected a mapping { channel, to?, members?, quorum?, timeout? }");
     return undefined;

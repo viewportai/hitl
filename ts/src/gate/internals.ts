@@ -77,3 +77,6 @@ export const callerKey = (stored: string): string => {
   return i < 0 ? stored : stored.slice(0, i);
 };
 export const badKey = (key: string): boolean => key.includes(KEY_SEP);
+
+/** A key derived from a call id (`callid:...`, from `executionKey: "call_id"`): always leased, never caller-passed. */
+export const isCallIdKey = (key: string): boolean => callerKey(key).startsWith("callid:");

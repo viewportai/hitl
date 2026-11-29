@@ -244,7 +244,8 @@ class SqliteStore:
             db.execute(f"PRAGMA busy_timeout = {max(0, int(self._busy_timeout_ms))}")
             if self.path != ":memory:":
                 db.execute("PRAGMA journal_mode = WAL")
-            db.execute("PRAGMA synchronous = NORMAL")
+            # FULL: an approval marked used is on disk before consume returns, so a power loss never lets it run twice.
+            db.execute("PRAGMA synchronous = FULL")
             db.executescript(SCHEMA)
             self._db = db
         return self._db

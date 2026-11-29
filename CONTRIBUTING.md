@@ -6,9 +6,9 @@ they agree.
 
 ## Setup
 
-You need Node 22+ with corepack (pnpm), Python 3.11+, [uv](https://docs.astral.sh/uv/), git and make. The SQLite store
-uses `better-sqlite3`; its `node:sqlite` driver needs Node 22.13 or newer, so the `node:sqlite` store tests skip on
-older Node 22 releases.
+You need Node 22.18 or later with corepack (pnpm), Python 3.11+, [uv](https://docs.astral.sh/uv/), git and make.
+The SQLite store uses `better-sqlite3`; its `node:sqlite` driver needs Node 22.13 or newer, so the `node:sqlite` store
+tests skip on older Node 22 releases.
 
 Until `@viewportai/core` is published, HITL links it by path in both languages, so check out `core` next to this
 repo and build its TypeScript package once:

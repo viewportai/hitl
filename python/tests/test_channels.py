@@ -437,3 +437,89 @@ async def test_human_to_sets_the_destination_when_the_policy_has_none() -> None:
 
     t: Transport = transport
     assert (await t("POST", "https://example.test", {}, "")).ok
+
+
+# ---------------------------------------------------------------- identities namespaced by the receiving channel
+
+_TWO_SLACKS: dict[str, Any] = {
+    "approvers": {
+        "marketing": {"channel": "slack", "to": "#marketing"},
+        "finance": {"channel": "slack_fin", "to": "#finance", "members": ["slack_fin:UFIN1"]},
+    },
+    "rules": {"spend": {"ask": "spend", "approver": ["marketing", "finance"]}},
+}
+
+
+async def test_clicks_on_slack_fin_never_count_for_the_slack_approver_and_a_slack_fin_approver_is_satisfiable() -> None:
+    from viewportai.core.testing import FakeClock
+
+    from viewportai.hitl.testing import slack_request
+
+    from .helpers import T0
+
+    clock = FakeClock(T0)
+    gate = hitl.Gate(
+        _TWO_SLACKS,
+        clock=clock,
+        channels=[
+            hitl.slack(token="t", signing_secret="s-mkt", transport=Recorder()),
+            hitl.slack(name="slack_fin", token="t", signing_secret="s-fin", transport=Recorder()),
+        ],
+    )
+    app = gate.webhooks(base_path="/hitl")
+    p = await gate.authorize({"tool": "spend", "call_id": "c1"}, wait=False)
+    assert p.approval is not None
+    a = p.approval
+
+    def click(secret: str, user: str, path: str, ts: str) -> Any:
+        return slack_request(
+            signing_secret=secret,
+            approval_id=a.id,
+            digest=a.action_digest,
+            user_id=user,
+            now=clock.now(),
+            path=path,
+            action_ts=ts,
+        )
+
+    await app.dispatch(click("s-fin", "UFIN1", "/hitl/slack_fin", "1.1"))
+    await app.dispatch(click("s-fin", "UOTHER", "/hitl/slack_fin", "1.2"))
+    after = await gate.get(a.id)
+    assert after is not None and after.status == "pending"
+    assert "slack_fin:UFIN1" in [r.by for r in after.reviews]
+    satisfied = {r.approver: r.satisfied for r in after.requirements}
+    assert satisfied == {"marketing": False, "finance": True}
+    await app.dispatch(click("s-mkt", "UMKT", "/hitl/slack", "1.3"))
+    done = await gate.get(a.id)
+    assert done is not None and done.status == "approved"
+
+
+def test_check_errors_on_a_member_from_another_channel_and_warns_on_an_approver_with_no_members() -> None:
+    findings = hitl.lint_policy(
+        hitl.Policy.from_object(
+            {
+                "approvers": {
+                    "finance": {"channel": "slack_fin", "members": ["slack:UFIN1"]},
+                    "marketing": {"channel": "slack"},
+                },
+                "rules": {"r": {"ask": "x", "approver": ["finance", "marketing"]}},
+            }
+        )
+    )
+    got = {(f.level, f.code, f.path) for f in findings}
+    assert ("error", "member_channel", "approvers.finance.members[0]") in got
+    assert ("warning", "open_approver", "approvers.marketing") in got
+
+
+def test_slack_card_text_is_escaped_then_capped_at_3000_without_splitting_an_entity() -> None:
+    blocks = request_blocks(_request(reason="<" * 3000, args={"x": "<" * 3000}))
+    import re as _re
+
+    for b in blocks:
+        texts = [b.get("text", {}).get("text"), *[e.get("text") for e in b.get("elements", []) if isinstance(e, dict)]]
+        for t in texts:
+            if not isinstance(t, str):
+                continue
+            assert len(t) <= 3000
+            assert not _re.search(r"&(l|lt|g|gt|a|am|amp)?\N{HORIZONTAL ELLIPSIS}", t)
+            assert "<" not in t

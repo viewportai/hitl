@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import re
 import shutil
 import subprocess
 import sys
@@ -35,10 +36,21 @@ class Desk:
 desk = Desk()
 
 # region gate
+SAFE_TENANT = re.compile(r"^[a-z0-9_-]+$")
+
+
+def tenant_policy(tenant: str | None) -> Path:
+    # The tenant names a file, so accept only a safe name: never "../other" or an absolute path. A resolver that
+    # raises denies that tenant (hitl.policy_unavailable).
+    if tenant is None or not SAFE_TENANT.match(tenant):
+        raise ValueError(f"unknown tenant {tenant!r}")
+    return POLICIES / f"{tenant}.yaml"
+
+
 gate = hitl.Gate(
     # One policy per tenant, resolved per call and cached by content. A tenant whose policy cannot be resolved is
     # denied (hitl.policy_unavailable); the others are unaffected.
-    policy_resolver=lambda tenant: POLICIES / f"{tenant}.yaml",
+    policy_resolver=tenant_policy,
     store=hitl.sqlite(DB),
     redact_key="store",  # development only: production sets VIEWPORT_REDACT_KEY from a secret manager
     receipts=True,  # one hash chain per tenant, in the store
@@ -97,6 +109,9 @@ async def main() -> None:
         cli = [str(Path(sys.executable).parent / "viewport-hitl"), "receipts", "verify", str(DB), "--chain", tenant]
         done = await asyncio.to_thread(subprocess.run, cli, capture_output=True, text=True, check=False)
         assert done.returncode == 0, done.stderr
+
+    escape = await gate.authorize(refund("../acme", 20, "x1"))  # an unsafe tenant name never reaches the filesystem
+    assert (escape.status, escape.code) == ("denied", "hitl.policy_unavailable")
 
     print("multi-tenant: ok")
 

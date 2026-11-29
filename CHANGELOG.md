@@ -66,6 +66,12 @@ Nothing has been published yet. This section describes what 0.1.0 contains: the 
 - Cross-language conformance vectors in `spec/`; 28 examples (14 per language) that run with no API keys and check
   their own outcome; docs whose every code sample is pulled from those examples.
 
+### Upgrading from earlier development builds
+
+- Execution keys are now scoped per tenant. An execution recorded under a plain key with a tenant before this change
+  is not found by `settle`: it fails closed (`hitl.unknown_execution`) and the sweep releases it as unsettled. This is
+  pre-release, so there is no migration.
+
 ### Planned for 0.2.0
 
 - A per-transaction `connect` hook on the Postgres store, so a host can set the session state its forced row-level

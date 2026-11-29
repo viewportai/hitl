@@ -248,3 +248,45 @@ async def test_an_execution_key_with_the_tenant_separator_is_refused() -> None:
         await gate.consume(aid, execution_key="k\u001ft2")
     assert e.value.code == "hitl.key_required"
     assert await gate.execution("k\u001ft2") is None
+
+
+# ---------------------------------------------------------------- a call-id key stays leased on every route
+
+_ACT: dict[str, Any] = {"tool": "send", "args": {"to": "a@x"}, "call_id": "toolu_1"}
+
+
+async def _approved_bound() -> tuple[hitl.Gate, str, str]:
+    gate = _gate()
+    p = await gate.authorize(_ACT, wait=False, execution_key="call_id")
+    assert p.approval is not None and p.approval.bound_execution_key is not None
+    await gate.respond(p.approval.id, hitl.approve(by="inbox:ops"))
+    return gate, p.approval.id, p.approval.bound_execution_key
+
+
+async def test_consume_by_id_with_the_bound_string_twice_then_authorize_grants_once() -> None:
+    gate, aid, bound = await _approved_bound()
+    assert bound == "callid:-:-:-:toolu_1"
+    first = await gate.consume(aid, execution_key=bound)
+    second = await gate.consume(aid, execution_key=bound)
+    third = await gate.authorize(_ACT, wait=False, execution_key="call_id")
+    assert [first.status, second.code, third.code] == [
+        "approved",
+        "hitl.execution_in_progress",
+        "hitl.execution_in_progress",
+    ]
+    await first.succeeded()
+
+
+async def test_authorize_then_consume_by_id_with_the_bound_string_grants_once() -> None:
+    gate, aid, bound = await _approved_bound()
+    first = await gate.authorize(_ACT, wait=False, execution_key="call_id")
+    second = await gate.consume(aid, execution_key=bound)
+    assert [first.status, second.code] == ["approved", "hitl.execution_in_progress"]
+    await first.succeeded()
+
+
+async def test_a_caller_passed_callid_key_is_refused() -> None:
+    gate, _, _ = await _approved_bound()
+    r = await gate.authorize(_ACT, wait=False, execution_key="callid:-:-:-:toolu_1")
+    assert r.code == "hitl.key_required"
+    assert 'execution_key="call_id"' in r.decision.reason

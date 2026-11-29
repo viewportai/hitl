@@ -14,14 +14,6 @@ import { failureLine, type Masked } from "../policy/masked.js";
 export type ToolArgs<S extends JsonSchemaObject | StandardJsonSchema> =
   ReturnType<typeof defineTool<S, unknown>> extends Tool<infer A, unknown> ? A : never;
 
-export function safeCall<T>(fn: (args: never) => T, args: unknown): T | undefined {
-  try {
-    return fn(args as never);
-  } catch {
-    return undefined;
-  }
-}
-
 const schemaCache = new WeakMap<object, ReturnType<typeof compileMatcher> | null>();
 
 /**

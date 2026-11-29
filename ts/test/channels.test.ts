@@ -296,3 +296,95 @@ describe("webhook identity and secrets (security)", () => {
     expect((await gate.get(deploy.approval?.id as string))?.decided_by).toBe("webhook:webhook:ci");
   });
 });
+
+describe("identities are namespaced by the receiving channel's name", () => {
+  const twoSlacks = {
+    approvers: {
+      marketing: { channel: "slack", to: "#marketing" },
+      finance: { channel: "slack_fin", to: "#finance", members: ["slack_fin:UFIN1"] },
+    },
+    rules: { spend: { ask: "spend", approver: ["marketing", "finance"] } },
+  };
+  function gateWith() {
+    const clock = new FakeClock(NOW);
+    const api = fakeFetch();
+    const gate = new Gate(twoSlacks, {
+      store: new MemoryStore(),
+      clock,
+      channels: [
+        slack({ token: "t", signingSecret: "s-mkt", fetch: api.fetch }),
+        slack({ name: "slack_fin", token: "t", signingSecret: "s-fin", fetch: api.fetch }),
+      ],
+    });
+    return { gate, handler: gate.webhooks({ basePath: "/hitl" }) };
+  }
+  const click = (secret: string, id: string, digest: string, user: string, path: string, ts: string) =>
+    slackRequest({
+      signingSecret: secret,
+      approvalId: id,
+      digest,
+      userId: user,
+      now: NOW,
+      url: `https://x${path}`,
+      actionTs: ts,
+    });
+
+  it("clicks on slack_fin never count for the approver on slack; a slack_fin approver is satisfiable", async () => {
+    const { gate, handler } = gateWith();
+    const a = (await gate.authorize({ tool: "spend", call_id: "c1" }, { wait: false })).approval as NonNullable<
+      Awaited<ReturnType<Gate["authorize"]>>["approval"]
+    >;
+    await handler(await click("s-fin", a.id, a.action_digest, "UFIN1", "/hitl/slack_fin", "1.1"));
+    await handler(await click("s-fin", a.id, a.action_digest, "UOTHER", "/hitl/slack_fin", "1.2"));
+    const after = await gate.get(a.id);
+    expect(after?.status).toBe("pending");
+    expect(after?.reviews.map((r) => r.by)).toContain("slack_fin:UFIN1");
+    expect(after?.requirements.find((r) => r.approver === "finance")?.satisfied).toBe(true);
+    expect(after?.requirements.find((r) => r.approver === "marketing")?.satisfied).toBe(false);
+    await handler(await click("s-mkt", a.id, a.action_digest, "UMKT", "/hitl/slack", "1.3"));
+    expect((await gate.get(a.id))?.status).toBe("approved");
+  });
+
+  it("check errors on a member from another channel and warns on an approver with no members", async () => {
+    const { lintPolicy } = await import("../src/policy/lint.js");
+    const { Policy } = await import("../src/policy/policy.js");
+    const findings = lintPolicy(
+      Policy.fromObject({
+        approvers: { finance: { channel: "slack_fin", members: ["slack:UFIN1"] }, marketing: { channel: "slack" } },
+        rules: { r: { ask: "x", approver: ["finance", "marketing"] } },
+      }),
+    );
+    expect(findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ level: "error", code: "member_channel", path: "approvers.finance.members[0]" }),
+        expect.objectContaining({ level: "warning", code: "open_approver", path: "approvers.marketing" }),
+      ]),
+    );
+  });
+});
+
+describe("slack card text limits", () => {
+  it("escapes first, then caps every section at 3000 characters without splitting an entity", async () => {
+    const { requestBlocks } = await import("../src/slack/index.js");
+    const blocks = requestBlocks({
+      approval_id: "apr_1",
+      tool: "t",
+      reason: "<".repeat(3000),
+      rules: ["r"],
+      risk: 0,
+      expires_at: "2026-11-25T10:00:00Z",
+      digest: "sha256:abc",
+      args: { x: "<".repeat(3000) },
+    } as never) as { type: string; text?: { text: string }; elements?: { text: string }[] }[];
+    for (const b of blocks) {
+      const texts = [b.text?.text, ...(b.elements ?? []).map((e) => e.text)].filter(
+        (x): x is string => typeof x === "string",
+      );
+      for (const t of texts) {
+        expect(t.length).toBeLessThanOrEqual(3000);
+        expect(t).not.toMatch(/&(l|lt|g|gt|a|am|amp)?…/);
+        expect(t).not.toContain("<");
+      }
+    }
+  });
+});

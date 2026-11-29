@@ -77,6 +77,10 @@ requires a digest you pinned earlier to be in it. `--chain <tenant>` verifies on
 Answer approvals from a terminal against a durable store. The reviewer defaults to `terminal:<user>@<host>` (answers count for approvers on the `terminal` channel); the policy
 is loaded so membership and edits are checked as for any channel.
 
+`--by` accepts any identity: the CLI writes reviews straight into the store. Store access is therefore full approval
+authority. Whoever can run the CLI against the store (or write to it directly) can approve anything as anyone, so
+protect the store and its credentials like a credential that can approve every action.
+
 ```sh
 viewport-hitl pending --store .viewport/hitl.sqlite
 viewport-hitl approve apr_01JDQ7... --store .viewport/hitl.sqlite --reason "checked the order"

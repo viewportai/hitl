@@ -103,6 +103,21 @@ def _drain_until_quiet(fd: int) -> tuple[bool, int]:
     return end, data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
 
 
+class _holding:
+    """Hold a thread lock from any event loop: polled without blocking the loop, and cancellable while waiting (a
+    lock taken by a worker thread could be left held by a cancelled waiter)."""
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock = lock
+
+    async def __aenter__(self) -> None:
+        while not self._lock.acquire(blocking=False):  # noqa: ASYNC110 - an asyncio.Event cannot cross loops
+            await asyncio.sleep(0.01)
+
+    async def __aexit__(self, *_: object) -> None:
+        self._lock.release()
+
+
 def _resolve(f: asyncio.Future[None]) -> None:
     if not f.done():
         f.set_result(None)
@@ -115,7 +130,7 @@ class _StreamState:
 
     def __init__(self, fd: int | None) -> None:
         self.fd = fd
-        self.lock = asyncio.Lock()
+        self.lock = threading.Lock()  # one prompt per stream, whatever event loop (or thread) a channel runs in
         self.prompts = 0
         self.showing = 0
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -205,7 +220,7 @@ class TerminalChannel:
                 "hitl.channel_failed", "The terminal channel needs an interactive terminal (stdin is not a TTY)"
             )
         # One prompt at a time: parallel tool calls queue instead of interleaving on one terminal.
-        async with self._s.lock:
+        async with _holding(self._s.lock):
             await self._begin()
             try:
                 return await self._ask(request)

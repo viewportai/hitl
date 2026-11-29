@@ -203,8 +203,10 @@ class StreamPrompts {
     this.input.pause();
     if (this.found === null) {
       // Nobody had read this stream: leave it as unread (a host's later data listener starts it), not paused.
-      const state = (this.input as { _readableState?: { flowing: boolean | null } })._readableState;
-      if (state) state.flowing = null;
+      // Node internal (no public API resets it): a no-op if the field is missing. Pinned by the test "a stream nobody
+      // had read is left unread after a prompt", which CI runs on Node 22 and 24.
+      const state = (this.input as { _readableState?: { flowing?: boolean | null } })._readableState;
+      if (state && "flowing" in state) state.flowing = null;
     }
   }
 

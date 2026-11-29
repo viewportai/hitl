@@ -43,6 +43,7 @@ from ._support import (
     about_call,
     bad_key,
     error_type_of,
+    is_callid_key,
     stored_key,
     validate_args,
 )
@@ -127,6 +128,7 @@ class AuthorizeFlow:
             tool_call_id=tool_call_id,
             bind_execution_key=bind_execution_key,
             key_from_call_id=execution_key == "call_id",
+            callid_passed=execution_key is not None and execution_key.startswith("callid:"),
         )
         try:
             env = await self._c.env_for(a0.tenant)
@@ -202,6 +204,9 @@ class AuthorizeFlow:
         # ``execution_key="call_id"``: a key derived from the action's call id, namespaced by tenant, adapter and scope
         # (``callid:<tenant>:<adapter>:<scope>:<call_id>``, ``-`` for an absent part). Call ids come from the client, so
         # it is a derived key: leased (one holder at a time), not re-entrant. The approval is bound to it.
+        if opts.callid_passed:
+            d = refusal(digest0, '"callid:" keys are derived by the gate: use execution_key="call_id"', a0.risk or 0)
+            return self._evaluation.refuse(a0, d, "hitl.key_required", d.reason)
         if opts.key_from_call_id:
             if a0.call_id is None:
                 d = refusal(digest0, 'execution_key "call_id" needs an action with a call_id', a0.risk or 0)
@@ -429,7 +434,8 @@ class AuthorizeFlow:
             trace=None,
             input_schema=None,
             execution_key=stored_key(execution_key, who),
-            explicit_key=True,
+            # The bound call-id key (consume by id with the approval's bound_execution_key) stays leased.
+            explicit_key=not is_callid_key(execution_key),
         )
         try:
             existing = await self._c.io(env.store.get_execution(stored_key(execution_key, who)))
@@ -438,3 +444,39 @@ class AuthorizeFlow:
             return await self._executions.settle_approval(env, approval, frozen.action, frozen, opts, 0)
         except StoreFailure as e:
             raise HitlError("hitl.store_unavailable", "The approval store is unavailable") from e.__cause__
+
+    async def refuse_host_failure(
+        self,
+        action: Action | Mapping[str, Any],
+        code: str,
+        message: str,
+        *,
+        adapter: str | None = None,
+        scope: str | None = None,
+        sink: SinkLike | None = None,
+        tool_call_id: str | None = None,
+    ) -> Authorization:
+        """Deny an action because a host callback that supplies a field policy may match on failed (a ``resource``
+        callback that raised): fail closed, recorded as a deny receipt and outcome event like any refusal.
+        ``message`` carries the error's type only, never its text."""
+        a0 = self._evaluation.normalize_action(action)
+        try:
+            env = await self._c.env_for(a0.tenant)
+        except PolicyUnavailable:
+            env = self._c.env()
+        d = refusal(env.policy.digest, message, 0)
+        await self._c.receipt(env, self._evaluation.decision_entry(a0, None, d, "authorize", code), required=False)
+        auth = self._evaluation.refuse(a0, d, code, message)
+        opts = Opts(
+            wait=False,
+            key=None,
+            adapter=adapter,
+            scope=scope,
+            consume=True,
+            resume=None,
+            trace=None,
+            input_schema=None,
+            tool_call_id=tool_call_id,
+        )
+        self._evaluation.observe(env, auth, opts, sink=sink, tool_call_id=tool_call_id or current_span_id())
+        return auth

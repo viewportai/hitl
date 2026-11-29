@@ -196,7 +196,8 @@ export class SqliteStore implements HitlStore {
         return db;
       }
       if (this.path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
-      db.exec("PRAGMA synchronous = NORMAL");
+      // FULL: an approval marked used is on disk before consume returns, so a power loss never lets it run twice.
+      db.exec("PRAGMA synchronous = FULL");
       db.exec(SCHEMA);
       this.db = db;
       return db;

@@ -13,6 +13,7 @@ import os
 import queue
 import select
 import threading
+import time
 from typing import TYPE_CHECKING, Any, TextIO, cast
 
 import pytest
@@ -273,6 +274,57 @@ async def test_two_channels_on_one_stdin_show_one_prompt_at_a_time_and_one_line_
         assert statuses == ["approved", "denied"]
     finally:
         channels[0].close()
+        same_fd.close()
+        keyboard.close()
+
+
+def test_two_channels_on_one_stdin_in_two_event_loops_take_turns() -> None:
+    keyboard = Keyboard()
+    same_fd = os.fdopen(keyboard.file.fileno(), closefd=False)  # another object on the same descriptor
+    outs = [io.StringIO(), io.StringIO()]
+    channels: list[hitl.TerminalChannel] = []
+    results: dict[int, str] = {}
+    errors: list[BaseException] = []
+
+    def run(i: int, stdin: object) -> None:
+        async def main() -> None:
+            ch = hitl.terminal(input=cast("TextIO", stdin), output=outs[i], tty=True, identity=f"terminal:d{i}@host")
+            channels.append(ch)
+            gate = hitl.Gate(hitl.Policy.parse(POLICY), channels=[ch], clock=FakeClock(T0))
+            r = await asyncio.wait_for(gate.authorize({"tool": "send", "args": {"n": i}, "call_id": f"c{i}"}), 20)
+            results[i] = r.status
+
+        try:
+            asyncio.run(main())  # each thread its own event loop, as gate.sync and worker threads do
+        except BaseException as e:
+            errors.append(e)
+
+    def shown() -> int:
+        return sum(o.getvalue().count("[a]pprove") for o in outs)
+
+    def wait_for(cond: Any, what: str) -> None:
+        deadline = time.monotonic() + 10
+        while not cond():
+            assert time.monotonic() < deadline, f"timed out waiting for {what}"
+            time.sleep(0.01)
+
+    threads = [threading.Thread(target=run, args=(i, s)) for i, s in enumerate((keyboard.file, same_fd))]
+    try:
+        for t in threads:
+            t.start()
+        wait_for(lambda: shown() == 1, "one prompt on screen")
+        time.sleep(0.2)
+        assert shown() == 1  # the other loop's request waits its turn
+        keyboard.type("a\n\n")
+        wait_for(lambda: len(results) == 1 and shown() == 2, "one answered and the next prompt")
+        keyboard.type("d\n\n")
+        for t in threads:
+            t.join(10)
+        assert errors == []
+        assert sorted(results.values()) == ["approved", "denied"]
+    finally:
+        for ch in channels:
+            ch.close()
         same_fd.close()
         keyboard.close()
 

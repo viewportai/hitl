@@ -38,6 +38,7 @@ plain policy or human deny. These are values: `authorize` returns them.
 | `hitl.execution_key_mismatch` | An execution key was reused for a different action, or an approval bound to one execution key (`bind_execution_key`, `execution_key="call_id"`) was consumed with another (what some integrations call `approval.mismatch`) | No |
 | `hitl.execution_in_progress` | Another caller holds the live lease on this derived execution key. `Authorization.retryable` is true | Yes, after the lease |
 | `hitl.policy_unavailable` | The policy resolver failed, timed out or returned an invalid policy for this tenant; other tenants are unaffected | Yes |
+| `hitl.resource_failed` | The tool's `resource` callback threw while building the action | No |
 | `hitl.history_unavailable` | An invariant needs history for a scope whose history was lost (tainted) or cannot be read | After an operator clears the taint |
 
 ## Review rejections
@@ -87,6 +88,7 @@ Returned by `gate.webhooks()` before any review is read, as `{ "error": "<code>"
 | `hitl.redact_key` | A redaction key rotation the configuration does not support | No |
 | `hitl.channel_config` | A channel is misconfigured (a missing token, secret, URL or fetch) | No |
 | `hitl.channel_failed` | Slack, a webhook endpoint or the terminal failed; the gate turns a failed delivery into `hitl.no_approver` | Yes |
+| `hitl.resource_failed` | A tool's `resource` callback threw: the call is denied (fail closed), since a deny or ask rule may match on the resource | No |
 | `hitl.args_required` | `consume(approval_id)` on an approval whose stored args were redacted, without the args to execute | No |
 | `hitl.channel_closed` | The terminal's stdin closed (EOF) before an answer. Not a decision: the prompt ends, the approval stays pending and ends as decided elsewhere or `expired` at its timeout | No |
 | `hitl.store_invalid` | Invalid store options (a Postgres table prefix) | No |

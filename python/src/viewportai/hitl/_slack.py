@@ -1,6 +1,7 @@
 """``hitl.slack(...)``: approvals as Block Kit cards with Approve / Deny buttons. Answers arrive as
 ``block_actions`` at ``gate.webhooks()``, verified with Slack's v0 signature over the raw body (5 minute window,
-constant-time compare). The reviewer identity is ``slack:<user_id>`` from the verified payload. The card is updated
+constant-time compare). The reviewer identity is ``<channel name>:<user_id>`` (default ``slack:<user_id>``) from
+the verified payload. The card is updated
 in place when the approval is decided."""
 
 from __future__ import annotations
@@ -36,6 +37,23 @@ def _escape_code(text: str) -> str:
     return escape_mrkdwn(text).replace("`", "\N{MODIFIER LETTER GRAVE ACCENT}")
 
 
+_TEXT_MAX = 3000
+"""Slack's limit for a section's or context element's text."""
+
+
+def cap_mrkdwn(escaped: str, limit: int) -> str:
+    """Cut already escaped mrkdwn to ``limit`` characters without splitting an entity (``&lt;``), marking the cut with
+    an ellipsis. Escaping first and cutting after keeps the result within Slack's limit whatever the input expands
+    to."""
+    if len(escaped) <= limit:
+        return escaped
+    cut = limit - 1
+    amp = escaped.rfind("&", 0, cut + 1)
+    if amp != -1 and amp > cut - 6 and escaped.find(";", amp) >= cut:
+        cut = amp
+    return f"{escaped[:cut]}\N{HORIZONTAL ELLIPSIS}"
+
+
 def request_blocks(r: ApprovalRequest, max_args_chars: int = 2500) -> list[dict[str, Any]]:
     """The Block Kit card for a request. Exported for previews and tests."""
     args, _ = render_args(r.args, max_args_chars)
@@ -51,10 +69,16 @@ def request_blocks(r: ApprovalRequest, max_args_chars: int = 2500) -> list[dict[
         {"type": "header", "text": {"type": "plain_text", "text": f"Approval needed: {r.tool}"[:150], "emoji": False}},
         {
             "type": "section",
-            "text": {"type": "mrkdwn", "text": f"*Why:* {escape_mrkdwn(r.reason or 'Policy requires approval')}"},
+            "text": {
+                "type": "mrkdwn",
+                "text": cap_mrkdwn(f"*Why:* {escape_mrkdwn(r.reason or 'Policy requires approval')}", _TEXT_MAX),
+            },
         },
-        {"type": "context", "elements": [{"type": "mrkdwn", "text": escape_mrkdwn(meta)}]},
-        {"type": "section", "text": {"type": "mrkdwn", "text": f"```{_escape_code(args)}```"}},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": cap_mrkdwn(escape_mrkdwn(meta), _TEXT_MAX)}]},
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"```{cap_mrkdwn(_escape_code(args), _TEXT_MAX - 6)}```"},
+        },
         {
             "type": "actions",
             "block_id": f"viewport_hitl:{r.approval_id}",
@@ -78,12 +102,13 @@ def request_blocks(r: ApprovalRequest, max_args_chars: int = 2500) -> list[dict[
     ]
 
 
-def _decided_blocks(a: Approval) -> list[dict[str, Any]]:
+def _decided_blocks(a: Approval, name: str) -> list[dict[str, Any]]:
+    own = f"{name}:"
     who = ""
     if a.decided_by:
         who = (
-            f" by <@{re.sub(r'[^A-Za-z0-9]', '', a.decided_by[6:])}>"
-            if a.decided_by.startswith("slack:")
+            f" by <@{re.sub(r'[^A-Za-z0-9]', '', a.decided_by[len(own) :])}>"
+            if a.decided_by.startswith(own)
             else f" by {escape_mrkdwn(a.decided_by)}"
         )
     msg = f": {escape_mrkdwn(a.message)}" if a.message else ""
@@ -175,9 +200,11 @@ class SlackReceiver:
         return InboundReview(
             approval_id=vd["a"],
             review=ReviewInput(
-                id=f"slack:{user}:{ts}",
+                id=f"{self._c.name}:{user}:{ts}",
                 answer=answer,
-                by=f"slack:{user}",
+                # Identities are namespaced by the receiving channel's name, so a click on slack_fin never counts as
+                # slack.
+                by=f"{self._c.name}:{user}",
                 digest=vd["d"],
                 message="Denied in Slack" if answer == "deny" else None,
             ),
@@ -283,7 +310,7 @@ class SlackChannel:
                     "channel": channel,
                     "ts": ts,
                     "text": f"{approval.status}: {approval.action.tool}",
-                    "blocks": _decided_blocks(approval),
+                    "blocks": _decided_blocks(approval, self._name),
                 },
             )
 

@@ -505,7 +505,11 @@ def _on_timeout(issues: _Issues, v: object, path: Path) -> OnTimeout | None:
 def _normalize_rule(issues: _Issues, rid: str, raw: object, file: str | None, tenant: str | None) -> Rule | None:
     path: list[str | int] = ["rules", rid]
     if not _NAME.fullmatch(rid):
-        issues.add(path, "name_invalid", "rule ids use letters, digits and _ . : - * ?")
+        issues.add(
+            path,
+            "name_invalid",
+            "rule ids start with a letter, digit or _ and use letters, digits and _ . : - * ? [ ] !",
+        )
     if _is_effect(raw):
         raw = {cast("str", raw): rid}
     if not isinstance(raw, Mapping):
@@ -621,7 +625,11 @@ def _normalize_rule(issues: _Issues, rid: str, raw: object, file: str | None, te
 def _normalize_approver(issues: _Issues, name: str, raw: object) -> ApproverSpec | None:
     path: list[str | int] = ["approvers", name]
     if not _NAME.fullmatch(name):
-        issues.add(path, "name_invalid", "approver names use letters, digits and _ . : -")
+        issues.add(
+            path,
+            "name_invalid",
+            "approver names start with a letter, digit or _ and use letters, digits and _ . : - * ? [ ] !",
+        )
     if not isinstance(raw, Mapping):
         issues.add(path, "type", "expected a mapping { channel, to?, members?, quorum?, timeout? }")
         return None

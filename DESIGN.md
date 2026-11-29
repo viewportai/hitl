@@ -3,7 +3,7 @@
 Viewport HITL puts a policy and, when needed, a human between an agent and its side effects. You declare in YAML
 what an agent may do alone, what needs a person, and what it may never do. HITL enforces it at the tool boundary,
 asks the right people through the right channel, survives process restarts while it waits, binds every approval
-to the exact arguments that were approved, and writes a tamper-evident receipt for all of it. It plugs into each
+to the exact arguments that were approved, and writes a hash-chained receipt for all of it. It plugs into each
 agent framework's own interrupt and resume mechanism instead of fighting it.
 
 Two packages implement this one design with the same concepts, names, wire shapes and error codes: `@viewportai/hitl`
@@ -492,7 +492,7 @@ One answer type for people and code: a **Review**.
 interface Review {
   id: string;                          // idempotency: Slack action id, webhook id, generated
   answer: "approve" | "deny" | "escalate";   // escalate: abstain, pass to the next approver in a chain
-  by: string;                          // "slack:U01ABC", "cli:dana@host", "auto:kyc-check"
+  by: string;                          // "slack:U01ABC", "terminal:dana@host", "auto:kyc-check"
   reason?: string;                     // for the audit trail
   message?: string;                    // for the model, on deny
   edited_args?: unknown;               // approve with edits (4.4)
@@ -634,7 +634,7 @@ destination, whether edits are allowed, and signed response links when a `web` c
 
 | Channel | Delivery | Answers | Verification and identity |
 |---|---|---|---|
-| `terminal()` | Prints a summary with full args and digest | `prompt`: approve, deny or edit (JSON in `$EDITOR`) with an optional reason | Local TTY only; refuses when stdin is not a terminal, so a piped agent can never be approved by stdin. Identity `cli:$USER@host` |
+| `terminal()` | Prints a summary with full args and digest | `prompt`: approve, deny or edit (JSON in `$EDITOR`) with an optional reason | Local TTY only; refuses when stdin is not a terminal, so a piped agent can never be approved by stdin. Identity `terminal:$USER@host` |
 | `slack({ token, signingSecret })` | `chat.postMessage` Block Kit card with Approve and Deny buttons; `update` edits the card | `block_actions` payloads at `gate.webhooks()` | Slack `v0=` HMAC-SHA256 over `v0:{timestamp}:{raw_body}`, 5 minute window, constant-time compare. Identity `slack:<user_id>` from the verified payload. Model-written text is escaped (no injected links or mentions) |
 | `webhook({ url, secret, inboundSecret })` | POSTs the request as JSON signed per Standard Webhooks | The receiver POSTs a review back, signed with the inbound secret (default: the same secret) | Standard Webhooks both ways; `webhook-id` is the review id, so a replay is a duplicate. The secret authenticates the channel, not a person: the reviewer is recorded as `webhook:<channel>:<by>` and can never pose as another channel's member. A webhook channel counts as one person, so quorum above 1 on it is a load error |
 | `web({ baseUrl, secret })` | Produces per-approver signed links other channels include; the approval page itself is not part of v0.1 | Link callbacks at `gate.webhooks()` | HMAC-signed JCS claims `{approval_id, approver, action_digest, exp}`, single use through the store, capped at the approval's expiry; a link review counts only for its own approver |
@@ -1032,7 +1032,9 @@ Threats, ordered by how likely they are to hurt someone, and how the design answ
 9. **Races.** Compare-and-set transitions, deny as a veto, single consume, put-if-absent executions, owner-bound
    settle.
 10. **Tampering with history.** Hash-chained receipts with the policy digest, rules and decision identities, per
-    tenant, verifiable offline; anchors pin a known head.
+    tenant, verifiable offline. The digests are unkeyed: a writer of the receipts store can recompute the chain or
+    cut its tail, and an anchor proves only the prefix up to a head pinned elsewhere. The store must be protected as
+    an audit log; signed checkpoints that close this gap are planned for v0.2.
 11. **Secrets leakage.** Declared secrets always masked; heuristic masking by default; keyed markers; receipts hold
     digests; arguments never in logs at info level or in spans; status reads never return arguments.
 12. **Floods and fatigue.** Identical pending actions coalesce into one approval; `limit` rules on `ask`; grants for

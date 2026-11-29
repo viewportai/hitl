@@ -71,8 +71,14 @@ from ._support import (
     bad_key,
     caller_key,
     error_type_of,
+    is_callid_key,
     stored_key,
 )
+
+
+def _reentrant(e: Execution) -> bool:
+    """Re-entrant only when the host passed the key; a call-id key never is, whatever an older record says."""
+    return e.reentrant is True and not is_callid_key(e.key)
 
 
 class Executions:
@@ -325,6 +331,8 @@ class Executions:
         *,
         reentrant: bool = False,
     ) -> ExecutionPut:
+        # A key derived from a call id comes from the client: always leased, never re-entrant, on every path.
+        reentrant = reentrant and not (key is not None and is_callid_key(key))
         fields = self._evaluation.action_fields(action, None)
         history = history_for(env.policy.invariants, action, tool_call_id)
         execution = Execution(
@@ -420,7 +428,7 @@ class Executions:
             return self._evaluation.refuse(action, decision, "hitl.already_used", message)
         # A key the gate derived is held by one caller at a time. While its lease is live a second consume is
         # refused (retryable); after the lease, the next consume takes it over by compare-and-set (exactly one wins).
-        if execution.reentrant is not True:
+        if not _reentrant(execution):
             # The store decides whether the lease ran out (on its own clock where it has one).
             in_progress = "This call is already executing elsewhere; retry after it settles"
             take = getattr(env.store, "takeover_execution", None)
@@ -608,7 +616,7 @@ class Executions:
     ) -> Authorization:
         key = execution.key
         tenant = execution.action.tenant
-        owner = execution.owner if execution.reentrant is not True else None
+        owner = execution.owner if not _reentrant(execution) else None
 
         async def settle(ok: bool, error: BaseException | None) -> None:
             await self._settle_as(
@@ -736,7 +744,7 @@ class Executions:
         plain = caller_key(execution_key)
         if found is not None and found.action.tenant != tenant:
             raise HitlError("hitl.unknown_execution", f"No execution {plain}")
-        leased = found is not None and found.reentrant is not True and not system
+        leased = found is not None and not _reentrant(found) and not system
 
         def lost(execution: Execution) -> ExecutionSettled:
             err = HitlError(

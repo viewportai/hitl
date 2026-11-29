@@ -6,8 +6,9 @@ One setting, ``VIEWPORT_HITL_CONSOLE_URL=<scheme>://<source_id>:<delivery_secret
   per Standard Webhooks with the delivery secret (HMAC, ``v1,``). Signed approve/deny links are never sent.
 - Reviews come back to ``gate.webhooks()`` under ``/<channel name>`` (default ``/console``) signed by Console with an
   Ed25519 key that never leaves Console (``v1a,``); the gate holds only the public key, so a reader of the app's env
-  can deliver requests but cannot forge answers. ``by`` is forced into ``console:<user>``, every message has a checked
-  ``type``, and the review id is ``console:<webhook-id>``, so a replay is a duplicate.
+  can deliver requests but cannot forge answers. ``by`` is forced into ``<channel name>:<user>`` (default
+  ``console:<user>``), every message has a checked ``type``, and the review id is ``<channel name>:<webhook-id>``, so a
+  replay is a duplicate.
 - Status pull both ways: the gate asks Console (``GET .../approvals/<id>``, HMAC-signed; the answer must be
   Ed25519-signed and about the same approval), and Console asks the gate (Ed25519-signed; the answer is HMAC-signed).
 
@@ -127,24 +128,25 @@ def _resolve(url: str | None, public_key: object) -> tuple[ConsoleUrl, object]:
     return parsed, key
 
 
-def console_by(by: object) -> str | None:
-    """A Console user id as ``by``: always in the ``console:`` namespace, printable, bounded. ``None`` when unusable."""
+def console_by(by: object, name: str = "console") -> str | None:
+    """A Console user id as ``by``: always in the channel's namespace (``<channel name>:<user>``, default
+    ``console:``), printable, bounded. ``None`` when unusable."""
     if not isinstance(by, str):
         return None
-    user = by.removeprefix("console:")
+    user = by.removeprefix(f"{name}:")
     if not user or len(user) > 256 or _CONTROL.search(user):
         return None
-    return f"console:{user}"
+    return f"{name}:{user}"
 
 
-def _to_review(d: object, review_id: str) -> ReviewInput | str:
+def _to_review(d: object, review_id: str, name: str = "console") -> ReviewInput | str:
     """One review message from Console (``data`` of ``approval.review``, or an entry of ``approval.status`` reviews)."""
     if not isinstance(d, dict):
         return "expected an object"
     m = cast("dict[str, Any]", d)
     if m.get("answer") not in ("approve", "deny"):
         return "answer must be approve or deny"
-    by = console_by(m.get("by"))
+    by = console_by(m.get("by"), name)
     if by is None:
         return "by must be a Console user id"
     digest = m.get("digest")
@@ -188,7 +190,7 @@ class ConsoleReceiver:
         if not isinstance(d, dict) or not isinstance(cast("dict[str, Any]", d).get("approval_id"), str):
             return InboundResponse(400, "data.approval_id is required")
         data = cast("dict[str, Any]", d)
-        review = _to_review(data, f"{self._c.name}:{verified.request.header('webhook-id')}")
+        review = _to_review(data, f"{self._c.name}:{verified.request.header('webhook-id')}", self._c.name)
         if isinstance(review, str):
             return InboundResponse(400, review)
         return InboundReview(approval_id=data["approval_id"], review=review)
@@ -315,7 +317,7 @@ class ConsoleChannel:
             rid = entry.get("id")
             if not isinstance(rid, str) or not rid:
                 continue
-            review = _to_review(entry, f"{self._name}:{rid}")
+            review = _to_review(entry, f"{self._name}:{rid}", self._name)
             if not isinstance(review, str):
                 out.append(review)
         return out

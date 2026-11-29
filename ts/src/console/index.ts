@@ -6,7 +6,7 @@
  *   Standard Webhooks with the delivery secret (HMAC, `v1,`).
  * - Reviews come back to `gate.webhooks()` under `/<channel name>` (default `/console`) signed by Console with an
  *   Ed25519 key that never leaves Console (`v1a,`); the gate holds only the public key, so a reader of the app's env
- *   can deliver requests but cannot forge answers. `by` is forced into `console:<user>`, every message has a checked
+ *   can deliver requests but cannot forge answers. `by` is forced into `<channel name>:<user>` (default `console:<user>`), every message has a checked
  *   `type`, and the review id is `console:<webhook-id>`, so a replay is a duplicate.
  * - Status pull both ways: the gate asks Console (`GET .../approvals/<id>`, HMAC-signed; the answer must be
  *   Ed25519-signed), and Console asks the gate (Ed25519-signed; the answer is HMAC-signed).
@@ -125,20 +125,23 @@ function resolve(options: ConsoleOptions): { url: ConsoleUrl; key: string | Uint
   return { url, key };
 }
 
-/** A Console user id as `by`: always in the `console:` namespace, printable, bounded. Null when unusable. */
-export function consoleBy(by: unknown): string | null {
+/**
+ * A Console user id as `by`: always in the channel's namespace (`<channel name>:<user>`, default `console:`),
+ * printable, bounded. Null when unusable.
+ */
+export function consoleBy(by: unknown, name = "console"): string | null {
   if (typeof by !== "string") return null;
-  const user = by.startsWith("console:") ? by.slice(8) : by;
+  const user = by.startsWith(`${name}:`) ? by.slice(name.length + 1) : by;
   // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
   if (user.length === 0 || [...user].length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(user)) return null;
-  return `console:${user}`;
+  return `${name}:${user}`;
 }
 
 /** One review message from Console (`data` of `approval.review`, or an entry of `approval.status`.reviews). */
-function toReview(d: unknown, id: string): ReviewInput | string {
+function toReview(d: unknown, id: string, name: string): ReviewInput | string {
   if (!isPlainObject(d)) return "expected an object";
   if (d.answer !== "approve" && d.answer !== "deny") return "answer must be approve or deny";
-  const by = consoleBy(d.by);
+  const by = consoleBy(d.by, name);
   if (by === null) return "by must be a Console user id";
   if (typeof d.digest !== "string" || !d.digest.startsWith("sha256:")) return "digest is required";
   return {
@@ -213,7 +216,7 @@ export function console(options: ConsoleOptions = {}): Channel {
       const d = body.data;
       if (!isPlainObject(d) || typeof d.approval_id !== "string")
         return { reply: { status: 400, body: "data.approval_id is required" } };
-      const review = toReview(d, `${name}:${verified.request.headers.get("webhook-id") as string}`);
+      const review = toReview(d, `${name}:${verified.request.headers.get("webhook-id") as string}`, name);
       if (typeof review === "string") return { reply: { status: 400, body: review } };
       return { approvalId: d.approval_id, review };
     },
@@ -282,7 +285,7 @@ export function console(options: ConsoleOptions = {}): Channel {
       const out: ReviewInput[] = [];
       for (const r of reviews) {
         if (!isPlainObject(r) || typeof r.id !== "string" || r.id.length === 0) continue;
-        const review = toReview(r, `${name}:${r.id}`);
+        const review = toReview(r, `${name}:${r.id}`, name);
         if (typeof review !== "string") out.push(review);
       }
       return out;

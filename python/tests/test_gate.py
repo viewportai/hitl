@@ -8,9 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import viewportai.core as core
 from viewportai.core import ToolContext, tool
 from viewportai.core.testing import collect
 
@@ -593,6 +596,40 @@ async def test_sync_gated_function_inside_a_running_loop() -> None:
         return n * 2
 
     assert double(21) == 42
+
+
+async def test_a_sync_gated_function_inside_a_running_loop_waits_for_an_approval_decided_by_another_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gated sync call drives the tool's coroutine path (never a plain-def tool's own blocking call) on a worker
+    loop; another task in this loop decides the approval, and the call returns the tool's value once."""
+    events: list[Any] = []
+    inbox = Inbox()
+    gate, _ = gate_with(REFUNDS, channels=[inbox], sink=events.append)
+
+    def blocking_call(*_: object, **__: object) -> object:
+        raise AssertionError("a gated sync function must never run a plain-def tool's blocking call")
+
+    monkeypatch.setattr(core.SyncFunctionTool, "__call__", blocking_call)
+
+    @gate
+    def issue_refund(order_id: str, amount: int) -> str:
+        return f"refunded {amount} on {order_id}"
+
+    def decide() -> None:  # another task, on its own thread and loop: this loop is blocked by the sync call
+        deadline = time.monotonic() + 10
+        while not inbox.requests:
+            assert time.monotonic() < deadline, "no approval request"
+            time.sleep(0.01)
+        asyncio.run(gate.respond(inbox.requests[0].approval_id, hitl.approve(by="inbox:dana")))
+
+    decider = threading.Thread(target=decide)
+    decider.start()
+    result = issue_refund("A-1", 900)  # a sync call from async code, inside this running loop
+    decider.join(10)
+    assert result == "refunded 900 on A-1"
+    approvals = [e for e in events if getattr(e, "type", None) == "approval" or getattr(e, "kind", None) == "approval"]
+    assert len(approvals) == 1
 
 
 # ---------------------------------------------------------------- receipts and events

@@ -1,7 +1,8 @@
 /**
  * `@viewportai/hitl/slack`: approvals as Block Kit cards with Approve / Deny buttons. Answers arrive as
  * `block_actions` at `gate.webhooks()`, verified with Slack's v0 signature over the raw body (5 minute window,
- * constant-time compare). The reviewer identity is `slack:<user_id>` from the verified payload. The card is updated
+ * constant-time compare). The reviewer identity is `<channel name>:<user_id>` (default `slack:<user_id>`) from the
+ * verified payload. The card is updated
  * in place when the approval is decided.
  */
 
@@ -47,6 +48,21 @@ export function escapeMrkdwn(text: string): string {
 /** Inside a code block: also neutralize backticks so text cannot close the block. */
 const escapeCode = (text: string): string => escapeMrkdwn(text).replace(/`/g, "ˋ");
 
+/** Slack's limit for a section's or context element's text. */
+const TEXT_MAX = 3000;
+
+/**
+ * Cut already escaped mrkdwn to `max` characters without splitting an entity (`&lt;`), marking the cut with an
+ * ellipsis. Escaping first and cutting after keeps the result within Slack's limit whatever the input expands to.
+ */
+export function capMrkdwn(escaped: string, max: number): string {
+  if (escaped.length <= max) return escaped;
+  let cut = max - 1;
+  const amp = escaped.lastIndexOf("&", cut);
+  if (amp !== -1 && amp > cut - 6 && escaped.indexOf(";", amp) >= cut) cut = amp;
+  return `${escaped.slice(0, cut)}…`;
+}
+
 const ACTION_APPROVE = "viewport_hitl_approve";
 const ACTION_DENY = "viewport_hitl_deny";
 
@@ -58,20 +74,29 @@ export function requestBlocks(r: ApprovalRequest, maxArgsChars = 2500): unknown[
     { type: "header", text: { type: "plain_text", text: `Approval needed: ${r.tool}`.slice(0, 150), emoji: false } },
     {
       type: "section",
-      text: { type: "mrkdwn", text: `*Why:* ${escapeMrkdwn(r.reason || "Policy requires approval")}` },
+      text: {
+        type: "mrkdwn",
+        text: capMrkdwn(`*Why:* ${escapeMrkdwn(r.reason || "Policy requires approval")}`, TEXT_MAX),
+      },
     },
     {
       type: "context",
       elements: [
         {
           type: "mrkdwn",
-          text: escapeMrkdwn(
-            `Rules: ${r.rules.join(", ") || "-"} | Risk: ${r.risk} | Expires: ${r.expires_at}${r.requester ? ` | For: ${r.requester}` : ""} | Digest: ${shortDigest(r.digest)}`,
+          text: capMrkdwn(
+            escapeMrkdwn(
+              `Rules: ${r.rules.join(", ") || "-"} | Risk: ${r.risk} | Expires: ${r.expires_at}${r.requester ? ` | For: ${r.requester}` : ""} | Digest: ${shortDigest(r.digest)}`,
+            ),
+            TEXT_MAX,
           ),
         },
       ],
     },
-    { type: "section", text: { type: "mrkdwn", text: `\`\`\`${escapeCode(args.text)}\`\`\`` } },
+    {
+      type: "section",
+      text: { type: "mrkdwn", text: `\`\`\`${capMrkdwn(escapeCode(args.text), TEXT_MAX - 6)}\`\`\`` },
+    },
     {
       type: "actions",
       block_id: `viewport_hitl:${r.approval_id}`,
@@ -95,9 +120,10 @@ export function requestBlocks(r: ApprovalRequest, maxArgsChars = 2500): unknown[
   ];
 }
 
-function decidedBlocks(a: Approval): unknown[] {
+function decidedBlocks(a: Approval, name: string): unknown[] {
+  const own = `${name}:`;
   const who = a.decided_by
-    ? ` by ${a.decided_by.startsWith("slack:") ? `<@${a.decided_by.slice(6).replace(/[^A-Z0-9]/gi, "")}>` : escapeMrkdwn(a.decided_by)}`
+    ? ` by ${a.decided_by.startsWith(own) ? `<@${a.decided_by.slice(own.length).replace(/[^A-Z0-9]/gi, "")}>` : escapeMrkdwn(a.decided_by)}`
     : "";
   return [
     {
@@ -194,9 +220,10 @@ export function slack(options: SlackOptions = {}): Channel {
       return {
         approvalId: v.a,
         review: {
-          id: `slack:${user}:${action.action_ts ?? p.container?.message_ts ?? v.d}`,
+          id: `${name}:${user}:${action.action_ts ?? p.container?.message_ts ?? v.d}`,
           answer,
-          by: `slack:${user}`,
+          // Identities are namespaced by the receiving channel's name, so a click on slack_fin never counts as slack.
+          by: `${name}:${user}`,
           digest: v.d,
           ...(answer === "deny" ? { message: "Denied in Slack" } : {}),
         },
@@ -254,7 +281,7 @@ export function slack(options: SlackOptions = {}): Channel {
           channel: d.ref.slice(0, i),
           ts: d.ref.slice(i + 1),
           text: `${approval.status}: ${approval.action.tool}`,
-          blocks: decidedBlocks(approval),
+          blocks: decidedBlocks(approval, name),
         });
       }
     },

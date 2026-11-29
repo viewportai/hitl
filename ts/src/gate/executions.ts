@@ -28,11 +28,15 @@ import {
   type Env,
   errorType,
   type Frozen,
+  isCallIdKey,
   MAX_CAS_RETRIES,
   StoreFailure,
   storedKey,
 } from "./internals.js";
 import { actionFields, approvalEntry, decisionEntry } from "./receipts.js";
+
+/** Re-entrant only when the host passed the key; a call-id key never is, whatever an older record says. */
+const reentrantKey = (e: Execution): boolean => e.reentrant === true && !isCallIdKey(e.key);
 
 export class Executions {
   constructor(
@@ -329,8 +333,10 @@ export class Executions {
     approvalId: string | null,
     reservations: { ids: readonly string[]; held: readonly HeldReservation[] },
     toolCallId?: string,
-    reentrant = false,
+    reentrant0 = false,
   ): Promise<{ execution: Execution; created: boolean }> {
+    // A key derived from a call id comes from the client: always leased, never re-entrant, on every path.
+    const reentrant = reentrant0 && !(key !== undefined && isCallIdKey(key));
     const fields = actionFields(action, null);
     const execution: Execution = {
       key: key ?? this.ctx.ids.next("exe"),
@@ -446,7 +452,7 @@ export class Executions {
     }
     // A key the gate derived is held by one caller at a time. While its lease is live a second consume is refused
     // (retryable); after the lease, the next consume takes it over by compare-and-set (exactly one wins).
-    if (execution.reentrant !== true) {
+    if (!reentrantKey(execution)) {
       // The store decides whether the lease ran out (on its own clock where it has one).
       const take = env.store.takeoverExecution;
       const taken = take
@@ -770,7 +776,7 @@ export class Executions {
       message: "",
       consumed: true,
       executionKey: callerKey(execution.key),
-      ...(execution.reentrant !== true && execution.owner !== undefined
+      ...(!reentrantKey(execution) && execution.owner !== undefined
         ? {
             renew: () => this.renewFor(env, execution.key, execution.owner as string),
             keepAlive: () => this.keepAlive(env, execution.key, execution.owner as string),
@@ -781,7 +787,7 @@ export class Executions {
           execution.key,
           {
             tenant: execution.action.tenant ?? null,
-            ...(execution.reentrant !== true && execution.owner !== undefined ? { owner: execution.owner } : {}),
+            ...(!reentrantKey(execution) && execution.owner !== undefined ? { owner: execution.owner } : {}),
             ok,
             ...(!ok && error !== undefined ? { errorType: errorType(error) } : {}),
           },
@@ -826,7 +832,7 @@ export class Executions {
       if (e instanceof HitlError) throw e;
       throw new HitlError("hitl.store_unavailable", "The approval store is unavailable", { cause: e });
     }
-    const leased = found !== null && found.reentrant !== true && !system;
+    const leased = found !== null && !reentrantKey(found) && !system;
     const lost = (execution: Execution) => {
       this.ctx.reportError(
         new HitlError("hitl.execution_lost", `This process no longer holds execution ${key}; its settle is refused`, {

@@ -241,6 +241,8 @@ class Opts:
     bind_execution_key: str | None = None
     """Bind the approval this call creates to one execution key (stored as ``bound_execution_key``)."""
     key_from_call_id: bool = False
+    callid_passed: bool = False
+    """The caller passed a ``callid:`` key itself: refused, only the gate derives those."""
     """``execution_key="call_id"``: the action's call id is the execution key, and the approval is bound to it."""
     tool_call_id: str | None = None
     """The caller's tool call id (never the ambient span): the guarded event id for ``same: $.call_id``."""
@@ -304,3 +306,9 @@ def caller_key(stored: str) -> str:
 
 def bad_key(key: str) -> bool:
     return KEY_SEP in key
+
+
+def is_callid_key(key: str) -> bool:
+    """A key derived from a call id (``callid:...``, from ``execution_key="call_id"``): always leased, never passed
+    by a caller. Judged on the caller-visible part, not the tenant-scoped stored form."""
+    return caller_key(key).startswith("callid:")

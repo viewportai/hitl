@@ -24,10 +24,17 @@ const desk: Channel = {
 };
 
 // #region gate
+// The tenant names a file, so accept only a safe name: never "../other" or an absolute path. A resolver that throws
+// denies that tenant (hitl.policy_unavailable).
+const tenantPolicy = (tenant: string | null): string => {
+  if (tenant === null || !/^[a-z0-9_-]+$/.test(tenant)) throw new Error(`unknown tenant ${JSON.stringify(tenant)}`);
+  return join(import.meta.dirname, "policies", `${tenant}.yaml`);
+};
+
 const gate = new Gate({
   // One policy per tenant, resolved per call and cached by content. A tenant whose policy cannot be resolved is
   // denied (hitl.policy_unavailable); the others are unaffected.
-  policyResolver: (tenant) => join(import.meta.dirname, "policies", `${tenant}.yaml`),
+  policyResolver: tenantPolicy,
   store: sqlite(DB),
   redactKey: "store", // development only: production sets VIEWPORT_REDACT_KEY from a secret manager
   receipts: true, // one hash chain per tenant, in the store
@@ -90,5 +97,8 @@ const bin = createRequire(import.meta.url)
 for (const tenant of ["acme", "globex"]) {
   execFileSync(process.execPath, [bin, "receipts", "verify", DB, "--chain", tenant], { stdio: "pipe" });
 }
+
+const unsafeTenant = await gate.authorize(refund("../acme", 20, "x1")); // an unsafe tenant name never reaches the filesystem
+assert.deepEqual([unsafeTenant.status, unsafeTenant.code], ["denied", "hitl.policy_unavailable"]);
 
 console.log("multi-tenant: ok");

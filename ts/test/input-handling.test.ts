@@ -38,3 +38,42 @@ describe("request bodies, null args, partition keys and per-call attributes", ()
     await expect(gate.settle("forced", { ok: true })).rejects.toMatchObject({ code: "hitl.unknown_execution" });
   });
 });
+
+describe("a resource callback that throws", () => {
+  it("denies with hitl.resource_failed (recorded), never runs under a broad allow", async () => {
+    const events: { status?: string; reason?: string }[] = [];
+    const { gate, store } = testGate(
+      {
+        rules: {
+          refunds: { allow: "issue_refund" },
+          vip: { deny: "issue_refund", when: { resource: { glob: "order:VIP*" } } },
+        },
+      },
+      { receipts: true, sink: (e: unknown) => void events.push(e as { status?: string; reason?: string }) } as never,
+    );
+    let ran = 0;
+    const refund = gate.tool({
+      name: "issue_refund",
+      input_schema: { type: "object", properties: { order: { type: "object" } } },
+      resource: (a: { order: { id: string } }) => `order:${a.order.id.trim()}`,
+      execute: async () => {
+        ran++;
+        return "ok";
+      },
+    });
+    await expect(refund({ order: {} } as never)).rejects.toMatchObject({
+      authorization: { code: "hitl.resource_failed" },
+    });
+    expect(ran).toBe(0);
+    await expect(refund({ order: { id: "VIP-1" } } as never)).rejects.toThrow();
+    expect(ran).toBe(0);
+    expect(await refund({ order: { id: "A-1" } } as never)).toBe("ok");
+    const receipts: { kind: string; code?: string }[] = [];
+    for await (const r of (
+      store as unknown as { receipts: { read(): AsyncIterable<{ kind: string; code?: string }> } }
+    ).receipts.read())
+      receipts.push(r);
+    expect(receipts.some((r) => r.code === "hitl.resource_failed")).toBe(true);
+    expect(events.some((e) => e.status === "denied" && /resource callback failed/.test(e.reason ?? ""))).toBe(true);
+  });
+});

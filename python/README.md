@@ -3,7 +3,7 @@
 Human approval and policy gates before agent side effects. Declare in YAML what an agent may do alone, what needs a
 person, and what it may never do. HITL enforces it at the tool boundary, asks the right people through the right
 channel, survives restarts while it waits, binds every approval to the exact arguments that were approved, and writes
-a tamper-evident receipt for all of it.
+a hash-chained receipt for all of it.
 
 Status: in development (v0.1). Python >= 3.11. The TypeScript twin is `@viewportai/hitl`; both pass the same
 conformance vectors.

@@ -233,6 +233,14 @@ class _Listener:
             backoff = min(backoff * 2, longest)
 
 
+def _finish_all(conns: list[AsyncConnection[Any]]) -> None:
+    """Close connections whose event loop is gone, synchronously (an async close needs that loop)."""
+    while conns:
+        conn = conns.pop()  # held until finished: dropped first, it would be collected (and warn) still open
+        with contextlib.suppress(Exception):
+            conn.pgconn.finish()
+
+
 class PostgresStore:
     """PostgreSQL store. Construct with ``hitl.postgres(dsn)``; tables are created on first use. Connections are
     pooled per event loop (psycopg async connections belong to one loop), up to ``max_connections`` idle each."""
@@ -299,7 +307,12 @@ class PostgresStore:
     @asynccontextmanager
     async def _conn(self) -> AsyncGenerator[AsyncConnection[Any]]:
         loop = asyncio.get_running_loop()
-        idle = self._idle.setdefault(loop, [])
+        idle = self._idle.get(loop)
+        if idle is None:
+            idle = self._idle[loop] = []
+            # A short-lived loop (gate.sync, asyncio.run per call) ends with its pool idle: close those connections
+            # when the loop goes, so none is left open for the garbage collector.
+            weakref.finalize(loop, _finish_all, idle)
         conn = idle.pop() if idle else await self._new_conn()
         if not self._migrated and not self.readonly:
             await self._migrate(conn)

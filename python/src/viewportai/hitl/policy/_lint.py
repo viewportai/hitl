@@ -77,6 +77,8 @@ def lint_policy(
 ) -> list[LintFinding]:
     """Fail-open timeouts, allows a deny fully covers, unreachable approvers, ``default: allow``, uncovered tools and
     conditions on args no tool has."""
+    from ..approval._lifecycle import identity_channel
+
     out: list[LintFinding] = []
     if policy.default == "allow":
         out.append(
@@ -85,6 +87,42 @@ def lint_policy(
             )
         )
     for a in policy.approvers.values():
+        src_file = a.source.file if a.source else None
+        src_line = a.source.line if a.source else None
+        src_column = a.source.column if a.source else None
+        # Identities are namespaced by the receiving channel's name (``<channel>:<user>``): a members entry from
+        # another channel can never answer for this approver.
+        for i, m in enumerate(a.members or ()):
+            ch = identity_channel(m)
+            if ch and ch != a.channel and not m.startswith("auto:"):
+                out.append(
+                    LintFinding(
+                        level="error",
+                        code="member_channel",
+                        path=f"approvers.{a.name}.members[{i}]",
+                        message=(
+                            f'"{m}" answers on channel "{ch}", but approver {a.name} is on "{a.channel}": '
+                            f"write {a.channel}:<user>"
+                        ),
+                        file=src_file,
+                        line=src_line,
+                        column=src_column,
+                    )
+                )
+        if not a.members and a.permission is None:
+            out.append(
+                LintFinding(
+                    level="warning",
+                    code="open_approver",
+                    path=f"approvers.{a.name}",
+                    message=(
+                        f'approver {a.name} has no members: anyone who can answer on "{a.channel}" counts as {a.name}'
+                    ),
+                    file=src_file,
+                    line=src_line,
+                    column=src_column,
+                )
+            )
         kind = (channel_kinds or {}).get(a.channel) or ("webhook" if a.channel == "webhook" else None)
         if kind == "webhook" and (a.quorum or 1) > 1:
             out.append(

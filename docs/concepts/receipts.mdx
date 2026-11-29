@@ -1,6 +1,6 @@
 ---
 title: Receipts
-description: A hash-chained, tamper-evident record of every decision, request, answer and execution, and how to verify it.
+description: A hash-chained record of every decision, request, answer and execution, how to verify it, and what verification does and does not prove.
 ---
 
 Code blocks on this page are excerpts of tested programs; each block's title names its file in
@@ -37,7 +37,8 @@ over the same store; the example's lead flags the refunded order, the ninth entr
 
 Entries carry digests, never raw arguments: the action's `args_digest` and `action_digest`, the policy digest, the
 rules, the effect, the risk, and who decided. Each entry's `entry_digest` is a SHA-256 over its canonical JSON plus
-the previous entry's digest, so changing, removing or reordering any entry breaks every link after it.
+the previous entry's digest, so changing, removing or reordering an entry without recomputing the rest breaks the
+chain (see [What verification proves](#what-verification-proves) for what it cannot catch).
 
 With tenants, each tenant has its own chain in the store (see [Tenants](./tenants)); `receipts verify --chain
 <tenant>` verifies one.
@@ -63,10 +64,22 @@ viewport-hitl receipts verify .viewport/receipts.jsonl
 npx @viewportai/hitl receipts verify .viewport/receipts.jsonl --anchor sha256:9f2c...
 ```
 
-Both recompute every digest and check sequence continuity and links. `--anchor` (or `anchor=` in code) also
-requires a digest you pinned earlier to be in the chain, so a rewritten history cannot pass as a fresh one. A
-broken chain exits 1 and names the first bad entry:
+Both recompute every digest and check sequence continuity and links. A broken chain exits 1 and names the first bad
+entry:
 
 ```text
 BROKEN at seq 5: entry_digest does not match the entry (tampered or corrupted)
 ```
+
+## What verification proves
+
+The digests are plain SHA-256, with no key. Verification catches accidental corruption and edits by someone who does
+not rewrite the rest of the chain. It does not stop someone with write access to the receipts:
+
+- They can change an entry and recompute every digest after it; the result verifies.
+- They can cut the last entries off; a shorter chain verifies.
+- `--anchor sha256:...` (or `anchor=` in code) requires a digest you pinned earlier, kept somewhere they cannot
+  write, to be in the chain. That proves the chain up to the anchor is unchanged, and nothing after it.
+
+So protect the receipts store like any audit log, and pin a recent head digest outside it (`receipts verify` prints
+it) when you need to prove history later. Signed checkpoints, which close these gaps, are planned for v0.2.

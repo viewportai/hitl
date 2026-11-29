@@ -125,7 +125,7 @@ Deliveries are signed with the delivery secret (Standard Webhooks HMAC) and carr
 <include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#deliver</include>
 
 Reviews come back signed by Console's **Ed25519** key, which never leaves Console. The reviewer is forced to
-`console:<user>`, every message carries a checked `type`, and a replay is a duplicate.
+`<channel name>:<user>` (`console:<user>` by default), every message carries a checked `type`, and a replay is a duplicate.
 
 <include lang="python" meta='tab="Python" tab-group="lang" title="examples/python/console-review/main.py (excerpt)"'>../../examples/python/console-review/main.py#review</include>
 <include lang="ts" meta='tab="TypeScript" title="examples/ts/console-review/main.ts (excerpt)"'>../../examples/ts/console-review/main.ts#review</include>

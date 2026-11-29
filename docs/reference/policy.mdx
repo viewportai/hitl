@@ -94,7 +94,7 @@ mind:
 |---|---|---|
 | `channel` | channel name | Where requests go (`slack`, `webhook`, `cli`, `web`, or your channel's name) |
 | `to` | string or JSONPath | Destination on the channel (`"#finance-approvals"`), or a path into the action (`$.context.account_owner`) |
-| `members` | list, or `{ permission }` | Who may answer: channel identities (`slack:U01ABC`, `webhook:<channel>:<by>`, `console:<user>`), or a permission your gate's `reviewer` checks. Omitted: anyone the channel authenticates |
+| `members` | list, or `{ permission }` | Who may answer: channel identities, namespaced by the receiving channel's name (`slack:U01ABC`, `slack_fin:U01ABC` for a Slack channel named `slack_fin`, `webhook:<channel>:<by>`, `console:<user>`), or a permission your gate's `reviewer` checks. An entry from another channel is a `check` error. Omitted: anyone the channel authenticates (`check` warns) |
 | `quorum` | integer | Approvals needed. One deny still ends the approval |
 | `timeout` | duration | How long the request stays open. Default: the gate's `default_timeout` (1h) |
 | `on_timeout` | `deny`, `allow` | Default `deny` |

@@ -278,7 +278,9 @@ for (const meta of walk(docsDir, (p) => p.endsWith("meta.json"))) {
     }
   }
   for (const name of readdirSync(dir)) {
-    const page = name.endsWith(".mdx") ? name.slice(0, -4) : statSync(join(dir, name)).isDirectory() ? name : null;
+    // docs/assets holds README images and their capture files, not pages.
+    const isPageDir = statSync(join(dir, name)).isDirectory() && join(dir, name) !== join(docsDir, "assets");
+    const page = name.endsWith(".mdx") ? name.slice(0, -4) : isPageDir ? name : null;
     if (page && !listed.includes(page)) problems.push(`${rel(meta)}: does not list ${page}`);
   }
 }
@@ -289,7 +291,7 @@ const subdirs = (dir) =>
         .filter((p) => statSync(p).isDirectory())
         .flatMap((p) => [p, ...subdirs(p)])
     : [];
-for (const dir of [docsDir, ...subdirs(docsDir)]) {
+for (const dir of [docsDir, ...subdirs(docsDir)].filter((d) => !d.startsWith(join(docsDir, "assets")))) {
   if (existsSync(dir) && !existsSync(join(dir, "meta.json"))) problems.push(`${rel(dir)}: missing meta.json`);
 }
 const index = join(docsDir, "index.mdx");

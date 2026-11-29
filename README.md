@@ -102,6 +102,16 @@ The $20 refund matches the `allow` rule and runs. The $900 refund matches the `a
 `default` approver (the terminal); with no terminal attached there is nobody to ask, so the gate fails closed. The
 repo's example files then check their own outcome and print `quickstart: ok`.
 
+On a terminal, the same run asks you first. Here one $900 refund is approved and the next is denied with a reason,
+which the agent receives:
+
+![The quickstart in a terminal: the $900 refund shows an approval box with the reason, rule and arguments; answering a approves it and the refund runs; on the next run, answering d with a reason denies it](docs/assets/terminal-approval.gif)
+
+The same approval can go to Slack, a signed webhook or Viewport Console instead, where the card shows the policy
+reason and the arguments with secrets redacted:
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/console-approval-card-dark.png"><img alt="An issue_refund approval in Viewport Console: amount 900, a redacted card, the policy reason, Approve and Deny" src="docs/assets/console-approval-card-light.png"></picture>
+
 ## Install
 
 Packages are not on npm/PyPI yet; install from source:
@@ -128,8 +138,7 @@ You need:
 
 - [uv](https://docs.astral.sh/uv/) (it installs Python 3.11+ for you if needed), git and make (on macOS:
   `xcode-select --install`).
-- For TypeScript: Node 22.14+ with corepack. On Node 22.6 to 22.13, first run `npm install -g corepack@latest` (see
-  Troubleshooting).
+- For TypeScript: Node 22.18 or later, with corepack.
 - No API keys.
 
 HITL builds against a `core` checkout next to it:
@@ -170,9 +179,7 @@ make examples     # 28 examples, TypeScript and Python, no keys
 make check        # lint, strict types, tests, conformance, build, examples, docs
 ```
 
-**Troubleshooting.** `Cannot find matching keyid` from corepack on the first `pnpm` command means the corepack bundled
-with an older Node 22 cannot verify the current pnpm release signature: run `npm install -g corepack@latest` or use
-Node 22.14+.
+**Troubleshooting.** A build or corepack error on an older Node: upgrade to Node 22.18 or later.
 
 ## Use cases
 

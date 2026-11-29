@@ -135,6 +135,45 @@ describe('executionKey "call_id" is a derived, leased key', () => {
   });
 });
 
+describe("a call-id key stays leased on every route", () => {
+  const act = { tool: "send", args: { to: "a@x" }, call_id: "toolu_1" };
+  async function approvedBound() {
+    const { gate } = setup();
+    const p = await gate.authorize(act, { wait: false, executionKey: "call_id" });
+    await gate.respond(p.approval?.id as string, approve({ by: "inbox:ops" }));
+    return { gate, id: p.approval?.id as string, bound: p.approval?.bound_execution_key as string };
+  }
+
+  it("consume by id with the bound string twice, then authorize: one grant, then execution_in_progress", async () => {
+    const { gate, id, bound } = await approvedBound();
+    expect(bound).toBe("callid:-:-:-:toolu_1");
+    const first = await gate.consume(id, { executionKey: bound });
+    const second = await gate.consume(id, { executionKey: bound });
+    const third = await gate.authorize(act, { wait: false, executionKey: "call_id" });
+    expect([first.status, second.code, third.code]).toEqual([
+      "approved",
+      "hitl.execution_in_progress",
+      "hitl.execution_in_progress",
+    ]);
+    await first.succeeded();
+  });
+
+  it("authorize, then consume by id with the bound string: one grant, then execution_in_progress", async () => {
+    const { gate, id, bound } = await approvedBound();
+    const first = await gate.authorize(act, { wait: false, executionKey: "call_id" });
+    const second = await gate.consume(id, { executionKey: bound });
+    expect([first.status, second.code]).toEqual(["approved", "hitl.execution_in_progress"]);
+    await first.succeeded();
+  });
+
+  it('a caller-passed callid: key is refused; use executionKey: "call_id"', async () => {
+    const { gate } = await approvedBound();
+    const r = await gate.authorize(act, { wait: false, executionKey: "callid:-:-:-:toolu_1" });
+    expect(r.code).toBe("hitl.key_required");
+    expect(r.decision.reason).toContain('executionKey: "call_id"');
+  });
+});
+
 describe("a stored idempotency key passed back as key", () => {
   it("finds the same approval instead of appending the digest again", async () => {
     const { gate } = setup();

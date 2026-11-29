@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from viewportai.core import ToolContext, tool
 
@@ -56,3 +58,38 @@ async def test_wrap_ignores_consume_and_key_in_per_call_attributes() -> None:
     with pytest.raises(hitl.HitlError) as e:
         await gate.settle("forced", ok=True)
     assert e.value.code == "hitl.unknown_execution"
+
+
+async def test_a_resource_callback_that_raises_denies_with_resource_failed_and_never_runs() -> None:
+    events: list[Any] = []
+    store = hitl.MemoryStore()
+    gate = hitl.Gate(
+        {
+            "rules": {
+                "refunds": {"allow": "issue_refund"},
+                "vip": {"deny": "issue_refund", "when": {"resource": {"glob": "order:VIP*"}}},
+            }
+        },
+        store=store,
+        receipts=True,
+        sink=events.append,
+    )
+    ran: list[str] = []
+
+    @gate(resource=lambda a: f"order:{a['order']['id'].strip()}")
+    async def issue_refund(order: dict[str, Any]) -> str:
+        ran.append(str(order))
+        return "ok"
+
+    with pytest.raises(hitl.ActionDenied) as e:
+        await issue_refund({})  # the callback raises KeyError: denied, not run under the broad allow
+    assert e.value.authorization.code == "hitl.resource_failed"
+    assert e.value.authorization.decision.reason == "Not approved: the resource callback failed (KeyError)"
+    with pytest.raises(hitl.ActionDenied):
+        await issue_refund({"id": "VIP-1"})
+    assert ran == []
+    assert await issue_refund({"id": "A-1"}) == "ok"
+    codes = [r.get("code") async for r in store.receipts.read()]
+    assert "hitl.resource_failed" in codes
+    reasons = [(getattr(ev, "status", None), getattr(ev, "reason", "") or "") for ev in events]
+    assert any(s == "denied" and "resource callback failed" in r for s, r in reasons)

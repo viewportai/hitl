@@ -11,7 +11,8 @@ shaped by what I learned leading an agent platform in production.
 ## Install from source
 
 Clone [viewportai/hitl](https://github.com/viewportai/hitl) next to [viewportai/core](https://github.com/viewportai/core),
-then run `make setup` in the hitl checkout. Requires Node 22 or newer. The SQLite store uses `better-sqlite3`, or
+build core first (`make setup-ts build-ts` in the core checkout), then run `make setup build-ts` in the hitl checkout.
+Requires Node 22.18 or later. The SQLite store uses `better-sqlite3`, or
 Node's built-in `node:sqlite` driver on Node 22.13 or newer.
 
 ## Quickstart

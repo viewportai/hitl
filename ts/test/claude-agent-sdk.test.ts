@@ -489,9 +489,9 @@ describe("claude-agent-sdk bound servers", () => {
 describe("claude-agent-sdk only filter", () => {
   it("gates a tool whose name the only glob cannot decide (fail closed)", async () => {
     const { gate } = setup();
-    const h = hooks(gate, { only: "/tools/**" });
-    // "/../tools/x" climbs above the root: the glob cannot decide, so the call is gated (and denied by the policy).
-    expect(await pre(h, preInput("/../tools/x", {}, "t1"))).toMatchObject({ permissionDecision: "deny" });
+    const h = hooks(gate, { only: "tools/**" });
+    // "../tools/x" climbs out of the relative root: the glob cannot decide, so the call is gated (and denied by the policy).
+    expect(await pre(h, preInput("../tools/x", {}, "t1"))).toMatchObject({ permissionDecision: "deny" });
     expect(await pre(h, preInput("Read", { file_path: "/a" }, "t2"))).toEqual({});
   });
 });

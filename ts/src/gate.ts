@@ -45,6 +45,7 @@ import { AuthorizeFlow } from "./gate/authorize.js";
 import { GateContext } from "./gate/context.js";
 import { Evaluation } from "./gate/evaluation.js";
 import { Executions } from "./gate/executions.js";
+import { errorType } from "./gate/internals.js";
 import {
   type AuthorizeOptions,
   GATED,
@@ -58,7 +59,7 @@ import {
   type ToolCallOptions,
 } from "./gate/options.js";
 import { coreParser, stableArgs } from "./gate/stable.js";
-import { safeCall, type ToolArgs } from "./gate/tools.js";
+import type { ToolArgs } from "./gate/tools.js";
 import { type WebhookOptions, webhookHandler } from "./gate/webhooks.js";
 import type { Decision } from "./policy/evaluate.js";
 import type { Policy, PolicyInput } from "./policy/policy.js";
@@ -328,7 +329,16 @@ export class Gate {
     const parser = coreParser(tool) ?? coreParser(inner);
     const mw = toolMiddleware(async (call, next) => {
       const per = (call.context.attributes?.hitl ?? {}) as ToolCallOptions;
-      const resource = per.resource ?? (defaults.resource ? safeCall(defaults.resource, call.args) : undefined);
+      // A resource callback that throws must not drop the field a deny or ask rule may match on: fail closed below.
+      let resource = per.resource;
+      let resourceError: unknown;
+      if (resource === undefined && defaults.resource) {
+        try {
+          resource = defaults.resource(call.args as never);
+        } catch (e) {
+          resourceError = e ?? new Error("resource callback failed");
+        }
+      }
       const action: Action = {
         tool: inner.name,
         args: call.args,
@@ -351,6 +361,15 @@ export class Gate {
         key: _key,
         ...authOptions
       } = per;
+      if (resourceError !== undefined) {
+        const refused = await this.#flow.refuseHostFailure(
+          action,
+          "hitl.resource_failed",
+          `Not approved: the resource callback failed (${errorType(resourceError)})`,
+          authOptions,
+        );
+        refused.raiseForStatus();
+      }
       const auth = await this.#flow.authorize(action, {
         ...authOptions,
         ...(call.context.signal && !authOptions.signal ? { signal: call.context.signal } : {}),

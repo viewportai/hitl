@@ -1,4 +1,5 @@
 import { match } from "@viewportai/core";
+import { identityChannel } from "../approval/lifecycle.js";
 import type { Rule } from "./normalize.js";
 import type { Policy } from "./policy.js";
 
@@ -58,6 +59,27 @@ export function lintPolicy(policy: Policy, options: LintOptions = {}): LintFindi
     });
   }
   for (const a of policy.approvers.values()) {
+    // Identities are namespaced by the receiving channel's name (`<channel>:<user>`): a members entry from another
+    // channel can never answer for this approver.
+    for (const [i, m] of (a.members ?? []).entries()) {
+      const ch = identityChannel(m);
+      if (ch !== "" && ch !== a.channel && !m.startsWith("auto:"))
+        out.push({
+          level: "error",
+          code: "member_channel",
+          path: `approvers.${a.name}.members[${i}]`,
+          message: `"${m}" answers on channel "${ch}", but approver ${a.name} is on "${a.channel}": write ${a.channel}:<user>`,
+          ...(a.source ?? {}),
+        });
+    }
+    if ((a.members === undefined || a.members.length === 0) && a.permission === undefined)
+      out.push({
+        level: "warning",
+        code: "open_approver",
+        path: `approvers.${a.name}`,
+        message: `approver ${a.name} has no members: anyone who can answer on "${a.channel}" counts as ${a.name}`,
+        ...(a.source ?? {}),
+      });
     const kind = options.channelKinds?.[a.channel] ?? (a.channel === "webhook" ? "webhook" : undefined);
     if (kind === "webhook" && (a.quorum ?? 1) > 1) {
       out.push({

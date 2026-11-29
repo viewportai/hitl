@@ -76,6 +76,8 @@ dev = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# Leaked resources (an unclosed SQLite connection, file or socket) fail the suite.
+filterwarnings = ["error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning"]
 # The plugin is registered explicitly by tests/conftest.py so coverage sees its import.
 addopts = "-p no:viewport_hitl"
 

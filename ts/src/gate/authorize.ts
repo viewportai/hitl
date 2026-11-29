@@ -14,6 +14,7 @@ import {
   type Env,
   errorType,
   type Frozen,
+  isCallIdKey,
   PolicyUnavailable,
   ReceiptFailure,
   StoreFailure,
@@ -108,6 +109,31 @@ export class AuthorizeFlow {
   }
 
   /**
+   * Deny an action because a host callback that supplies a field policy may match on failed (a `resource` callback
+   * that threw): fail closed, recorded as a deny receipt and outcome event like any refusal. `message` carries the
+   * error's type only, never its text.
+   */
+  async refuseHostFailure(
+    input: Action,
+    code: string,
+    message: string,
+    options: AuthorizeOptions = {},
+  ): Promise<Authorization> {
+    const action = this.evaluation.normalizeAction(input);
+    let env: Env;
+    try {
+      env = await this.ctx.envFor(action.tenant ?? null);
+    } catch {
+      env = this.ctx.env();
+    }
+    const d = refusal(env.policy.digest, message, 0);
+    await this.ctx.receipt(env, decisionEntry(action, null, d, "authorize", code), false);
+    const auth = this.evaluation.refuse(action, d, code, message);
+    this.evaluation.observe(env, auth, options, env.clock.now());
+    return auth;
+  }
+
+  /**
    * The execution-time check for adapters with a native approval step: like `authorize` with `consume: true`, but it
    * only redeems an approval that already exists for this exact action and never creates one. Args tampered with
    * after approval are refused (`hitl.not_approved`) without a new pending approval or a channel notification.
@@ -141,6 +167,14 @@ export class AuthorizeFlow {
     // `executionKey: "call_id"`: a key derived from the action's call id, namespaced by tenant, adapter and scope
     // (`callid:<tenant>:<adapter>:<scope>:<call_id>`, `-` for an absent part). Call ids come from the client, so it is
     // a derived key: leased (one holder at a time), not re-entrant. The approval is bound to it.
+    if (
+      options.executionKey !== undefined &&
+      options.executionKey !== "call_id" &&
+      options.executionKey.startsWith("callid:")
+    ) {
+      const d = refusal(digest0, `"callid:" keys are derived by the gate: use executionKey: "call_id"`, action0.risk);
+      return this.evaluation.refuse(action0, d, "hitl.key_required", d.reason);
+    }
     if (options.executionKey === "call_id") {
       if (action0.call_id === undefined) {
         const d = refusal(digest0, 'executionKey "call_id" needs an action with a call_id', action0.risk);
@@ -372,7 +406,8 @@ export class AuthorizeFlow {
       wait: false,
       consume: true,
       executionKey: key,
-      explicitKey: true,
+      // The bound call-id key (consume by id with the approval's bound_execution_key) stays leased.
+      explicitKey: !isCallIdKey(key),
       ...(tenant !== null ? { tenant } : {}),
     };
     try {

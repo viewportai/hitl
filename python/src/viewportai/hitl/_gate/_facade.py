@@ -22,7 +22,6 @@ component takes what it calls in its constructor; shared state lives only in the
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -100,6 +99,7 @@ from ._support import (
     R,
     Reviewer,
     Scorer,
+    error_type_of,
     gated_by,
 )
 from ._wrappers import AsyncGatedFunction, Decorator, GatedFunction, Grants, SyncGate
@@ -493,9 +493,13 @@ class Gate:
         async def gatekeeper(call: ToolCall, next_: ToolNext) -> object:
             per: dict[str, Any] = dict(call.context.attributes.get("hitl") or {})
             res = per.pop("resource", None)
+            # A resource callback that raises must not drop the field a deny or ask rule may match on: fail closed.
+            resource_error: Exception | None = None
             if res is None and resource is not None:
-                with contextlib.suppress(Exception):
+                try:
                     res = resource(call.args)
+                except Exception as e:
+                    resource_error = e
             ctx: dict[str, Any] = {**defaults_context, **(per.pop("context", None) or {})}
             actor = per.pop("actor", None)
             tenant = per.pop("tenant", None)
@@ -517,6 +521,17 @@ class Gate:
             span_id = current_span_id()
             if span_id is not None and "tool_call_id" not in opts:
                 opts["tool_call_id"] = span_id
+            if resource_error is not None:
+                refused = await self._flow.refuse_host_failure(
+                    action,
+                    "hitl.resource_failed",
+                    f"Not approved: the resource callback failed ({error_type_of(resource_error)})",
+                    adapter=opts.get("adapter"),
+                    scope=opts.get("scope"),
+                    sink=opts.get("sink"),
+                    tool_call_id=opts.get("tool_call_id"),
+                )
+                refused.raise_for_status()
             auth = await self._flow.authorize(action, input_schema=schema, **opts)
             auth.raise_for_status()
             # Core passes args JCS-equal to the call's validated args straight through and validates other args

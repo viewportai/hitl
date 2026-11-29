@@ -13,6 +13,7 @@ import weakref
 from typing import TYPE_CHECKING, Any, Generic, cast, overload
 
 from viewportai.core import (
+    FunctionTool,
     SinkLike,
     Tool,
     iso_timestamp,
@@ -109,7 +110,14 @@ class GatedFunction(_GatedBase[P, R]):
     it with the frozen or edited args."""
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        call = cast("Callable[..., Coroutine[Any, Any, R]]", self.tool)
+        # The tool's async call path (a plain-def core tool's own __call__ runs to completion on its own loop): the
+        # gate drives it here, so retries it starts move to the SyncGate's background loop.
+        tool = self.tool
+        base = cast("Callable[..., Coroutine[Any, Any, R]]", FunctionTool.__call__)  # pyright: ignore[reportUnknownMemberType]
+        if isinstance(tool, FunctionTool):
+            call: Callable[..., Coroutine[Any, Any, R]] = functools.partial(base, tool)
+        else:
+            call = cast("Callable[..., Coroutine[Any, Any, R]]", tool)
         return _drained(self._gate, call(*args, **kwargs))
 
 
